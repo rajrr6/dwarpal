@@ -9,7 +9,7 @@ service it goes to, whether the caller is allowed in, and whether the caller
 is over its limit. The long-term aim is a gateway with AI-aware traffic
 controls and payments-grade security built in rather than bolted on.
 
-> Status: **v0.1, early.** The core request path works and is tested. It is not
+> Status: **v0.2, early.** The core request path works and is tested. It is not
 > production-hardened yet. See the [roadmap](#roadmap).
 
 ## What works today
@@ -28,6 +28,12 @@ controls and payments-grade security built in rather than bolted on.
   is passed to the upstream and returned to the client. Query strings, keys and
   bodies are never logged.
 - **Config validation** that fails fast at startup with a clear message.
+- **Admin dashboard and API** on a separate listener, behind an admin token:
+  live traffic and per-route counts, upstream health, and adding or editing
+  routes, upstreams and API keys. Changes go live at once without a restart,
+  are saved to the config file, and are written to an audit log.
+- **Hot reload:** edit the config file and reload it from the dashboard or the
+  API, with no dropped connections.
 
 ## Quick start
 
@@ -51,6 +57,51 @@ curl -H 'Host: api.example.com' -H 'x-api-key: your-long-random-key' \
      http://127.0.0.1:8080/api/payments/42
 ```
 
+## Admin dashboard
+
+Add an `[admin]` section to the config (see the example) and open
+`http://127.0.0.1:9901/` in a browser. Sign in with the admin token.
+
+| Tab | What it does |
+|---|---|
+| Overview | request totals, requests per second, 5xx rate, rate-limit and auth failures, per-route table, upstream health, live list of recent requests |
+| Routes | list, add, edit and delete routes |
+| Upstreams | list, add, edit and delete upstreams (in-use upstreams are protected) |
+| API keys | create keys (shown once, stored as a hash), scope them to routes, delete them |
+| Settings | version, config file path, reload from file |
+
+Security notes:
+
+- Every `/api` call needs `Authorization: Bearer <admin token>`. The token is
+  stored only as a SHA-256 hash. After 10 failed logins from one IP, further
+  attempts wait (one every 6 seconds).
+- The dashboard is plain JavaScript with no third-party code, served with a
+  strict Content-Security-Policy, and never renders data as HTML.
+- API key hashes are never returned by the API.
+- Each change is checked in full before it goes live; a bad change is refused
+  and nothing changes. Listen addresses need a restart.
+- Saving rewrites the config file and drops its comments.
+- Keep the admin listener on loopback or a private network; TLS for it is on
+  the roadmap.
+
+### Admin API
+
+| Method and path | Does |
+|---|---|
+| `GET /api/status` | version, config file, counts |
+| `GET /api/config` | current config (without key hashes) |
+| `GET /api/stats` | counters per route and the last 200 requests |
+| `GET /api/health` | health of every upstream target |
+| `PUT /api/routes/{name}` / `DELETE` | create or replace / remove a route |
+| `PUT /api/upstreams/{name}` / `DELETE` | create or replace / remove an upstream |
+| `POST /api/keys` | create a key: `{"name", "routes"?, "rate_limit"?}`; returns the key once |
+| `PUT /api/keys/{name}` / `DELETE` | change a key's routes and limit / remove it |
+| `POST /api/reload` | re-read the config file |
+
+```sh
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9901/api/stats
+```
+
 ## Configuration
 
 Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.toml).
@@ -62,6 +113,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `health_path` | path the gateway answers itself (default `/__dwarpal/health`) |
 | | `api_key_header` | header that carries the key (default `x-api-key`) |
 | | `consumer_header` | header set for the upstream (default `x-consumer-name`) |
+| `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | TCP check interval, `0` turns it off (default `5`) |
@@ -94,15 +146,17 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and roadmap.
 
 ## Roadmap
 
-1. **Hardening:** TLS on the listener, hot config reload, Prometheus metrics,
+1. **Hardening:** TLS on the proxy and admin listeners, Prometheus metrics,
    active HTTP health checks, retries and timeouts per route.
-2. **AI-aware gateway:** token-based rate limits for LLM APIs, routing and
+2. **Developer portal:** API consumers sign up, get their own keys, read API
+   docs and see their usage.
+3. **AI-aware gateway:** token-based rate limits for LLM APIs, routing and
    fallback between LLM providers, per-consumer spend budgets, prompt/response
    redaction of personal data.
-3. **Payments-grade security:** mTLS to clients and upstreams, HMAC request
+4. **Payments-grade security:** mTLS to clients and upstreams, HMAC request
    signing and verification, JWT auth, IP allow lists, audit logs.
-4. **Plugins:** a WebAssembly plugin interface so custom logic runs sandboxed.
-5. **Scale-out:** shared rate-limit state across instances.
+5. **Plugins:** a WebAssembly plugin interface so custom logic runs sandboxed.
+6. **Scale-out:** shared rate-limit state across instances.
 
 ## Development
 
@@ -115,7 +169,8 @@ cargo test
 ```
 
 `tests/gateway.rs` starts the real binary against a small echo backend and
-checks routing, auth, header handling and rate limits end to end.
+checks routing, auth, header handling and rate limits end to end, and that
+admin API changes and reloads take effect live.
 
 ## License
 

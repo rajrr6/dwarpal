@@ -3,17 +3,20 @@
 
 //! Gateway configuration: parsed from TOML and checked before the server starts.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
 
 /// The whole gateway configuration file.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
+    /// Admin API and dashboard. Off when this section is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<AdminConfig>,
     #[serde(default, rename = "upstream")]
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default, rename = "route")]
@@ -22,13 +25,13 @@ pub struct Config {
     pub api_keys: Vec<ApiKeyConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Address the gateway listens on, for example `0.0.0.0:8080`.
     pub listen: String,
     /// Worker threads for the proxy service. Defaults to the Pingora default.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<usize>,
     /// Path the gateway answers itself, for load balancer liveness checks.
     #[serde(default = "default_health_path")]
@@ -52,7 +55,7 @@ fn default_consumer_header() -> String {
     "x-consumer-name".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     pub name: String,
@@ -73,7 +76,7 @@ fn default_health_interval() -> u64 {
     5
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMode {
     #[default]
@@ -81,7 +84,7 @@ pub enum AuthMode {
     ApiKey,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
     pub name: String,
@@ -90,7 +93,7 @@ pub struct RouteConfig {
     pub path_prefix: String,
     /// Optional host to match: exact (`api.example.com`) or a leading
     /// wildcard (`*.example.com`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// Allowed methods. Empty means any method.
     #[serde(default)]
@@ -101,11 +104,11 @@ pub struct RouteConfig {
     pub strip_prefix: bool,
     #[serde(default)]
     pub auth: AuthMode,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Tokens added per second.
@@ -114,7 +117,7 @@ pub struct RateLimitConfig {
     pub burst: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiKeyConfig {
     /// Consumer name, used in logs, limits and the consumer header.
@@ -123,11 +126,21 @@ pub struct ApiKeyConfig {
     /// Make one with `dwarpal hash-key`.
     pub key_sha256: String,
     /// Optional per-consumer limit that replaces the route's limit.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
     /// Routes this key may call. Empty means every `api_key` route.
     #[serde(default)]
     pub routes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Address for the admin API and dashboard. Keep it on a private
+    /// network or loopback, for example `127.0.0.1:9901`.
+    pub listen: String,
+    /// Hex SHA-256 of the admin token. Make one with `dwarpal hash-key`.
+    pub token_sha256: String,
 }
 
 /// A configuration problem, with enough context to fix it.
@@ -160,6 +173,11 @@ impl Config {
         Config::from_toml(&text)
     }
 
+    /// TOML text for this config. Comments in the original file are not kept.
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        toml::to_string_pretty(self).map_err(|e| ConfigError(format!("cannot write config: {e}")))
+    }
+
     pub fn upstream(&self, name: &str) -> Option<&UpstreamConfig> {
         self.upstreams.iter().find(|u| u.name == name)
     }
@@ -172,6 +190,18 @@ impl Config {
                 self.server.listen
             ));
         }
+        if let Some(a) = &self.admin {
+            match a.listen.parse::<SocketAddr>() {
+                Err(_) => return err(format!("admin.listen '{}' is not ip:port", a.listen)),
+                Ok(addr) if Some(addr) == self.server.listen.parse::<SocketAddr>().ok() => {
+                    return err("admin.listen must differ from server.listen");
+                }
+                Ok(_) => {}
+            }
+            if !is_sha256_hex(&a.token_sha256) {
+                return err("admin.token_sha256 must be 64 hex characters");
+            }
+        }
         if !self.server.health_path.starts_with('/') {
             return err("server.health_path must start with '/'");
         }
@@ -183,6 +213,12 @@ impl Config {
 
         let mut names = HashSet::new();
         for u in &self.upstreams {
+            if !valid_name(&u.name) {
+                return err(format!(
+                    "upstream name '{}' may use only letters, digits, - _ .",
+                    u.name
+                ));
+            }
             if !names.insert(u.name.as_str()) {
                 return err(format!("upstream '{}' is defined twice", u.name));
             }
@@ -205,6 +241,12 @@ impl Config {
         let mut route_names = HashSet::new();
         let mut needs_keys = false;
         for r in &self.routes {
+            if !valid_name(&r.name) {
+                return err(format!(
+                    "route name '{}' may use only letters, digits, - _ .",
+                    r.name
+                ));
+            }
             if !route_names.insert(r.name.as_str()) {
                 return err(format!("route '{}' is defined twice", r.name));
             }
@@ -245,11 +287,17 @@ impl Config {
         let mut key_names = HashSet::new();
         let mut hashes = HashSet::new();
         for k in &self.api_keys {
+            if !valid_name(&k.name) {
+                return err(format!(
+                    "api_key name '{}' may use only letters, digits, - _ .",
+                    k.name
+                ));
+            }
             if !key_names.insert(k.name.as_str()) {
                 return err(format!("api_key '{}' is defined twice", k.name));
             }
             let h = k.key_sha256.to_ascii_lowercase();
-            if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !is_sha256_hex(&h) {
                 return err(format!(
                     "api_key '{}' key_sha256 must be 64 hex characters",
                     k.name
@@ -272,6 +320,19 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn is_sha256_hex(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Names of routes, upstreams and keys: short and URL-safe, because the
+/// admin API uses them in paths.
+pub fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn check_limit(rl: &RateLimitConfig, what: &str) -> Result<(), ConfigError> {
@@ -365,6 +426,45 @@ key_sha256 = "{HASH}"
         assert!(Config::from_toml(&t).unwrap_err().0.contains("host:port"));
         let t = base().replace("burst = 10", "burst = 0");
         assert!(Config::from_toml(&t).unwrap_err().0.contains("burst"));
+    }
+
+    #[test]
+    fn round_trips_through_toml() {
+        let cfg = Config::from_toml(&base()).unwrap();
+        let again = Config::from_toml(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(cfg, again);
+    }
+
+    #[test]
+    fn admin_section_is_checked() {
+        let ok = format!(
+            "{}\n[admin]\nlisten = \"127.0.0.1:9901\"\ntoken_sha256 = \"{HASH}\"\n",
+            base()
+        );
+        assert!(Config::from_toml(&ok).unwrap().admin.is_some());
+        let same = ok.replace("127.0.0.1:9901", "127.0.0.1:8080");
+        assert!(Config::from_toml(&same).unwrap_err().0.contains("differ"));
+        let bad = ok.replace(
+            &format!("token_sha256 = \"{HASH}\""),
+            "token_sha256 = \"x\"",
+        );
+        assert!(
+            Config::from_toml(&bad)
+                .unwrap_err()
+                .0
+                .contains("admin.token_sha256")
+        );
+    }
+
+    #[test]
+    fn names_must_be_url_safe() {
+        let t = base().replace("name = \"alice\"", "name = \"al ice\"");
+        assert!(
+            Config::from_toml(&t)
+                .unwrap_err()
+                .0
+                .contains("letters, digits")
+        );
     }
 
     #[test]

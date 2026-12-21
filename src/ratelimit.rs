@@ -98,6 +98,22 @@ impl RateLimiter {
         decision
     }
 
+    /// True when `key` has a whole token now, without taking one. Used to
+    /// refuse callers that already spent their budget of failures.
+    pub fn has_token(&self, key: &str, limit: &RateLimitConfig) -> bool {
+        self.has_token_at(key, limit, Instant::now())
+    }
+
+    pub fn has_token_at(&self, key: &str, limit: &RateLimitConfig, now: Instant) -> bool {
+        match self.buckets.get(key) {
+            None => true,
+            Some(b) => {
+                let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+                (b.tokens + elapsed * limit.requests_per_second).min(f64::from(limit.burst)) >= 1.0
+            }
+        }
+    }
+
     /// Drops buckets not used within `idle`. A bucket idle that long has
     /// refilled for typical limits, so dropping it changes no decision.
     pub fn sweep(&self, now: Instant, idle: Duration) {
@@ -168,6 +184,18 @@ mod tests {
         let l = lim(0.1, 1);
         assert!(rl.check_at("k", &l, t0).allowed);
         assert_eq!(rl.check_at("k", &l, t0).retry_after_secs, 10);
+    }
+
+    #[test]
+    fn has_token_does_not_spend() {
+        let rl = RateLimiter::new(100);
+        let t0 = Instant::now();
+        let l = lim(1.0, 1);
+        assert!(rl.has_token_at("k", &l, t0));
+        assert!(rl.has_token_at("k", &l, t0));
+        assert!(rl.check_at("k", &l, t0).allowed);
+        assert!(!rl.has_token_at("k", &l, t0));
+        assert!(rl.has_token_at("k", &l, t0 + Duration::from_secs(1)));
     }
 
     #[test]

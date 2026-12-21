@@ -4,36 +4,33 @@
 //! Wires routing, auth and rate limits into Pingora's request lifecycle.
 
 use crate::access_log::{self, AccessLog};
-use crate::auth::KeyStore;
-use crate::config::{AuthMode, Config, RouteConfig};
-use crate::ratelimit::{Decision, RateLimiter};
-use crate::router::{self, RouteMatch, Router};
+use crate::config::{AuthMode, RouteConfig};
+use crate::ratelimit::Decision;
+use crate::router::{self, RouteMatch};
+use crate::runtime::{Runtime, Shared};
+use crate::stats::RecentRequest;
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::http::{RequestHeader, ResponseHeader};
-use pingora::lb::LoadBalancer;
-use pingora::lb::health_check::TcpHealthCheck;
-use pingora::lb::selection::RoundRobin;
 use pingora::prelude::*;
 use pingora::proxy::{ProxyHttp, Session};
-use pingora::services::background::GenBackgroundService;
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-/// Most distinct rate-limit buckets kept in memory before idle ones are dropped.
-const MAX_BUCKETS: usize = 100_000;
+use std::time::Instant;
 
 pub struct Gateway {
-    cfg: Arc<Config>,
-    router: Router,
-    keys: KeyStore,
-    limiter: RateLimiter,
-    balancers: HashMap<String, Arc<LoadBalancer<RoundRobin>>>,
+    shared: Arc<Shared>,
+}
+
+impl Gateway {
+    pub fn new(shared: Arc<Shared>) -> Gateway {
+        Gateway { shared }
+    }
 }
 
 /// Per-request state shared across the Pingora filters.
 pub struct Ctx {
+    /// The config this request runs under, fixed when it starts.
+    rt: Arc<Runtime>,
     start: Instant,
     request_id: String,
     route: Option<usize>,
@@ -41,35 +38,6 @@ pub struct Ctx {
     rate: Option<Decision>,
     /// Why the gateway answered itself, or "proxied".
     outcome: &'static str,
-}
-
-/// Builds the gateway and the health-check services that must run beside it.
-pub fn build(
-    cfg: Config,
-) -> std::io::Result<(Gateway, Vec<GenBackgroundService<LoadBalancer<RoundRobin>>>)> {
-    let mut balancers = HashMap::new();
-    let mut services = Vec::new();
-    for u in &cfg.upstreams {
-        let mut lb =
-            LoadBalancer::<RoundRobin>::try_from_iter(u.targets.iter().map(String::as_str))?;
-        if u.health_check_interval_secs > 0 {
-            lb.set_health_check(TcpHealthCheck::new());
-            lb.health_check_frequency = Some(Duration::from_secs(u.health_check_interval_secs));
-            let svc = background_service(&format!("health check {}", u.name), lb);
-            balancers.insert(u.name.clone(), svc.task());
-            services.push(svc);
-        } else {
-            balancers.insert(u.name.clone(), Arc::new(lb));
-        }
-    }
-    let gw = Gateway {
-        router: Router::new(&cfg.routes),
-        keys: KeyStore::new(&cfg.api_keys),
-        limiter: RateLimiter::new(MAX_BUCKETS),
-        balancers,
-        cfg: Arc::new(cfg),
-    };
-    Ok((gw, services))
 }
 
 /// Accepts a client's request id only if it is short and plain, so it is
@@ -97,11 +65,13 @@ fn client_ip(session: &Session) -> Option<String> {
         .map(|a| a.ip().to_string())
 }
 
-impl Gateway {
-    fn route(&self, ctx: &Ctx) -> Option<&RouteConfig> {
-        ctx.route.map(|i| &self.cfg.routes[i])
+impl Ctx {
+    fn route(&self) -> Option<&RouteConfig> {
+        self.route.map(|i| &self.rt.cfg.routes[i])
     }
+}
 
+impl Gateway {
     async fn respond_json(
         &self,
         session: &mut Session,
@@ -135,6 +105,7 @@ impl ProxyHttp for Gateway {
 
     fn new_ctx(&self) -> Ctx {
         Ctx {
+            rt: self.shared.current(),
             start: Instant::now(),
             request_id: String::new(),
             route: None,
@@ -160,7 +131,8 @@ impl ProxyHttp for Gateway {
         let method = req.method.as_str().to_string();
         let host = request_host(req);
 
-        if path == self.cfg.server.health_path {
+        let rt = Arc::clone(&ctx.rt);
+        if path == rt.cfg.server.health_path {
             ctx.outcome = "health";
             let body = Bytes::from_static(b"{\"status\":\"ok\"}");
             let mut h = ResponseHeader::build(200, Some(3))?;
@@ -172,7 +144,7 @@ impl ProxyHttp for Gateway {
             return Ok(true);
         }
 
-        let index = match self.router.find(&host, &method, &path) {
+        let index = match rt.router.find(&host, &method, &path) {
             RouteMatch::Found(i) => i,
             RouteMatch::MethodNotAllowed => {
                 return self
@@ -200,17 +172,17 @@ impl ProxyHttp for Gateway {
             }
         };
         ctx.route = Some(index);
-        let route = &self.cfg.routes[index];
+        let route = &rt.cfg.routes[index];
 
         let mut consumer_limit = None;
         if route.auth == AuthMode::ApiKey {
             let presented = session
                 .req_header()
                 .headers
-                .get(self.cfg.server.api_key_header.as_str())
+                .get(rt.cfg.server.api_key_header.as_str())
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            match self.keys.authenticate(presented) {
+            match rt.keys.authenticate(presented) {
                 None => {
                     return self
                         .respond_json(
@@ -248,7 +220,10 @@ impl ProxyHttp for Gateway {
                 Some(c) => format!("key:{c}"),
                 None => format!("ip:{}", client_ip(session).unwrap_or_default()),
             };
-            let d = self.limiter.check(&format!("{}|{who}", route.name), &limit);
+            let d = self
+                .shared
+                .limiter
+                .check(&format!("{}|{who}", route.name), &limit);
             ctx.rate = Some(d);
             if !d.allowed {
                 let extra = [
@@ -272,14 +247,18 @@ impl ProxyHttp for Gateway {
     }
 
     async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
-        let route = self
-            .route(ctx)
+        let rt = Arc::clone(&ctx.rt);
+        let route = ctx
+            .route()
             .ok_or_else(|| Error::explain(InternalError, "no route in context"))?;
-        let upstream = self
+        let upstream = rt
             .cfg
             .upstream(&route.upstream)
             .ok_or_else(|| Error::explain(InternalError, "route upstream missing"))?;
-        let lb = &self.balancers[&upstream.name];
+        let lb = rt
+            .balancers
+            .get(&upstream.name)
+            .ok_or_else(|| Error::explain(InternalError, "upstream balancer missing"))?;
         let backend = lb.select(b"", 256).ok_or_else(|| {
             ctx.outcome = "no_healthy_upstream";
             Error::explain(HTTPStatus(503), "no healthy upstream target")
@@ -297,7 +276,7 @@ impl ProxyHttp for Gateway {
         upstream_request: &mut RequestHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
-        if let Some(route) = self.route(ctx)
+        if let Some(route) = ctx.route()
             && route.strip_prefix
         {
             let pq = upstream_request
@@ -313,10 +292,11 @@ impl ProxyHttp for Gateway {
         }
         // Never pass the client's key on, and never trust a client-sent
         // consumer header: the gateway alone sets it.
-        upstream_request.remove_header(self.cfg.server.api_key_header.as_str());
-        upstream_request.remove_header(self.cfg.server.consumer_header.as_str());
+        let server = &ctx.rt.cfg.server;
+        upstream_request.remove_header(server.api_key_header.as_str());
+        upstream_request.remove_header(server.consumer_header.as_str());
         if let Some(c) = &ctx.consumer {
-            upstream_request.insert_header(self.cfg.server.consumer_header.clone(), c.as_str())?;
+            upstream_request.insert_header(server.consumer_header.clone(), c.as_str())?;
         }
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())?;
 
@@ -355,14 +335,16 @@ impl ProxyHttp for Gateway {
             .map(|r| r.status.as_u16())
             .unwrap_or(0);
         let req = session.req_header();
-        let route = self.route(ctx);
+        let route = ctx.route();
         let outcome = if e.is_some() && ctx.outcome == "proxied" {
             "upstream_error"
         } else {
             ctx.outcome
         };
+        let ts = access_log::now_rfc3339();
+        let duration_ms = ctx.start.elapsed().as_secs_f64() * 1000.0;
         access_log::write(&AccessLog {
-            ts: access_log::now_rfc3339(),
+            ts: ts.clone(),
             request_id: &ctx.request_id,
             client_ip: client_ip(session),
             method: req.method.as_str(),
@@ -371,10 +353,23 @@ impl ProxyHttp for Gateway {
             upstream: route.map(|r| r.upstream.as_str()),
             consumer: ctx.consumer.as_deref(),
             status,
-            duration_ms: ctx.start.elapsed().as_secs_f64() * 1000.0,
+            duration_ms,
             outcome,
             error: e.map(|e| e.to_string()),
         });
+        if outcome != "health" {
+            self.shared.stats.record(RecentRequest {
+                ts,
+                request_id: ctx.request_id.clone(),
+                method: req.method.as_str().to_string(),
+                path: req.uri.path().to_string(),
+                route: route.map(|r| r.name.clone()),
+                consumer: ctx.consumer.clone(),
+                status,
+                duration_ms,
+                outcome: outcome.to_string(),
+            });
+        }
     }
 }
 

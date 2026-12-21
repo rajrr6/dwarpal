@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const KEY: &str = "test-key-123";
+const ADMIN_TOKEN: &str = "admin-token-123";
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -61,6 +62,8 @@ fn serve_echo(mut s: TcpStream) {
 struct Gateway {
     child: Child,
     port: u16,
+    admin: u16,
+    config: std::path::PathBuf,
     _dir: TempDir,
 }
 
@@ -80,12 +83,18 @@ impl Drop for TempDir {
 
 fn start_gateway(backend: u16, dead: u16) -> Gateway {
     let port = free_port();
+    let admin = free_port();
     let hash = dwarpal::auth::hash_key_hex(KEY);
+    let admin_hash = dwarpal::auth::hash_key_hex(ADMIN_TOKEN);
     let cfg = format!(
         r#"
 [server]
 listen = "127.0.0.1:{port}"
 threads = 2
+
+[admin]
+listen = "127.0.0.1:{admin}"
+token_sha256 = "{admin_hash}"
 
 [[upstream]]
 name = "echo"
@@ -136,6 +145,8 @@ key_sha256 = "{hash}"
     let gw = Gateway {
         child,
         port,
+        admin,
+        config: path,
         _dir: TempDir(dir),
     };
 
@@ -172,13 +183,23 @@ fn request(
     path: &str,
     headers: &[(&str, &str)],
 ) -> std::io::Result<Response> {
+    request_with_body(port, method, path, headers, "")
+}
+
+fn request_with_body(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> std::io::Result<Response> {
     let mut s = TcpStream::connect(("127.0.0.1", port))?;
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
-    req.push_str("\r\n");
+    req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
     s.write_all(req.as_bytes())?;
     let mut raw = Vec::new();
     s.read_to_end(&mut raw)?;
@@ -290,4 +311,98 @@ fn end_to_end() {
     // An upstream that refuses connections gives a 5xx, not a hang.
     let r = request(p, "GET", "/dead", &[]).unwrap();
     assert!(r.status == 502 || r.status == 503, "got {}", r.status);
+}
+
+#[test]
+fn admin_api_changes_the_gateway_live() {
+    let backend = start_echo_backend();
+    let dead = free_port();
+    let gw = start_gateway(backend, dead);
+    let (p, a) = (gw.port, gw.admin);
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+
+    // Dashboard page is served with a strict content security policy.
+    let r = request(a, "GET", "/", &[]).unwrap();
+    assert_eq!(r.status, 200);
+    assert!(
+        r.header("content-security-policy")
+            .unwrap()
+            .contains("default-src 'none'")
+    );
+    assert!(r.body.contains("Dwarpal"));
+
+    // The API needs the admin token.
+    assert_eq!(request(a, "GET", "/api/config", &[]).unwrap().status, 401);
+    assert_eq!(request(a, "GET", "/api/config", &h).unwrap().status, 200);
+
+    // A new route goes live without a restart.
+    assert_eq!(request(p, "GET", "/v2/items", &[]).unwrap().status, 404);
+    let route = r#"{"name":"v2","path_prefix":"/v2","upstream":"echo","strip_prefix":true}"#;
+    let r = request_with_body(
+        a,
+        "PUT",
+        "/api/routes/v2",
+        &[h[0], ("content-type", "application/json")],
+        route,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = request(p, "GET", "/v2/items", &[]).unwrap();
+    assert_eq!(r.status, 200);
+    assert!(r.body.starts_with("GET /items HTTP/1.1"), "{}", r.body);
+
+    // It was saved to the config file.
+    let saved = dwarpal::config::Config::from_file(&gw.config).unwrap();
+    assert!(saved.routes.iter().any(|r| r.name == "v2"));
+
+    // A key made in the admin API works at once, and stops when deleted.
+    let r = request_with_body(
+        a,
+        "POST",
+        "/api/keys",
+        &h,
+        r#"{"name":"bob","routes":["orders"]}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    let key = v["key"].as_str().unwrap().to_string();
+    assert_eq!(
+        request(p, "GET", "/orders/1", &[("x-api-key", &key)])
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(
+        request(a, "DELETE", "/api/keys/bob", &h).unwrap().status,
+        200
+    );
+    assert_eq!(
+        request(p, "GET", "/orders/1", &[("x-api-key", &key)])
+            .unwrap()
+            .status,
+        401
+    );
+
+    // Stats saw the traffic.
+    let r = request(a, "GET", "/api/stats", &h).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert!(v["total_requests"].as_u64().unwrap() >= 4);
+    assert!(
+        v["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["route"] == "v2")
+    );
+
+    // Edit the file by hand and reload it.
+    let text = std::fs::read_to_string(&gw.config)
+        .unwrap()
+        .replace("path_prefix = \"/v2\"", "path_prefix = \"/v3\"");
+    std::fs::write(&gw.config, text).unwrap();
+    assert_eq!(request(a, "POST", "/api/reload", &h).unwrap().status, 200);
+    assert_eq!(request(p, "GET", "/v3/x", &[]).unwrap().status, 200);
+    assert_eq!(request(p, "GET", "/v2/x", &[]).unwrap().status, 404);
 }

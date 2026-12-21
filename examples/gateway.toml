@@ -8,6 +8,14 @@ listen = "0.0.0.0:8080"
 # api_key_header = "x-api-key"
 # consumer_header = "x-consumer-name"
 
+# Admin API and dashboard. Leave this section out to turn them off.
+# Keep the address on loopback or a private network.
+# Make the token hash with:
+#   printf '%s' 'your-long-random-admin-token' | dwarpal hash-key
+[admin]
+listen = "127.0.0.1:9901"
+token_sha256 = "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9"  # sha256("bar"), demo only
+
 [[upstream]]
 name = "users"
 targets = ["127.0.0.1:3001", "127.0.0.1:3002"]   # round robin
