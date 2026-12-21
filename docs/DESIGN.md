@@ -235,6 +235,27 @@ routes. A consumer's own limit replaces the route's. Buckets live in memory per
 instance; when the map passes 100,000 entries, buckets idle for a minute are
 dropped. Shared state across instances (for example Redis) is planned.
 
+### LLM routes
+
+A route with `[[llm.route]]` limits goes through `src/llm.rs` in both
+engines. After auth and rate limits, the engine reads the request body whole
+and calls `Llm::check`, which may refuse it (400, 413, 429, 503), pick
+another upstream by model, and hand back the provider's key header.
+
+- Core engine: `llm_gate` in `src/fastcore.rs` reads the body (any framing,
+  including the chunked stream an HTTP/2 or HTTP/3 request is turned into),
+  rewrites the upstream head that `prepare` built (length, host, key,
+  signature) and sends head and body in one write. The answer's body is
+  passed piece by piece, without chunk framing, to `Llm::feed`. An
+  `LlmGuard` calls `Llm::finish` when it is dropped, so a request that ends
+  early is still charged.
+- Pingora: `request_filter` reads the body with replay buffering on, so
+  Pingora sends it upstream from that buffer; the buffer is 64 KiB, which
+  caps LLM bodies on this engine. `upstream_peer` uses the picked upstream,
+  `upstream_request_filter` sets the length, host, key and signature,
+  `response_body_filter` feeds the counter and `logging` finishes it.
+- Routes without LLM limits take none of these steps.
+
 ## Roadmap
 
 | Round | Scope |

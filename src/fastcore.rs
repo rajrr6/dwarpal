@@ -740,12 +740,16 @@ impl Chunked {
     }
 }
 
+/// Sees each piece of a body as it passes, without its chunk framing.
+type Tap<'a> = Option<&'a mut dyn FnMut(&[u8])>;
+
 /// Forwards one body from `src` (with `buf` holding bytes already read) to
 /// `dst`. On return `buf` holds any bytes past the body. With `rechunk`, a
 /// body that ends when `src` closes is sent to `dst` chunked, so the client
 /// connection can stay open. With `drop_trailers`, a chunked body's trailer
 /// fields are not passed on: a client must not be able to add header fields
 /// after the gateway has checked and rewritten the head.
+#[allow(clippy::too_many_arguments)]
 async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     framing: Framing,
     src: &mut R,
@@ -754,12 +758,16 @@ async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     read_timeout: Duration,
     rechunk: bool,
     drop_trailers: bool,
+    mut tap: Tap<'_>,
 ) -> io::Result<()> {
     match framing {
         Framing::None => Ok(()),
         Framing::Length(mut left) => loop {
             if !buf.is_empty() {
                 let take = left.min(buf.len() as u64) as usize;
+                if let Some(t) = tap.as_mut() {
+                    t(&buf[..take]);
+                }
                 dst.write_all(&buf[..take]).await?;
                 buf.advance(take);
                 left -= take as u64;
@@ -773,9 +781,11 @@ async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             let mut c = Chunked::default();
             loop {
                 if !buf.is_empty() {
-                    let n = c
-                        .advance(buf)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    let n = match tap.as_mut() {
+                        Some(t) => c.decode(buf, &mut **t),
+                        None => c.advance(buf),
+                    }
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     let keep = if drop_trailers {
                         n.min(c.trailer_at)
                     } else {
@@ -796,6 +806,9 @@ async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         Framing::UntilClose => loop {
             if !buf.is_empty() {
+                if let Some(t) = tap.as_mut() {
+                    t(buf);
+                }
                 if rechunk {
                     let size = format!("{:x}\r\n", buf.len());
                     dst.write_all(size.as_bytes()).await?;
@@ -971,6 +984,7 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Content Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
@@ -1445,6 +1459,10 @@ fn prepare<'r>(
     };
     log.target = Some(target_addr);
 
+    // An LLM route's answer is read for its token counts, so it must come
+    // back unencoded.
+    let llm = rt.llm.as_ref().is_some_and(|l| l.applies_to(&route.name));
+
     // Build the upstream request head. An HTTP/1.0 client's request goes
     // out as HTTP/1.0 too, so the upstream never answers it chunked.
     let api_key_header = rt.cfg.server.api_key_header.as_str();
@@ -1475,6 +1493,7 @@ fn prepare<'r>(
             || eq_hdr(name, "x-forwarded-proto")
             || (log.trace.is_some() && (eq_hdr(name, "traceparent") || eq_hdr(name, "tracestate")))
             || eq_hdr(name, crate::signing::HEADER)
+            || (llm && eq_hdr(name, "accept-encoding"))
         {
             continue;
         }
@@ -1548,6 +1567,7 @@ fn prepare<'r>(
         keepalive,
         framing,
         is_head: method == b"HEAD",
+        llm,
     })
 }
 
@@ -1570,6 +1590,15 @@ enum Answer {
         status: u16,
         error: &'static str,
         message: &'static str,
+        extra: Vec<(&'static str, String)>,
+        reuse: bool,
+    },
+    /// An error whose message is made for this request, such as an LLM
+    /// token limit's.
+    Refused {
+        status: u16,
+        error: &'static str,
+        message: String,
         extra: Vec<(&'static str, String)>,
         reuse: bool,
     },
@@ -1609,7 +1638,8 @@ impl Answer {
         match self {
             Answer::Health { reuse }
             | Answer::Challenge { reuse, .. }
-            | Answer::Error { reuse, .. } => *reuse,
+            | Answer::Error { reuse, .. }
+            | Answer::Refused { reuse, .. } => *reuse,
         }
     }
 }
@@ -1623,6 +1653,9 @@ struct Forward<'r> {
     keepalive: bool,
     framing: Framing,
     is_head: bool,
+    /// The route has LLM token limits: the body is read whole and checked
+    /// before anything goes upstream.
+    llm: bool,
 }
 
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
@@ -1667,6 +1700,13 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
             extra,
             reuse,
         } => respond_error(client, log, *status, error, message, extra, *reuse).await,
+        Answer::Refused {
+            status,
+            error,
+            message,
+            extra,
+            reuse,
+        } => respond_error(client, log, *status, error, message, extra, *reuse).await,
     }
 }
 
@@ -1695,7 +1735,7 @@ async fn exchange<R: AsyncRead + Unpin>(
         ubuf.clear();
         let sent = async {
             conn.write_all(head).await?;
-            copy_body(body, src, buf, &mut conn, CLIENT_IDLE, false, true).await?;
+            copy_body(body, src, buf, &mut conn, CLIENT_IDLE, false, true, None).await?;
             read_response_head(&mut conn, ubuf).await
         }
         .await;
@@ -1707,6 +1747,288 @@ async fn exchange<R: AsyncRead + Unpin>(
     }
 }
 
+// ---------------------------------------------------------------------------
+// LLM routes
+//
+// A route with `[[llm.route]]` limits has its request body read whole and
+// passed to `Llm::check` before anything goes upstream. The check may refuse
+// it, send it to another upstream by model, and add the provider's key. The
+// answer's body is then watched for the token counts the provider reports.
+
+/// Reads a request body whole. `None` when it is larger than `max`.
+async fn read_whole<R: AsyncRead + Unpin>(
+    framing: Framing,
+    src: &mut R,
+    buf: &mut BytesMut,
+    max: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    match framing {
+        Framing::None => Ok(Some(Vec::new())),
+        Framing::Length(n) => {
+            if n > max as u64 {
+                return Ok(None);
+            }
+            let n = n as usize;
+            while buf.len() < n {
+                read_more(src, buf, CLIENT_IDLE).await?;
+            }
+            let body = buf[..n].to_vec();
+            buf.advance(n);
+            Ok(Some(body))
+        }
+        Framing::Chunked => {
+            let mut c = Chunked::default();
+            let mut body = Vec::new();
+            loop {
+                if !buf.is_empty() {
+                    let n = c
+                        .decode(buf, &mut |d| body.extend_from_slice(d))
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    buf.advance(n);
+                    if body.len() > max {
+                        return Ok(None);
+                    }
+                }
+                if c.done() {
+                    return Ok(Some(body));
+                }
+                read_more(src, buf, CLIENT_IDLE).await?;
+            }
+        }
+        Framing::UntilClose => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a request body must have a length",
+        )),
+    }
+}
+
+/// One LLM request's token accounting. Dropping it charges what was used,
+/// so a client that goes away mid-answer is still counted.
+struct LlmGuard<'r> {
+    llm: &'r crate::llm::Llm,
+    ticket: Option<crate::llm::Ticket>,
+}
+
+impl LlmGuard<'_> {
+    fn observe(&mut self, status: u16, buf: &[u8], hdrs: &[Hdr]) {
+        if let Some(t) = &mut self.ticket {
+            let headers: Vec<(&str, &str)> = hdrs
+                .iter()
+                .filter_map(|h| {
+                    Some((
+                        std::str::from_utf8(slice(buf, h.name)).ok()?,
+                        std::str::from_utf8(slice(buf, h.value)).ok()?,
+                    ))
+                })
+                .collect();
+            self.llm.observe(t, status, &headers);
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        if let Some(t) = &mut self.ticket {
+            self.llm.feed(t, chunk);
+        }
+    }
+}
+
+impl Drop for LlmGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(t) = self.ticket.take() {
+            self.llm.finish(t);
+        }
+    }
+}
+
+/// The request's headers as text, for `Llm::check`.
+fn owned_headers(buf: &[u8], hdrs: &[Hdr]) -> Vec<(String, String)> {
+    hdrs.iter()
+        .map(|h| {
+            (
+                String::from_utf8_lossy(slice(buf, h.name)).into_owned(),
+                String::from_utf8_lossy(slice(buf, h.value)).into_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Reads an LLM route's body and checks it. On success the upstream head in
+/// `c.out` carries the body, its length, the provider's key, and the
+/// signature for the upstream it now goes to; `f` points at that upstream.
+#[allow(clippy::too_many_arguments)]
+async fn llm_gate<'r, R: AsyncRead + Unpin>(
+    c: &mut Conn,
+    f: &mut Forward<'r>,
+    headers: &[(String, String)],
+    method: &str,
+    path: &str,
+    src: &mut R,
+    log: &mut ReqLog,
+    rt: &'r Runtime,
+) -> Result<LlmGuard<'r>, Answer> {
+    let llm = rt.llm.as_ref().expect("an LLM route needs [llm]");
+    let route = &rt.cfg.routes[log.route.expect("an LLM route was matched")];
+    let body = match read_whole(f.framing, src, &mut c.buf, llm.max_body_bytes()).await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return Err(Answer::Refused {
+                status: 413,
+                error: "body_too_large",
+                message: format!(
+                    "the request body is larger than {} bytes",
+                    llm.max_body_bytes()
+                ),
+                extra: Vec::new(),
+                reuse: false,
+            });
+        }
+        Err(e) => {
+            log.error = Some(e.to_string());
+            return Err(Answer::Error {
+                status: 400,
+                error: "bad_request",
+                message: "the request body could not be read",
+                extra: Vec::new(),
+                reuse: false,
+            });
+        }
+    };
+    let refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    let decision = llm.check(&crate::llm::LlmRequest {
+        route: &route.name,
+        consumer: log.consumer.as_deref(),
+        client_ip: &c.client_ip,
+        method,
+        path,
+        headers: &refs,
+        body: &body,
+    });
+    let (upstream, set_headers, ticket) = match decision {
+        crate::llm::Decision::Refuse {
+            status,
+            error,
+            message,
+            retry_after,
+        } => {
+            let extra = retry_after
+                .map(|s| vec![("retry-after", s.to_string())])
+                .unwrap_or_default();
+            return Err(Answer::Refused {
+                status,
+                error,
+                message,
+                extra,
+                reuse: f.keepalive,
+            });
+        }
+        crate::llm::Decision::Allow {
+            upstream,
+            set_headers,
+            ticket,
+        } => (upstream, set_headers, ticket),
+    };
+    let guard = LlmGuard {
+        llm,
+        ticket: Some(ticket),
+    };
+
+    // Another upstream for this model: its target, its TLS name as the
+    // host it is asked for, and its signing secret.
+    let mut sign_with = route.upstream.as_str();
+    let mut new_host: Option<&str> = None;
+    if let Some(name) = upstream.as_deref()
+        && name != route.upstream
+    {
+        let Some(u) = rt.cfg.upstream(name) else {
+            return Err(Answer::bad_upstream());
+        };
+        let Some(addr) = rt
+            .balancers
+            .get(name)
+            .and_then(|lb| lb.select(b"", 256))
+            .and_then(|b| b.addr.as_inet().copied())
+        else {
+            return Err(Answer::Error {
+                status: 503,
+                error: "no_healthy_upstream",
+                message: "no healthy upstream target",
+                extra: Vec::new(),
+                reuse: false,
+            });
+        };
+        f.target = addr;
+        f.sni = if u.tls { Some(u.sni.as_str()) } else { None };
+        new_host = f.sni;
+        sign_with = u.name.as_str();
+        log.target = Some(addr);
+    }
+
+    // Rewrite the head: body framing, the host, the provider's key and the
+    // signature change; everything else stays as `prepare` wrote it.
+    let old = std::mem::take(&mut c.out);
+    let mut lines = old.split(|&b| b == b'\n');
+    let request_line = lines.next().unwrap_or(b"");
+    let out = &mut c.out;
+    out.extend_from_slice(request_line);
+    out.push(b'\n');
+    let mut host = String::new();
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        if eq_ic(name, "host") {
+            if new_host.is_some() {
+                continue;
+            }
+            host = String::from_utf8_lossy(line[colon + 1..].trim_ascii()).into_owned();
+        }
+        if eq_ic(name, "content-length")
+            || eq_ic(name, "transfer-encoding")
+            || eq_hdr(name, crate::signing::HEADER)
+            || set_headers.iter().any(|(n, _)| eq_hdr(name, n))
+        {
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    if let Some(h) = new_host {
+        let _ = write!(out, "host: {h}\r\n");
+        host = h.to_string();
+    }
+    for (n, v) in &set_headers {
+        let _ = write!(out, "{n}: {v}\r\n");
+    }
+    if let Some(secret) = rt.signers.get(sign_with) {
+        let line = String::from_utf8_lossy(request_line);
+        let target = line.split(' ').nth(1).unwrap_or("/");
+        let sig = crate::signing::sign(
+            secret,
+            method,
+            target,
+            &host,
+            &log.request_id,
+            log.consumer.as_deref().unwrap_or(""),
+        );
+        let _ = write!(out, "{}: {sig}\r\n", crate::signing::HEADER);
+    }
+    if !body.is_empty() || f.framing != Framing::None {
+        let _ = write!(out, "content-length: {}\r\n", body.len());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(&body);
+    f.framing = Framing::None;
+    Ok(guard)
+}
+
 async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     client: &mut C,
     c: &mut Conn,
@@ -1716,15 +2038,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     shared: &Shared,
     worker: &Worker,
 ) -> io::Result<Next> {
-    let Forward {
-        rate,
-        target: target_addr,
-        sni,
-        upgrade_to,
-        mut keepalive,
-        framing,
-        is_head,
-    } = match prepare(c, head, log, rt, shared) {
+    let mut f = match prepare(c, head, log, rt, shared) {
         Plan::Forward(f) => f,
         Plan::Answer(a) => {
             answer_h1(client, log, &a).await?;
@@ -1737,7 +2051,38 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     let client_minor = head.minor;
-    c.buf.advance(head.len);
+    let mut llm_guard = None;
+    if f.llm {
+        let headers = owned_headers(&c.buf, &head.hdrs);
+        let method = std::str::from_utf8(slice(&c.buf, head.method))
+            .unwrap_or("")
+            .to_string();
+        let path = log.path.clone();
+        c.buf.advance(head.len);
+        match llm_gate(c, &mut f, &headers, &method, &path, client, log, rt).await {
+            Ok(g) => llm_guard = Some(g),
+            Err(a) => {
+                answer_h1(client, log, &a).await?;
+                return Ok(if a.reuse() {
+                    Next::KeepAlive
+                } else {
+                    Next::Close
+                });
+            }
+        }
+    } else {
+        c.buf.advance(head.len);
+    }
+    let Forward {
+        rate,
+        target: target_addr,
+        sni,
+        upgrade_to,
+        mut keepalive,
+        framing,
+        is_head,
+        llm: f_llm,
+    } = f;
     // A request body already read in full goes out with the head.
     let body_now = match framing {
         Framing::Length(n) if n <= COALESCE && n as usize <= c.buf.len() => {
@@ -1823,6 +2168,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         up_keepalive = false;
     }
     log.status = resp.status;
+    if let Some(g) = &mut llm_guard {
+        g.observe(resp.status, ub, &resp.hdrs);
+    }
 
     if resp.status == 101 && upgrade_to.is_some() {
         // Switched: send the 101 on, then pass bytes both ways until one
@@ -1901,6 +2249,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     // A body already read in full goes out in the same write as the head.
     let rframing = match rframing {
         Framing::Length(n) if n <= COALESCE && n as usize <= c.ubuf.len() => {
+            if let Some(g) = &mut llm_guard {
+                g.feed(&c.ubuf[..n as usize]);
+            }
             c.out.extend_from_slice(&c.ubuf[..n as usize]);
             c.ubuf.advance(n as usize);
             Framing::None
@@ -1908,6 +2259,11 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         f => f,
     };
     client.write_all(&c.out).await?;
+    let mut feed = |d: &[u8]| {
+        if let Some(g) = &mut llm_guard {
+            g.feed(d);
+        }
+    };
     copy_body(
         rframing,
         &mut upstream,
@@ -1916,6 +2272,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         UPSTREAM_READ,
         rechunk,
         false,
+        if f_llm { Some(&mut feed) } else { None },
     )
     .await?;
 
@@ -2212,6 +2569,18 @@ async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> 
             let body = error_body(error, message, &log.request_id);
             (*status, Bytes::from(body), extra)
         }
+        Answer::Refused {
+            status,
+            error,
+            message,
+            extra,
+            ..
+        } => {
+            log.status = *status;
+            log.outcome = error;
+            let body = error_body(error, message, &log.request_id);
+            (*status, Bytes::from(body), extra)
+        }
     };
     let mut resp = http::Response::builder()
         .status(status)
@@ -2234,12 +2603,19 @@ async fn mux_body<R: Responder>(
     upstream: &mut Up,
     ubuf: &mut BytesMut,
     out: &mut R,
+    mut llm: Option<&mut LlmGuard<'_>>,
 ) -> io::Result<()> {
+    let mut feed = |d: &[u8]| {
+        if let Some(g) = llm.as_mut() {
+            g.feed(d);
+        }
+    };
     match framing {
         Framing::None => return Ok(()),
         Framing::Length(mut left) => loop {
             if !ubuf.is_empty() {
                 let take = left.min(ubuf.len() as u64) as usize;
+                feed(&ubuf[..take]);
                 out.data(ubuf.split_to(take).freeze()).await?;
                 left -= take as u64;
             }
@@ -2258,6 +2634,7 @@ async fn mux_body<R: Responder>(
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     ubuf.advance(n);
                     if !data.is_empty() {
+                        feed(&data);
                         out.data(data.split().freeze()).await?;
                     }
                 }
@@ -2269,6 +2646,7 @@ async fn mux_body<R: Responder>(
         }
         Framing::UntilClose => loop {
             if !ubuf.is_empty() {
+                feed(ubuf);
                 out.data(ubuf.split().freeze()).await?;
             }
             ubuf.reserve(16 * 1024);
@@ -2422,9 +2800,14 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             return answer_mux(&mut respond, log, &bad_request(message)).await;
         }
     };
-    let f = match prepare(&mut c, &req_head, log, rt, shared) {
+    let mut f = match prepare(&mut c, &req_head, log, rt, shared) {
         Plan::Forward(f) => f,
         Plan::Answer(a) => return answer_mux(&mut respond, log, &a).await,
+    };
+    let headers = if f.llm {
+        owned_headers(&c.buf, &req_head.hdrs)
+    } else {
+        Vec::new()
     };
     c.buf.clear();
 
@@ -2434,6 +2817,25 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
         pending: Bytes::new(),
         finished: false,
     };
+    let mut llm_guard = None;
+    if f.llm {
+        let path = log.path.clone();
+        match llm_gate(
+            &mut c,
+            &mut f,
+            &headers,
+            parts.method.as_str(),
+            &path,
+            &mut src,
+            log,
+            rt,
+        )
+        .await
+        {
+            Ok(g) => llm_guard = Some(g),
+            Err(a) => return answer_mux(&mut respond, log, &a).await,
+        }
+    }
     let (mut upstream, resp) = match exchange(
         worker,
         f.target,
@@ -2488,6 +2890,9 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
         up_keepalive = false;
     }
     log.status = resp.status;
+    if let Some(g) = &mut llm_guard {
+        g.observe(resp.status, ub, &resp.hdrs);
+    }
 
     let mut out = http::Response::builder().status(resp.status);
     if let Some(headers) = out.headers_mut() {
@@ -2520,7 +2925,16 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
     let end = matches!(rframing, Framing::None | Framing::Length(0));
     respond.head(out, end).await?;
     c.ubuf.advance(resp.len);
-    if !end && let Err(e) = mux_body(rframing, &mut upstream, &mut c.ubuf, &mut respond).await {
+    if !end
+        && let Err(e) = mux_body(
+            rframing,
+            &mut upstream,
+            &mut c.ubuf,
+            &mut respond,
+            llm_guard.as_mut(),
+        )
+        .await
+    {
         respond.abort();
         return Err(e);
     }
