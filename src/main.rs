@@ -171,7 +171,7 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     let runtime = match Runtime::build(cfg) {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("dwarpal: cannot resolve upstream targets: {e}");
+            eprintln!("dwarpal: cannot start: {e}");
             return ExitCode::from(1);
         }
     };
@@ -213,6 +213,15 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
                 if t.http2 {
                     settings.enable_h2();
                 }
+                if let Some(ca) = &t.client_auth {
+                    match dwarpal::certs::client_verifier(ca) {
+                        Ok(v) => settings.set_client_cert_verifier(v),
+                        Err(e) => {
+                            eprintln!("dwarpal: cannot load the client CA: {e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
                 svc.add_tls_with_settings(&t.listen, None, settings);
             }
             if let Some(t) = threads {
@@ -226,9 +235,17 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
                 (Some(t), Some(certs)) => {
                     let certs = Arc::clone(certs);
                     let loaded = (|| {
-                        let tls = fastcore::server_tls_config(Arc::clone(&certs), t.http2)?;
+                        let verifier = match &t.client_auth {
+                            Some(ca) => Some(dwarpal::certs::client_verifier(ca)?),
+                            None => None,
+                        };
+                        let tls = fastcore::server_tls_config(
+                            Arc::clone(&certs),
+                            t.http2,
+                            verifier.clone(),
+                        )?;
                         let quic = if t.http3 {
-                            Some(fastcore::quic_server_config(certs)?)
+                            Some(fastcore::quic_server_config(certs, verifier)?)
                         } else {
                             None
                         };

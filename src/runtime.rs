@@ -10,6 +10,8 @@
 
 use crate::auth::KeyStore;
 use crate::config::{Config, ConfigError};
+use crate::llm::Llm;
+use crate::plugins::Plugins;
 use crate::ratelimit::RateLimiter;
 use crate::router::Router;
 use crate::stats::Stats;
@@ -33,7 +35,19 @@ pub struct Runtime {
     pub cfg: Config,
     pub router: Router,
     pub keys: KeyStore,
+    /// JWT checks for `auth = "jwt"` routes.
+    pub jwt: crate::jwt::Verifier,
+    /// Clients known by certificate, for `auth = "mtls"` routes.
+    pub client_certs: crate::auth::CertStore,
+    /// Signing secrets, by upstream name.
+    pub signers: HashMap<String, Arc<Vec<u8>>>,
     pub balancers: HashMap<String, Arc<LoadBalancer<RoundRobin>>>,
+    /// LLM token limits and provider routing, when `[llm]` is set. Token
+    /// buckets and counts carry over from the previous runtime on reload.
+    pub llm: Option<Llm>,
+    /// WebAssembly plugins, compiled from their files when this runtime
+    /// was built.
+    pub plugins: Plugins,
 }
 
 impl fmt::Debug for Runtime {
@@ -74,7 +88,13 @@ impl Runtime {
                 None => {
                     let mut lb = LoadBalancer::<RoundRobin>::try_from_iter(
                         u.targets.iter().map(String::as_str),
-                    )?;
+                    )
+                    .map_err(|e| {
+                        std::io::Error::new(
+                            e.kind(),
+                            format!("cannot resolve upstream '{}' targets: {e}", u.name),
+                        )
+                    })?;
                     if u.health_check_interval_secs > 0 {
                         lb.set_health_check(TcpHealthCheck::new());
                     }
@@ -87,9 +107,28 @@ impl Runtime {
             };
             balancers.insert(u.name.clone(), lb);
         }
+        let llm = cfg
+            .llm
+            .as_ref()
+            .map(|l| match previous.and_then(|p| p.llm.as_ref()) {
+                Some(old) => old.rebuild(l),
+                None => Llm::new(l),
+            });
+        let mut signers = HashMap::new();
+        for u in &cfg.upstreams {
+            if let Some(path) = &u.sign_secret_file {
+                signers.insert(u.name.clone(), Arc::new(crate::signing::load_secret(path)?));
+            }
+        }
+        let plugins = Plugins::load(&cfg.plugins).map_err(std::io::Error::other)?;
         let rt = Runtime {
+            llm,
+            plugins,
             router: Router::new(&cfg.routes),
             keys: KeyStore::new(&cfg.api_keys),
+            jwt: crate::jwt::Verifier::new(&cfg.jwt_issuers)?,
+            client_certs: crate::auth::CertStore::new(&cfg.client_certs),
+            signers,
             balancers,
             cfg,
         };
@@ -319,7 +358,7 @@ impl Shared {
             tokio::task::spawn_blocking(move || Runtime::build_reusing(cfg, Some(&old)))
                 .await
                 .map_err(|e| ApplyError::Io(format!("build failed: {e}")))?
-                .map_err(|e| ApplyError::Io(format!("cannot resolve upstream targets: {e}")))?;
+                .map_err(|e| ApplyError::Io(format!("cannot build the new config: {e}")))?;
         // Check new upstreams before going live, so a dead target is skipped
         // from the first request. Unchanged upstreams keep their health.
         check_now(fresh).await;

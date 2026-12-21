@@ -1,0 +1,145 @@
+# Dwarpal threat model
+
+What Dwarpal protects, from whom, how, and what it leaves to the operator.
+It covers the gateway as built on `main`; features still being built
+(mTLS, JWT, request signing, LLM limits, WebAssembly plugins) get their own
+section when they land. Update this file with any change that adds a
+listener, a secret, a header the gateway trusts, or a way to change config.
+
+## What is worth protecting
+
+| Asset | Where it lives | Harm if lost |
+|---|---|---|
+| Upstream services | behind the gateway | calls that skip a route's key check or limits |
+| API keys | config holds SHA-256 hashes; clients hold the keys | someone calls APIs as another user |
+| Admin token | config holds its hash; operators hold the token | full control: routes, upstreams, keys |
+| Portal invites | config holds hashes and expiry; links hold the token | someone gets a key meant for another user |
+| The config file | disk, written by the gateway | every hash above, all routes and upstream addresses |
+| TLS private keys and the ACME account | files, `cache_dir` (owner-only) | impersonating the gateway's domains |
+| Identity the gateway asserts | `x-consumer-name`, `x-request-id`, `x-forwarded-*`, `traceparent` | an upstream trusts a forged user or client IP |
+| Availability | every listener | an outage for every API behind it |
+
+## Who might attack
+
+- **Anyone on the internet** who can reach the proxy listeners (HTTP,
+  HTTPS, HTTP/2, HTTP/3). The main threat.
+- **An API user with a valid key**, trying to reach routes outside their
+  scope, beat their limit, or pose as another user.
+- **Someone on the network path** between clients and the gateway, or
+  between the gateway and upstreams.
+- **Someone who can reach the admin, metrics or portal listeners.** These
+  are loopback-only over plain HTTP unless the operator opts out.
+- **An upstream that misbehaves**, through bugs or after a compromise,
+  sending malformed or hostile responses.
+
+Out of scope: someone with a shell on the gateway host or write access to
+its config file, and attacks on the upstreams themselves.
+
+## Trust boundaries
+
+```
+ clients ──► proxy listeners ──► router ──► auth + limits ──► upstreams
+                 │                                               ▲
+ operators ──► admin listener ──► live config ──► config file    │
+ API users ──► portal listener ─┘                                │
+ scrapers  ──► metrics listener (read only)                      │
+ ACME CA   ──► /.well-known/acme-challenge/ on the HTTP listener │
+```
+
+Everything left of the proxy listeners is untrusted. Upstreams are trusted
+to serve their own APIs, not to be honest about framing.
+
+## Threats and what stops them
+
+### Reaching an upstream without the route's checks
+
+| Threat | Defence | Where |
+|---|---|---|
+| A path the gateway and the upstream read differently: `/public/../orders`, `//orders`, `/orders;x`, `/%6Frders`, `%2F` | any such path is refused with 400 before routing; only plain canonical paths are routed | `router::path_problem`, both engines |
+| Case tricks: `/ORDERS` reaching a case-insensitive upstream | prefixes match whatever the case; two prefixes that differ only by case are refused in config | `router::prefix_matches`, `config` |
+| A prefix that can never match a canonical path, hiding a route | refused in config | `config::validate` |
+| Request smuggling: two framing headers, repeated `Content-Length`, Transfer-Encoding on HTTP/1.0, bare LF, bad chunk sizes | refused with 400; the upstream gets one canonical framing header | `fastcore::body_framing`, Pingora's parser; fuzzed by `request_head`, `chunked`, `upstream_head` |
+| Trailer fields added after the gateway checked the head | chunked request trailers are dropped | `fastcore::copy_body` |
+
+### Forging identity
+
+| Threat | Defence |
+|---|---|
+| A client sends its own `x-consumer-name`, `x-request-id`, `x-forwarded-for`, `x-forwarded-proto` or trace headers | dropped and set by the gateway, on both engines, over HTTP/1.1, HTTP/2 and HTTP/3 |
+| The same headers spelt with `_` (`x_consumer_name`), which CGI, PHP, Django and Rails read as `-` | dropped under either spelling |
+| A client's API key reaching the upstream | the key header is removed (and its `_` spelling) |
+| Guessing keys or the admin token | 256-bit random secrets (`dwarpal new-key`), SHA-256 hashed, compared in constant time against every entry |
+| Guessing invite tokens | the same 256-bit tokens; failed portal sign-ins and invite uses throttled per IP |
+| Reusing an invite | used invites are removed in the same config change that adds the key, under the config lock |
+
+### Taking over the gateway's config
+
+| Threat | Defence |
+|---|---|
+| Reaching the admin API | own listener; loopback-only over plain HTTP unless `allow_remote`; HTTPS with `[admin.tls]` |
+| Guessing the admin token | constant-time check before the body is read; failed attempts throttled per IP; each attempt and change audited |
+| A change that leaves a broken or weaker config | every change is validated, built and only then swapped in and saved; a key scoped to one route can't silently widen to all routes when that route goes |
+| Overwriting edits made to the file by hand | the gateway refuses changes when the file changed since it last read or wrote it |
+| Leaking hashes through the API | the config view leaves key hashes out |
+| The dashboard or portal running injected script | no inline script, CSP `default-src 'none'` with only the pages' own files, data shown as text, `frame-ancestors 'none'` |
+
+### Denial of service
+
+| Threat | Defence | Gap |
+|---|---|---|
+| Floods of requests | token buckets per route and key (or IP); bucket map capped at 100,000 | limits are per instance, not shared across instances |
+| Slow clients and huge heads | read timeouts; request heads capped at 64 KiB and 100 headers (431 past that); body size limits on admin (1 MiB) and portal (4 KiB) | no per-IP connection cap |
+| A slow or dead upstream | health checks, timeouts, 502/503 | no circuit breaker yet |
+| Floods of spans | bounded span queue that drops rather than blocks | |
+
+### Network attackers
+
+| Threat | Defence | Left to the operator |
+|---|---|---|
+| Reading or changing client traffic | HTTPS, HTTP/2 and HTTP/3 with rustls; certificates reloaded without restart; ACME | use HTTPS for every public listener |
+| Reading or changing upstream traffic | `tls = true` with SNI per upstream | plain HTTP to upstreams is allowed; use it only on trusted networks |
+| Stealing the admin token or API keys on the wire | plain HTTP admin and portal only on loopback by default | `allow_remote` accepts that risk |
+
+### Hostile upstreams
+
+Response heads are parsed with the same strict rules: conflicting or
+repeated framing headers are answered with 502 instead of being passed on,
+and an upstream connection is pooled again only when its response ended
+cleanly.
+`upstream_head` and `chunked` are fuzzed.
+
+## Fuzzing
+
+`fuzz/` holds cargo-fuzz targets, run for two minutes each in CI on changes
+to the code they cover, weekly, and by hand. See [fuzz/README.md](../fuzz/README.md).
+
+| Target | Covers |
+|---|---|
+| `request_head`, `chunked`, `upstream_head` | request parsing, body framing, the head sent upstream |
+| `router` | path checks and route matching: an accepted path decodes to the same segments, and the longest prefix wins |
+| `config` | config loading: never panics, and a loaded config saves and loads back the same |
+| `admin` | the admin API: never panics, and the live config stays valid after any call |
+
+## Known gaps
+
+- **Rate limits are per instance.** Several gateways behind a load balancer
+  each allow the full limit.
+- **Keys have no expiry and no rotation flow.** Delete and re-create a key
+  to rotate it. Invites do expire.
+- **One admin token, all powers.** No roles or per-operator tokens; the
+  audit log names the client IP, not a person.
+- **Audit lines go to stdout** with the access log. Ship them somewhere the
+  gateway host can't rewrite if that matters.
+- **Metrics need no token.** They show route names and traffic, so keep the
+  listener private.
+- **Trace ids are unique, not secret.** Don't use them for anything that
+  needs to be unguessable.
+- **Usage counts in the portal reset on restart.**
+- **ACME HTTP-01 needs port 80** to reach the plain listener.
+
+## Next to add
+
+Duet's mTLS, request signing and JWT checks, the LLM token limits and the
+WebAssembly plugin host each add new trust decisions. Each should add its
+rows here: what it trusts, what it refuses, and how it fails (closed by
+default).

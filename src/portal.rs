@@ -274,6 +274,9 @@ impl PortalApp {
                 // for them, so the portal shows no more of the gateway than
                 // was meant for its users.
                 AuthMode::None => docs(r).is_some(),
+                // Portal users sign in with an API key, which these routes
+                // do not take, so they are not listed.
+                AuthMode::Jwt | AuthMode::Mtls => false,
             })
             .map(|r| {
                 let limit = if r.auth == AuthMode::ApiKey {
@@ -674,6 +677,34 @@ key_sha256 = "{ADMIN_HASH}"
         assert_eq!(me["recent"].as_array().unwrap().len(), 2, "only dave's");
         // An empty scope means every key route.
         assert_eq!(me["routes"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn routes_without_api_keys_are_not_listed() {
+        let dir = std::env::temp_dir().join(format!("dwarpal-portal-jwt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret");
+        std::fs::write(&secret, "a-long-test-secret-of-32-bytes!!").unwrap();
+        let shared = shared(&format!(
+            "[[route]]\nname = \"partners\"\npath_prefix = \"/partners\"\nupstream = \"app\"\nauth = \"jwt\"\n\n[[jwt_issuer]]\nname = \"idp\"\nissuer = \"https://idp.example\"\nhmac_secret_file = \"{}\"\n",
+            secret.display()
+        ));
+        let app = PortalApp::new(Arc::clone(&shared));
+        let token = invite(&shared, new_invite("erin", &[])).await;
+        let key = body(&app.handle(redeem(&token)).await)["key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let me = body(&app.handle(get("/api/me", Some(&key))).await);
+        let names: Vec<&str> = me["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        // A portal user's key cannot call a JWT route, so it is not shown.
+        assert_eq!(names, ["orders", "billing", "status"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

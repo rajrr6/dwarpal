@@ -15,12 +15,32 @@ use std::time::{Duration, Instant};
 const KEY: &str = "test-key-123";
 const ADMIN_TOKEN: &str = "admin-token-123";
 
+/// A port for the gateway to listen on, TCP and UDP (for HTTP/3).
+///
+/// Ports come from below the OS's ephemeral range, which on Linux starts at
+/// 32768. A port the OS picks for `bind(0)` is ephemeral, and it was free
+/// again as soon as this function returned it, so a test backend binding
+/// port 0 or an outgoing connection could take it before the gateway
+/// started: "gateway did not start". Ports handed out here are never given
+/// out by the OS, and a counter keeps two tests in this run from sharing one.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::AtomicU16;
+    const FIRST: u16 = 10_000;
+    const COUNT: u16 = 20_000;
+    // Spread runs by process id, so two test binaries running at once start
+    // far apart.
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = (std::process::id() % u32::from(COUNT)) as u16;
+    for _ in 0..COUNT {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = FIRST + (start.wrapping_add(n) % COUNT);
+        let tcp = TcpListener::bind(("127.0.0.1", port));
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", port));
+        if tcp.is_ok() && udp.is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port between {FIRST} and {}", FIRST + COUNT - 1);
 }
 
 /// Answers every request with its own request head as the body.
@@ -2000,4 +2020,557 @@ fn admin_and_metrics_over_https(engine: &str) {
     let plain = |p: u16, path: &str| request(p, "GET", path, &[]).is_ok_and(|r| r.status == 200);
     assert!(!plain(gw.admin, "/api/status"));
     assert!(!plain(gw.metrics, "/metrics"));
+}
+
+/// An HS256 JWT signed with `secret`.
+fn hs256(secret: &[u8], claims: serde_json::Value) -> String {
+    use base64::Engine as _;
+    let enc = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+    let msg = format!(
+        "{}.{}",
+        enc(br#"{"alg":"HS256","typ":"JWT"}"#),
+        enc(claims.to_string().as_bytes())
+    );
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+    let sig = ring::hmac::sign(&key, msg.as_bytes());
+    format!("{msg}.{}", enc(sig.as_ref()))
+}
+
+#[test]
+fn jwt_routes_and_signed_upstream_requests_core() {
+    jwt_routes_and_signed_upstream_requests("core");
+}
+
+#[test]
+fn jwt_routes_and_signed_upstream_requests_pingora() {
+    jwt_routes_and_signed_upstream_requests("pingora");
+}
+
+fn jwt_routes_and_signed_upstream_requests(engine: &str) {
+    let dir = std::env::temp_dir().join(format!("dwarpal-jwt-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let jwt_secret = b"jwt-secret-jwt-secret-jwt-secret-1234";
+    let sign_secret = b"upstream-secret-upstream-secret-5678";
+    std::fs::write(dir.join("jwt"), jwt_secret).unwrap();
+    std::fs::write(dir.join("sign"), sign_secret).unwrap();
+    let backend = start_echo_backend();
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "signed"
+targets = ["127.0.0.1:{backend}"]
+health_check_interval_secs = 0
+sign_secret_file = "{sign}"
+
+[[route]]
+name = "me"
+path_prefix = "/me"
+upstream = "signed"
+auth = "jwt"
+
+[[jwt_issuer]]
+name = "idp"
+issuer = "https://idp.example"
+audience = ["dwarpal-test"]
+hmac_secret_file = "{jwt}"
+"#,
+        sign = dir.join("sign").display(),
+        jwt = dir.join("jwt").display()
+    );
+    let gw = start_gateway_with(engine, backend, free_port(), &extra);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = |sub: &str, exp: u64, aud: &str| serde_json::json!({ "iss": "https://idp.example", "aud": aud, "sub": sub, "exp": exp });
+
+    // No token, a bad one, an expired one and one for another audience.
+    let r = request(gw.port, "GET", "/me", &[]).unwrap();
+    assert_eq!(r.status, 401);
+    assert!(r.header("www-authenticate").unwrap().starts_with("Bearer"));
+    for token in [
+        "not.a.jwt".to_string(),
+        hs256(
+            b"another-secret-another-secret-0000",
+            claims("u1", now + 300, "dwarpal-test"),
+        ),
+        hs256(jwt_secret, claims("u1", now - 600, "dwarpal-test")),
+        hs256(jwt_secret, claims("u1", now + 300, "elsewhere")),
+    ] {
+        let auth = format!("Bearer {token}");
+        let r = request(gw.port, "GET", "/me", &[("authorization", &auth)]).unwrap();
+        assert_eq!(r.status, 401, "{token}");
+    }
+
+    // A good token gets through; the subject becomes the consumer, a
+    // client's own consumer header and signature are dropped, and the
+    // request is signed.
+    let auth = format!(
+        "Bearer {}",
+        hs256(jwt_secret, claims("user-42", now + 300, "dwarpal-test"))
+    );
+    let r = request(
+        gw.port,
+        "GET",
+        "/me/orders?page=2",
+        &[
+            ("authorization", &auth),
+            ("x-consumer-name", "admin"),
+            ("x-dwarpal-signature", "t=1,v1=forged"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        echoed(&r.body, "x-consumer-name"),
+        ["user-42"],
+        "{}",
+        r.body
+    );
+    let sigs = echoed(&r.body, "x-dwarpal-signature");
+    assert_eq!(sigs.len(), 1, "{}", r.body);
+    let t: i64 = sigs[0]
+        .strip_prefix("t=")
+        .and_then(|s| s.split(',').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let request_id = echoed(&r.body, "x-request-id")[0].clone();
+    let host = echoed(&r.body, "host")[0].clone();
+    let want = dwarpal::signing::sign_at(
+        sign_secret,
+        t,
+        "GET",
+        "/me/orders?page=2",
+        &host,
+        &request_id,
+        "user-42",
+    );
+    assert_eq!(sigs[0], want);
+    // Routes on other upstreams carry no signature.
+    let r = request(gw.port, "GET", "/public/x", &[]).unwrap();
+    assert!(echoed(&r.body, "x-dwarpal-signature").is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sends one request over HTTPS with a client certificate (or none), and
+/// returns the raw response, or an empty string if the handshake failed.
+fn https_request_as(port: u16, request: &[u8], client: Option<(&str, &str)>) -> String {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in
+        CertificateDer::pem_file_iter(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ca.pem"))
+            .unwrap()
+    {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
+    let config = match client {
+        Some((cert, key)) => builder
+            .with_client_auth_cert(
+                CertificateDer::pem_slice_iter(cert.as_bytes())
+                    .map(|c| c.unwrap())
+                    .collect(),
+                PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+            )
+            .unwrap(),
+        None => builder.with_no_client_auth(),
+    };
+    let conn = rustls::ClientConnection::new(
+        std::sync::Arc::new(config),
+        ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut s = rustls::StreamOwned::new(conn, tcp);
+    if s.write_all(request).is_err() {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[test]
+fn mtls_routes_core() {
+    mtls_routes("core");
+}
+
+#[test]
+fn mtls_routes_pingora() {
+    mtls_routes("pingora");
+}
+
+fn mtls_routes(engine: &str) {
+    // A client CA, made for this test: two clients signed by it, and one
+    // signed by a CA the gateway does not trust.
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "dwarpal test client CA");
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let client = |cn: &str, issuer: &rcgen::Issuer<'_, rcgen::KeyPair>| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.distinguished_name.push(rcgen::DnType::CommonName, cn);
+        p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = p.signed_by(&key, issuer).unwrap();
+        let print = hex::encode(dwarpal::auth::cert_print(cert.der()));
+        (cert.pem(), key.serialize_pem(), print)
+    };
+    let (bank_cert, bank_key, bank_print) = client("bank-a", &issuer);
+    let (other_cert, other_key, _) = client("unlisted", &issuer);
+    let rogue_key = rcgen::KeyPair::generate().unwrap();
+    let mut rogue_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    rogue_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    rogue_params.self_signed(&rogue_key).unwrap();
+    let rogue = rcgen::Issuer::new(rogue_params, rogue_key);
+    let (rogue_cert, rogue_key_pem, rogue_print) = client("bank-a", &rogue);
+
+    let dir = std::env::temp_dir().join(format!("dwarpal-mtls-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_file = dir.join("clients-ca.pem");
+    std::fs::write(&ca_file, ca.pem()).unwrap();
+    let extra = format!(
+        r#"
+[server.tls.client_auth]
+ca_file = "{ca}"
+
+[[route]]
+name = "payments"
+path_prefix = "/payments"
+upstream = "echo"
+auth = "mtls"
+
+[[client_cert]]
+name = "bank-a"
+cert_sha256 = "{bank_print}"
+
+[[client_cert]]
+name = "rogue"
+cert_sha256 = "{rogue_print}"
+"#,
+        ca = ca_file.display()
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let req = b"GET /payments/1 HTTP/1.1\r\nHost: localhost\r\nx-consumer-name: admin\r\nConnection: close\r\n\r\n";
+
+    // The listed client gets through, as its own consumer.
+    let text = https_request_as(gw.tls_port, req, Some((&bank_cert, &bank_key)));
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert_eq!(echoed(&text, "x-consumer-name"), ["bank-a"], "{text}");
+    // No certificate, or one the CA signed but the config does not list.
+    let text = https_request_as(gw.tls_port, req, None);
+    assert!(text.starts_with("HTTP/1.1 401"), "{text}");
+    let text = https_request_as(gw.tls_port, req, Some((&other_cert, &other_key)));
+    assert!(text.starts_with("HTTP/1.1 401"), "{text}");
+    // A certificate from an untrusted CA fails the handshake, even though
+    // its fingerprint is listed.
+    let text = https_request_as(gw.tls_port, req, Some((&rogue_cert, &rogue_key_pem)));
+    assert!(!text.contains("200 OK"), "{text}");
+    // Plain HTTP has no certificate.
+    assert_eq!(
+        request(gw.port, "GET", "/payments/1", &[]).unwrap().status,
+        401
+    );
+    // Other routes still work without one.
+    let text = https_request_as(
+        gw.tls_port,
+        b"GET /public/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        None,
+    );
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the stand-in LLM provider saw: one request head and body each.
+type Seen = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// A stand-in LLM provider. It answers in JSON, or with server-sent events
+/// when the body asks for a stream, and reports 200 tokens used either way.
+fn start_llm_backend(tag: &'static str) -> (u16, Seen) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen: Seen = Arc::default();
+    let seen2 = Arc::clone(&seen);
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let seen = Arc::clone(&seen2);
+            thread::spawn(move || serve_llm(s, tag, &seen));
+        }
+    });
+    (port, seen)
+}
+
+fn serve_llm(mut s: TcpStream, tag: &str, seen: &Seen) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())?
+        })
+        .unwrap_or(0);
+    while buf.len() < head_end + len {
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let body = String::from_utf8_lossy(&buf[head_end..head_end + len]).to_string();
+    let stream = body.contains("\"stream\":true");
+    seen.lock().unwrap().push((head, body));
+    let usage = r#"{"prompt_tokens":150,"completion_tokens":50,"total_tokens":200}"#;
+    let out = if stream {
+        let events = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_string(),
+            format!("data: {{\"choices\":[],\"usage\":{usage}}}\n\n"),
+            "data: [DONE]\n\n".to_string(),
+        ];
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-backend: {tag}\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+        );
+        for e in events {
+            out.push_str(&format!("{:x}\r\n{e}\r\n", e.len()));
+        }
+        out.push_str("0\r\n\r\n");
+        out
+    } else {
+        let b = format!("{{\"id\":\"x\",\"usage\":{usage}}}");
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-backend: {tag}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}",
+            b.len()
+        )
+    };
+    let _ = s.write_all(out.as_bytes());
+}
+
+fn seen_header(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().to_string())
+    })
+}
+
+#[test]
+fn llm_token_limits_core() {
+    llm_token_limits("core");
+}
+
+#[test]
+fn llm_token_limits_pingora() {
+    llm_token_limits("pingora");
+}
+
+fn llm_token_limits(engine: &str) {
+    let (small, small_seen) = start_llm_backend("small");
+    let (big, big_seen) = start_llm_backend("big");
+    // The provider key comes from an environment variable; PATH is one the
+    // gateway always inherits, so the test knows the value it should send.
+    let path_var = std::env::var("PATH").unwrap();
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "small-llm"
+targets = ["127.0.0.1:{small}"]
+health_check_interval_secs = 0
+
+[[upstream]]
+name = "big-llm"
+targets = ["127.0.0.1:{big}"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "chat"
+path_prefix = "/v1"
+upstream = "small-llm"
+auth = "api_key"
+
+[llm]
+max_body_bytes = 4096
+
+[[llm.route]]
+route = "chat"
+tokens_per_minute = 300
+max_tokens_per_request = 100
+
+[[llm.route.provider]]
+upstream = "big-llm"
+models = ["big-*"]
+key_env = "PATH"
+
+[[llm.route.provider]]
+upstream = "small-llm"
+"#
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let key = [
+        ("x-api-key", KEY),
+        ("authorization", "Bearer client-own-key"),
+    ];
+
+    // Too many output tokens asked for: refused, nothing used.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/v1/chat",
+        &key,
+        r#"{"model":"small","max_tokens":500}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("too_many_tokens"), "{}", r.body);
+
+    // Too large a body.
+    let huge = format!(r#"{{"model":"small","pad":"{}"}}"#, "x".repeat(5000));
+    let r = request_with_body(gw.port, "POST", "/v1/chat", &key, &huge).unwrap();
+    assert_eq!(r.status, 413, "{}", r.body);
+
+    // A streamed answer from the route's own upstream, with a chunked
+    // request body: the provider gets it whole, with a length.
+    let body = r#"{"model":"small","max_tokens":10,"stream":true}"#;
+    let raw_req = format!(
+        "POST /v1/chat HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-api-key: {KEY}\r\naccept-encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+        body.len()
+    );
+    let text = raw(gw.port, raw_req.as_bytes());
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains("x-backend: small"), "{text}");
+    assert!(text.contains("[DONE]"), "{text}");
+    {
+        let seen = small_seen.lock().unwrap();
+        let (head, got) = seen.last().unwrap();
+        assert_eq!(got, body);
+        assert_eq!(
+            seen_header(head, "content-length").as_deref(),
+            Some(body.len().to_string().as_str())
+        );
+        assert_eq!(seen_header(head, "transfer-encoding"), None);
+        assert_eq!(seen_header(head, "accept-encoding"), None);
+    }
+
+    // A model for the other provider: it goes there, with the provider's
+    // key in place of the client's.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/v1/chat",
+        &key,
+        r#"{"model":"big-1","max_tokens":10}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-backend"), Some("big"));
+    {
+        let seen = big_seen.lock().unwrap();
+        let (head, _) = seen.last().unwrap();
+        assert_eq!(
+            seen_header(head, "authorization"),
+            Some(format!("Bearer {path_var}"))
+        );
+        assert_eq!(
+            seen_header(head, "x-consumer-name").as_deref(),
+            Some("alice")
+        );
+    }
+
+    // Each answer reported 200 tokens: 400 of the 300 a minute are used,
+    // so the next request waits.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/v1/chat",
+        &key,
+        r#"{"model":"small","max_tokens":10}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert!(r.body.contains("token_limit"), "{}", r.body);
+    assert!(r.header("retry-after").is_some());
+    assert_eq!(small_seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn llm_routes_over_http2_core() {
+    llm_routes_over_http2("core");
+}
+
+#[test]
+fn llm_routes_over_http2_pingora() {
+    llm_routes_over_http2("pingora");
+}
+
+fn llm_routes_over_http2(engine: &str) {
+    let (small, small_seen) = start_llm_backend("small");
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "small-llm"
+targets = ["127.0.0.1:{small}"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "chat"
+path_prefix = "/v1"
+upstream = "small-llm"
+
+[[llm.route]]
+route = "chat"
+tokens_per_minute = 100000
+"#
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let stream = br#"{"model":"m","max_tokens":10,"stream":true}"#.to_vec();
+    let plain = br#"{"model":"m","max_tokens":10}"#.to_vec();
+    let (alpn, replies) = h2_requests(
+        gw.tls_port,
+        vec![
+            (
+                "POST",
+                "/v1/chat".to_string(),
+                Vec::new(),
+                Some(stream.clone()),
+            ),
+            (
+                "POST",
+                "/v1/chat".to_string(),
+                vec![("content-length", plain.len().to_string())],
+                Some(plain.clone()),
+            ),
+        ],
+    );
+    assert_eq!(alpn, "h2");
+    for r in &replies {
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+    assert!(String::from_utf8_lossy(&replies[0].body).contains("[DONE]"));
+    assert!(String::from_utf8_lossy(&replies[1].body).contains("total_tokens"));
+    let seen = small_seen.lock().unwrap();
+    let bodies: Vec<&str> = seen.iter().map(|(_, b)| b.as_str()).collect();
+    assert!(bodies.contains(&std::str::from_utf8(&stream).unwrap()));
+    assert!(bodies.contains(&std::str::from_utf8(&plain).unwrap()));
 }

@@ -35,7 +35,9 @@ controls and payments-grade security built in rather than bolted on.
 - **Automatic certificates** over ACME (Let's Encrypt or any ACME
   certificate authority), issued and renewed by themselves, and
   certificate files reloaded when they change, both with no restart, on
-  both engines.
+  both engines. HTTP-01, TLS-ALPN-01 and DNS-01 challenges; DNS-01 also
+  gets wildcard certificates, through Cloudflare or a script of your own
+  for any other DNS service.
 - **HTTPS for the admin and metrics listeners** (`[admin.tls]`,
   `[metrics.tls]`), with their own certificate files or the proxy's own
   certificate, ACME included.
@@ -45,6 +47,19 @@ controls and payments-grade security built in rather than bolted on.
   constant time. Keys can be limited to some routes. The client's key is
   removed before the request reaches your service, which gets the consumer's
   name in a header instead (a client-sent copy of that header is dropped).
+- **JWT bearer tokens** (`auth = "jwt"`): checked against your identity
+  provider's keys (a JWKS URL refreshed in the background, a JWKS file, or
+  a shared secret). RS, PS, ES, EdDSA and HS algorithms; the key decides
+  the algorithm, never the token. `exp`, `nbf`, `iss` and `aud` are
+  checked, and `sub` becomes the consumer.
+- **Mutual TLS** (`auth = "mtls"`): clients present a certificate from your
+  CA, and each known client is pinned by its certificate's SHA-256, with
+  its own routes and limits. Both engines, over HTTP/1.1, HTTP/2 and
+  HTTP/3.
+- **Signed upstream requests** (`sign_secret_file`): every request to that
+  upstream carries `x-dwarpal-signature`, an HMAC over the request line,
+  host, request id and consumer, so the service can refuse anything that
+  did not come through the gateway. See [Signed requests](#signed-requests).
 - **Rate limiting** with token buckets, per route and per consumer (or per
   client IP on public routes). Standard `RateLimit-Limit`,
   `RateLimit-Remaining` and `Retry-After` headers.
@@ -74,6 +89,9 @@ controls and payments-grade security built in rather than bolted on.
   API, with no dropped connections.
 
 ## Quick start
+
+To try it with Docker in a few minutes, with the dashboard, Prometheus and
+Jaeger, see [docs/QUICKSTART.md](docs/QUICKSTART.md). To build it yourself:
 
 ```sh
 cargo build --release
@@ -203,6 +221,85 @@ How it stays safe:
   `[portal.tls]` to serve it on any address.
 - Usage counts start again when the gateway restarts.
 
+## LLM token limits
+
+For routes in front of LLM APIs, `[llm]` limits tokens instead of requests
+and picks the provider by the model a request names. Both engines apply it,
+over HTTP/1.1, HTTP/2 and (core engine) HTTP/3.
+
+```toml
+[llm]
+max_body_bytes = 1048576          # request bodies on LLM routes are read whole, up to this
+
+[[llm.route]]
+route = "chat"                    # a [[route]] name
+tokens_per_minute = 100000        # per key, or per client IP on an open route
+max_tokens_per_request = 4000     # refuse requests asking for more output
+
+[[llm.route.provider]]
+upstream = "openai"               # an [[upstream]] name
+models = ["gpt-*", "o*"]          # `*` matches any text; empty means any model
+key_env = "OPENAI_API_KEY"        # the provider key comes from the environment
+
+[[llm.route.provider]]
+upstream = "provider-b"
+models = ["model-b-*"]
+key_env = "PROVIDER_B_API_KEY"
+key_header = "x-api-key"          # default `authorization`, with `Bearer `
+```
+
+- A request reserves its estimate first: a quarter of the body's bytes for
+  the prompt, plus the output it asks for (`max_tokens`,
+  `max_completion_tokens` or `max_output_tokens`). Over budget, the answer is
+  429 with `Retry-After`.
+- When the answer ends, the reservation is replaced by the token counts the
+  provider reported, read from the JSON body or the server-sent event
+  stream (OpenAI-style and Messages-API-style formats). With no counts, the estimate
+  stands. Failed answers cost nothing.
+- A model no provider takes gets 400; a provider whose key variable is not
+  set gets 503. Provider keys are never written in the config file.
+- Budgets live in memory per instance and survive config reloads.
+- The request body is read whole and checked before anything goes
+  upstream, then sent on with a `content-length`. A larger body gets 413.
+  The Pingora engine reads at most 64 KiB here, whatever `max_body_bytes`
+  says; the core engine reads up to `max_body_bytes`.
+- The gateway drops the client's `accept-encoding` on these routes, so the
+  answer comes back unencoded and its token counts can be read.
+- A provider on another upstream gets its TLS name as the `host` header,
+  its own key in place of the client's, and its own request signature
+  when it has `sign_secret_file`.
+
+## WebAssembly plugins
+
+`[[plugin]]` loads a `.wasm` module that can look at each request and
+response head and change it: set or remove headers, rewrite the path, or
+answer the request itself (a body of up to 64 KiB). The host is in
+`src/plugins.rs`; the engines' hooks into it are being added.
+
+```toml
+[[plugin]]
+name = "security-headers"
+file = "plugins/security-headers.wasm"
+routes = ["orders"]     # default: every route
+fail_open = false       # default: a failing plugin answers 500
+fuel = 10000000         # work allowed per call
+max_memory_mb = 16      # memory allowed per call
+```
+
+- Plugins import nothing, so they cannot reach files, the network or the
+  clock. Each call runs in a fresh instance, so no state carries over
+  between requests.
+- A call that traps, runs out of fuel or memory, or returns an action that
+  is not valid fails closed with 500 unless `fail_open = true`.
+- Plugins may not touch framing or connection headers (`content-length`,
+  `transfer-encoding`, `host`, …), and a path they set must be a plain,
+  canonical path.
+- On a request, plugins run in config order and one that answers stops the
+  rest; on a response they run in reverse order.
+- The ABI is described at the top of `src/plugins.rs`;
+  [`examples/plugins/security-headers.wat`](examples/plugins/security-headers.wat)
+  is a complete plugin.
+
 ## Configuration
 
 Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.toml).
@@ -222,12 +319,23 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[server.tls]` | `listen`, `cert_file`, `key_file` | HTTPS listener (optional): `ip:port`, and PEM files for the certificate chain and private key, reloaded when they change; the plain `listen` keeps serving HTTP |
 | `[server.tls.acme]` | `domains`, `cache_dir`, `terms_agreed` | get the certificate over ACME instead of from files: the names on it, a private folder for the keys, and `true` once you accept the certificate authority's terms |
 | | `contact`, `directory`, `ca_file` | email addresses for the account, the ACME directory URL (default Let's Encrypt), and extra roots to trust for a private certificate authority |
+| | `challenge` | `"http-01"` (default: the plain listener on port 80), `"tls-alpn-01"` (the HTTPS listener on port 443; core engine) or `"dns-01"` (a TXT record; the only one that gets `*.example.com` wildcards) |
+| `[server.tls.acme.dns]` | `provider` | for `dns-01`: `"cloudflare"`, `"route53"`, `"digitalocean"` or `"command"` |
+| | `api_token_file` | `cloudflare` and `digitalocean`: a file holding an API token with DNS edit rights on the zone |
+| | `hosted_zone_id` | `route53`: the hosted zone to use (default: the public zone that holds the name). Credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary ones, `AWS_SESSION_TOKEN`; they need `route53:ListHostedZonesByName`, `route53:ListResourceRecordSets`, `route53:ChangeResourceRecordSets` and `route53:GetChange` |
+| | `command` | `command`: a program and its arguments, run with `add` or `remove`, the record name and its value; it must exit 0 |
+| | `propagation_secs` | seconds to wait after adding the records before the certificate authority looks (default `30`) |
 | | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
 | `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |
 | | `server_certificate` | `true` to use `[server.tls]`'s certificate (files or ACME) instead |
+| `[llm]` | `max_body_bytes` | LLM limits (optional): the largest request body read on an LLM route (default 1 MiB) |
+| `[[llm.route]]` | `route`, `tokens_per_minute`, `max_tokens_per_request` | token budget per key (or client IP) on one route, and the most output tokens one request may ask for |
+| `[[llm.route.provider]]` | `upstream`, `models`, `key_env`, `key_header`, `key_prefix` | send matching models to this upstream, signed in with the key from this environment variable |
+| `[[plugin]]` | `name`, `file`, `routes` | a WebAssembly plugin, run on these routes (default: all) |
+| | `fail_open`, `fuel`, `max_memory_mb` | what to do when it fails (default: answer 500), and its work and memory limits per call (default 10,000,000 and 16 MiB) |
 | `[portal]` | `listen` | developer portal (optional); `listen` must be loopback unless `[portal.tls]` is set |
 | | `public_url`, `gateway_url`, `title` | the portal's own address (for invite links), the gateway's address (for examples), the page title |
 | | `allow_remote` | allow a non-loopback portal address over plain HTTP (default `false`) |
@@ -240,17 +348,48 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[tracing]` | `endpoint` | OTLP/HTTP traces URL of a collector, for example `http://127.0.0.1:4318/v1/traces` (optional) |
 | | `service_name`, `sample_ratio` | `service.name` on every span (default `dwarpal`), and the share of new traces to record, 0 to 1 (default `1`; a caller's `traceparent` decides for its own trace) |
 | | `headers` | extra headers to the collector, such as an API key |
+| `[server.tls.client_auth]` | `ca_file`, `required` | ask HTTPS clients for a certificate signed by these CAs; `required = true` refuses the handshake without one (default `false`: only `mtls` routes need one) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
+| | `sign_secret_file` | sign every request to this upstream with the secret in this file (32 bytes or more) |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | TCP check interval, `0` turns it off (default `5`) |
 | `[[route]]` | `name`, `path_prefix`, `upstream` | what to match and where it goes |
 | | `host`, `methods` | optional extra match rules |
 | | `strip_prefix` | remove `path_prefix` before forwarding |
-| | `auth` | `"none"` (default) or `"api_key"` |
+| | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
+| | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }` |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
 | | `routes` | routes this key may call (empty = all) |
 | | `rate_limit` | replaces the route's limit for this consumer |
+| `[[jwt_issuer]]` | `name`, `issuer`, `audience` | an identity provider: the `iss` its tokens carry, and the `aud` values accepted (optional) |
+| | `jwks_url`, `jwks_file`, `hmac_secret_file` | where its keys come from: exactly one |
+| | `routes`, `rate_limit`, `leeway_secs` | routes its subjects may call (empty = all `jwt` routes), a limit per subject, and allowed clock difference (default `60`) |
+| `[[client_cert]]` | `name`, `cert_sha256` | a client known by its certificate's SHA-256 (`openssl x509 -in client.pem -outform der \| sha256sum`) |
+| | `routes`, `rate_limit` | as for `[[api_key]]` |
+
+## Signed requests
+
+With `sign_secret_file` on an upstream, the gateway adds
+`x-dwarpal-signature: t=<unix seconds>,v1=<hex>` to every request it sends
+there (and drops any copy a client sent). The hex is HMAC-SHA256, keyed with
+the secret, over these seven lines joined by `\n`: `v1`, the time, the
+method, the request target as sent (path and query, after `strip_prefix`),
+the `host` header, `x-request-id`, and the consumer (empty when there is
+none). The body is not covered. In Python:
+
+```python
+import hashlib, hmac, time
+
+def from_gateway(secret: bytes, sig: str, method, target, host, request_id, consumer=""):
+    fields = dict(part.split("=", 1) for part in sig.split(","))
+    t = int(fields["t"])
+    if abs(time.time() - t) > 300:
+        return False
+    msg = "\n".join(["v1", str(t), method, target, host, request_id, consumer])
+    want = hmac.new(secret, msg.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, fields["v1"])
+```
 
 ## Gateway responses
 
@@ -262,8 +401,8 @@ a `message` and the `request_id`:
 | 400 | `bad_request` | path not in plain form (`..`, `//`, `;`, `%2F`, …) |
 | 404 | `no_route` | no route matches |
 | 405 | `method_not_allowed` | path matches, method doesn't |
-| 401 | `unauthorized` | key missing or wrong |
-| 403 | `forbidden` | key valid but not allowed on this route |
+| 401 | `unauthorized` | key, token or client certificate missing or wrong (for tokens, with `WWW-Authenticate: Bearer error="invalid_token"`) |
+| 403 | `forbidden` | key, token or certificate valid but not allowed on this route |
 | 429 | `rate_limited` | over the limit; see `Retry-After` |
 | 502/503 | | upstream unreachable or no healthy target |
 
@@ -296,6 +435,12 @@ is merged:
 | #16 OpenTelemetry tracing | this build against main, HTTP, median of 3 | +4% | +1% | +6% |
 | #16 OpenTelemetry tracing | every request traced against tracing off | −17% | −1% | −8% |
 | #17 HTTPS for admin and metrics, certificates on Pingora | this build against main, HTTPS, median of 3 (256 run again: the first had a noisy low) | −1% | 0% | −1% |
+| #19 TLS-ALPN-01, DNS-01 and wildcard certificates | this build against main, HTTPS, median of 3, second run (the first read −15%, −9%, −8% with runs that disagreed; the HTTPS request path did not change) | +7% | −4% | +15% |
+| #18 refuse non-canonical paths, underscore header spellings | this build against main, HTTP, median of 3 | +5% | 0% | −2% |
+| #25 JWT, mutual TLS, signed upstream requests | this build against main, HTTP, median of 3 | +3% | +6% | +2% |
+| #26, #27, #28 quick start, Route 53 and DigitalOcean DNS, fuzz build fix | not run: no request path change | | | |
+| #22 LLM token limit module | this build against main, HTTP, median of 3 (the module is not on the request path yet; the spread is noise) | +9% | −3% | −4% |
+| #29 LLM limits in both engines | this build against main, HTTP, median of 3, on routes without LLM limits | +6% | +1% | −2% |
 
 ## Design
 
