@@ -38,6 +38,27 @@ services:
       - ../tests/data:/certs:ro
     profiles: ["dwarpal-base"]
 
+  # The same route behind an API key, on this build and on an older one,
+  # to measure the key checks and per-consumer counters. Run with
+  # KEY_HEADER="x-api-key: bench-key-not-a-secret".
+  dwarpal-keyed:
+    image: ${DWARPAL_IMAGE:-dwarpal:bench}
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    command: ["run", "--config", "/etc/dwarpal/gateway.toml"]
+    volumes:
+      - ./configs/dwarpal-keyed.toml:/etc/dwarpal/gateway.toml:ro
+    profiles: ["dwarpal-keyed"]
+
+  dwarpal-base-keyed:
+    image: ${DWARPAL_BASE_IMAGE:-dwarpal:base}
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    command: ["run", "--config", "/etc/dwarpal/gateway.toml"]
+    volumes:
+      - ./configs/dwarpal-keyed.toml:/etc/dwarpal/gateway.toml:ro
+    profiles: ["dwarpal-base-keyed"]
+
   # The core engine with tracing on, every request sampled, into a sink
   # that answers 200 to every batch.
   dwarpal-tracing:

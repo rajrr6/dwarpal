@@ -11,6 +11,8 @@
 #   bench/run.sh dwarpal-pingora    # Dwarpal on the Pingora engine
 #   bench/run.sh dwarpal-base dwarpal   # this build against an older one
 #   bench/run.sh dwarpal-tracing    # tracing on, every request sampled
+#   KEY_HEADER="x-api-key: bench-key-not-a-secret" \
+#     bench/run.sh dwarpal-base-keyed dwarpal-keyed   # behind an API key
 #
 # Needs: docker with compose, oha (cargo install oha), python3, taskset.
 # Settings (environment): CONCURRENCY, DURATION, WARMUP, GATEWAY_CPUS,
@@ -19,7 +21,8 @@
 # NGINX_IMAGE (default nginx:1.29.8, the Debian build), SCHEME (http, https,
 # h2 or h3; all but http cover dwarpal and nginx, with the test certificate
 # from tests/data; h3 uses bench/h3load, built on first use), H2_PARALLEL
-# (streams per connection with SCHEME=h2, default 1).
+# (streams per connection with SCHEME=h2, default 1), KEY_HEADER (a header
+# sent with every request, for the keyed gateways).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -38,16 +41,20 @@ if [ "$SCHEME" = h3 ] && [ ! -x "$H3LOAD" ]; then
     (cd h3load && cargo build --release --quiet)
 fi
 declare -A TLS_PORT=([dwarpal]=8443 [nginx]=8444 [dwarpal-base]=8443)
-declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084 [dwarpal-pingora]=8085 [dwarpal-base]=8081 [dwarpal-tracing]=8086)
+declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084 [dwarpal-pingora]=8085 [dwarpal-base]=8081 [dwarpal-tracing]=8086 [dwarpal-keyed]=8087 [dwarpal-base-keyed]=8087)
 
 for tool in docker oha python3 taskset curl; do
     command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 1; }
 done
 mkdir -p "$OUT"
+# KEY_HEADER ("name: value") is sent with every request, for gateways that
+# need an API key. The upstream and the others ignore it.
+key=()
+if [ -n "${KEY_HEADER:-}" ]; then key=(-H "$KEY_HEADER"); fi
 
 wait_for() {
     for _ in $(seq 1 120); do
-        if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/api/")" = 200 ]; then return 0; fi
+        if [ "$(curl -s -o /dev/null -w '%{http_code}' "${key[@]}" "http://127.0.0.1:$1/api/")" = 200 ]; then return 0; fi
         sleep 0.5
     done
     echo "port $1 never answered 200" >&2
@@ -80,7 +87,7 @@ run_load() {
     if [ -n "$h3" ]; then
         taskset -c "$LOADGEN_CPUS" "$H3LOAD" "$url" 64 "$WARMUP" ../tests/data/ca.pem > /dev/null || true
     else
-        taskset -c "$LOADGEN_CPUS" oha -z "$WARMUP" -c 64 "${tls[@]}" --no-tui --output-format quiet "$url" || true
+        taskset -c "$LOADGEN_CPUS" oha -z "$WARMUP" -c 64 "${tls[@]}" "${key[@]}" --no-tui --output-format quiet "$url" || true
     fi
     for c in $CONCURRENCY; do
         local mem="$OUT/$name-c$c.mem" sampler=""
@@ -92,7 +99,7 @@ run_load() {
             taskset -c "$LOADGEN_CPUS" "$H3LOAD" "$url" "$c" "$DURATION" ../tests/data/ca.pem \
                 > "$OUT/$name-c$c.json"
         else
-            taskset -c "$LOADGEN_CPUS" oha -z "$DURATION" -c "$c" "${tls[@]}" --no-tui --output-format json \
+            taskset -c "$LOADGEN_CPUS" oha -z "$DURATION" -c "$c" "${tls[@]}" "${key[@]}" --no-tui --output-format json \
                 "$url" > "$OUT/$name-c$c.json"
         fi
         if [ -n "$sampler" ]; then kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null || true; fi
