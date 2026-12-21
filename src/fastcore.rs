@@ -1437,6 +1437,54 @@ fn prepare<'r>(
         rate = Some(d);
     }
 
+    // Plugins, after auth and rate limits: they may change the request
+    // head or answer it themselves. They never see the gateway's API key.
+    let plugins = rt.plugins.applies_to(&route.name);
+    let mut plugin = None;
+    if plugins {
+        let key_header = rt.cfg.server.api_key_header.as_str();
+        let headers: Vec<(&str, &str)> = head
+            .hdrs
+            .iter()
+            .filter(|h| !eq_hdr(slice(b, h.name), key_header))
+            .filter_map(|h| {
+                Some((
+                    std::str::from_utf8(slice(b, h.name)).ok()?,
+                    std::str::from_utf8(slice(b, h.value)).ok()?,
+                ))
+            })
+            .collect();
+        let action = rt.plugins.on_request(&crate::plugins::RequestView {
+            method: method_str,
+            path,
+            query: target_str.split_once('?').map(|(_, q)| q),
+            headers: &headers,
+            route: &route.name,
+            consumer: log.consumer.as_deref(),
+            client_ip: &c.client_ip,
+        });
+        if let Some(a) = action.respond {
+            return Plan::Answer(Answer::Plugin {
+                status: a.status,
+                headers: a.headers,
+                body: a.body,
+                reuse: can_reuse,
+            });
+        }
+        plugin = Some(action);
+    }
+    // A plugin's path replaces the request's, before the route's own
+    // prefix is stripped; the query stays.
+    let plugin_target =
+        plugin
+            .as_ref()
+            .and_then(|a| a.path.as_ref())
+            .map(|p| match target_str.split_once('?') {
+                Some((_, q)) => format!("{p}?{q}"),
+                None => p.clone(),
+            });
+    let target_str = plugin_target.as_deref().unwrap_or(target_str);
+
     // Pick a healthy target.
     let sni: Option<&str> = rt
         .cfg
@@ -1475,7 +1523,7 @@ fn prepare<'r>(
     if route.strip_prefix {
         out.extend_from_slice(router::strip_path_prefix(&route.path_prefix, target_str).as_bytes());
     } else {
-        out.extend_from_slice(target);
+        out.extend_from_slice(target_str.as_bytes());
     }
     let target_end = out.len();
     out.extend_from_slice(if head.minor == 1 {
@@ -1494,6 +1542,10 @@ fn prepare<'r>(
             || (log.trace.is_some() && (eq_hdr(name, "traceparent") || eq_hdr(name, "tracestate")))
             || eq_hdr(name, crate::signing::HEADER)
             || (llm && eq_hdr(name, "accept-encoding"))
+            || plugin.as_ref().is_some_and(|a| {
+                a.remove_headers.iter().any(|n| eq_hdr(name, n))
+                    || a.set_headers.iter().any(|(n, _)| eq_hdr(name, n))
+            })
         {
             continue;
         }
@@ -1519,6 +1571,13 @@ fn prepare<'r>(
         out.extend_from_slice(b": ");
         out.extend_from_slice(slice(b, h.value));
         out.extend_from_slice(b"\r\n");
+    }
+    if let Some(a) = &plugin {
+        for (n, v) in &a.set_headers {
+            if !gateway_sets(n, api_key_header, consumer_header) {
+                let _ = write!(out, "{n}: {v}\r\n");
+            }
+        }
     }
     if let Some(name) = &log.consumer {
         let _ = write!(out, "{consumer_header}: {name}\r\n");
@@ -1568,7 +1627,78 @@ fn prepare<'r>(
         framing,
         is_head: method == b"HEAD",
         llm,
+        plugins,
     })
+}
+
+/// Request headers only the gateway writes: a plugin's values for them
+/// are dropped.
+pub(crate) fn gateway_sets(name: &str, api_key_header: &str, consumer_header: &str) -> bool {
+    let n = name.as_bytes();
+    [
+        api_key_header,
+        consumer_header,
+        "x-request-id",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "traceparent",
+        "tracestate",
+        crate::signing::HEADER,
+    ]
+    .iter()
+    .any(|h| eq_hdr(n, h))
+}
+
+/// Response headers only the gateway writes.
+pub(crate) fn gateway_sets_response(name: &str) -> bool {
+    let n = name.as_bytes();
+    [
+        "x-request-id",
+        "ratelimit-limit",
+        "ratelimit-remaining",
+        "alt-svc",
+    ]
+    .iter()
+    .any(|h| eq_hdr(n, h))
+}
+
+/// Runs the response plugins on an upstream head. `None`: one failed
+/// closed, and the client gets a 500 instead.
+fn plugin_response(
+    rt: &Runtime,
+    log: &ReqLog,
+    status: u16,
+    buf: &[u8],
+    hdrs: &[Hdr],
+) -> Option<crate::plugins::ResponseAction> {
+    let route = &rt.cfg.routes[log.route?];
+    let headers: Vec<(&str, &str)> = hdrs
+        .iter()
+        .filter(|h| !hop_by_hop(slice(buf, h.name)))
+        .filter_map(|h| {
+            Some((
+                std::str::from_utf8(slice(buf, h.name)).ok()?,
+                std::str::from_utf8(slice(buf, h.value)).ok()?,
+            ))
+        })
+        .collect();
+    let a = rt.plugins.on_response(&crate::plugins::ResponseView {
+        route: &route.name,
+        consumer: log.consumer.as_deref(),
+        status,
+        headers: &headers,
+    });
+    (!a.fail).then_some(a)
+}
+
+fn plugin_failed() -> Answer {
+    Answer::Error {
+        status: 500,
+        error: "plugin_failed",
+        message: "a gateway plugin failed",
+        extra: Vec::new(),
+        reuse: false,
+    }
 }
 
 /// What `prepare` decided for one request.
@@ -1591,6 +1721,13 @@ enum Answer {
         error: &'static str,
         message: &'static str,
         extra: Vec<(&'static str, String)>,
+        reuse: bool,
+    },
+    /// A plugin's own answer.
+    Plugin {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
         reuse: bool,
     },
     /// An error whose message is made for this request, such as an LLM
@@ -1639,6 +1776,7 @@ impl Answer {
             Answer::Health { reuse }
             | Answer::Challenge { reuse, .. }
             | Answer::Error { reuse, .. }
+            | Answer::Plugin { reuse, .. }
             | Answer::Refused { reuse, .. } => *reuse,
         }
     }
@@ -1656,6 +1794,8 @@ struct Forward<'r> {
     /// The route has LLM token limits: the body is read whole and checked
     /// before anything goes upstream.
     llm: bool,
+    /// Plugins run on this route's responses.
+    plugins: bool,
 }
 
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
@@ -1707,6 +1847,38 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
             extra,
             reuse,
         } => respond_error(client, log, *status, error, message, extra, *reuse).await,
+        Answer::Plugin {
+            status,
+            headers,
+            body,
+            reuse,
+        } => {
+            log.status = *status;
+            log.outcome = "plugin";
+            let mut out = Vec::with_capacity(256 + body.len());
+            let _ = write!(
+                out,
+                "HTTP/1.1 {status} {}\r\n",
+                http::StatusCode::from_u16(*status)
+                    .ok()
+                    .and_then(|c| c.canonical_reason())
+                    .unwrap_or("")
+            );
+            for (k, v) in headers {
+                if k != "x-request-id" {
+                    let _ = write!(out, "{k}: {v}\r\n");
+                }
+            }
+            let _ = write!(
+                out,
+                "content-length: {}\r\nx-request-id: {}\r\n{}\r\n",
+                body.len(),
+                log.request_id,
+                if *reuse { "" } else { "connection: close\r\n" }
+            );
+            out.extend_from_slice(body);
+            client.write_all(&out).await
+        }
     }
 }
 
@@ -2082,6 +2254,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         framing,
         is_head,
         llm: f_llm,
+        plugins,
     } = f;
     // A request body already read in full goes out with the head.
     let body_now = match framing {
@@ -2171,6 +2344,16 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     if let Some(g) = &mut llm_guard {
         g.observe(resp.status, ub, &resp.hdrs);
     }
+    let mut plugin = None;
+    if plugins && resp.status != 101 {
+        match plugin_response(rt, log, resp.status, ub, &resp.hdrs) {
+            Some(a) => plugin = Some(a),
+            None => {
+                answer_h1(client, log, &plugin_failed()).await?;
+                return Ok(Next::Close);
+            }
+        }
+    }
 
     if resp.status == 101 && upgrade_to.is_some() {
         // Switched: send the 101 on, then pass bytes both ways until one
@@ -2217,13 +2400,26 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     out.extend_from_slice(b"\r\n");
     for h in &resp.hdrs {
         let name = slice(ub, h.name);
-        if hop_by_hop(name) || eq_ic(name, "x-request-id") {
+        if hop_by_hop(name)
+            || eq_ic(name, "x-request-id")
+            || plugin.as_ref().is_some_and(|a| {
+                a.remove_headers.iter().any(|n| eq_ic(name, n))
+                    || a.set_headers.iter().any(|(n, _)| eq_ic(name, n))
+            })
+        {
             continue;
         }
         out.extend_from_slice(name);
         out.extend_from_slice(b": ");
         out.extend_from_slice(slice(ub, h.value));
         out.extend_from_slice(b"\r\n");
+    }
+    if let Some(a) = &plugin {
+        for (n, v) in &a.set_headers {
+            if !gateway_sets_response(n) {
+                let _ = write!(out, "{n}: {v}\r\n");
+            }
+        }
     }
     if rechunk {
         out.extend_from_slice(b"transfer-encoding: chunked\r\n");
@@ -2544,6 +2740,33 @@ impl Responder for H2Responder {
 
 /// Sends a response the gateway makes itself.
 async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> io::Result<()> {
+    if let Answer::Plugin {
+        status,
+        headers,
+        body,
+        ..
+    } = a
+    {
+        log.status = *status;
+        log.outcome = "plugin";
+        let mut resp = http::Response::builder().status(*status);
+        for (k, v) in headers {
+            if k != "x-request-id" {
+                resp = resp.header(k.as_str(), v.as_str());
+            }
+        }
+        let resp = resp
+            .header("content-length", body.len())
+            .header("x-request-id", log.request_id.as_str())
+            .body(())
+            .map_err(io::Error::other)?;
+        out.head(resp, body.is_empty()).await?;
+        if !body.is_empty() {
+            out.data(Bytes::copy_from_slice(body)).await?;
+            out.finish().await?;
+        }
+        return Ok(());
+    }
     let mut ctype = "application/json";
     let (status, body, extra): (u16, Bytes, &[(&'static str, String)]) = match a {
         Answer::Health { .. } => {
@@ -2581,6 +2804,7 @@ async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> 
             let body = error_body(error, message, &log.request_id);
             (*status, Bytes::from(body), extra)
         }
+        Answer::Plugin { .. } => unreachable!("answered above"),
     };
     let mut resp = http::Response::builder()
         .status(status)
@@ -2893,12 +3117,24 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
     if let Some(g) = &mut llm_guard {
         g.observe(resp.status, ub, &resp.hdrs);
     }
+    let mut plugin = None;
+    if f.plugins {
+        match plugin_response(rt, log, resp.status, ub, &resp.hdrs) {
+            Some(a) => plugin = Some(a),
+            None => return answer_mux(&mut respond, log, &plugin_failed()).await,
+        }
+    }
 
     let mut out = http::Response::builder().status(resp.status);
     if let Some(headers) = out.headers_mut() {
         for h in &resp.hdrs {
             let name = slice(ub, h.name);
-            if mux_drops(name) {
+            if mux_drops(name)
+                || plugin.as_ref().is_some_and(|a| {
+                    a.remove_headers.iter().any(|n| eq_ic(name, n))
+                        || a.set_headers.iter().any(|(n, _)| eq_ic(name, n))
+                })
+            {
                 continue;
             }
             if let (Ok(n), Ok(v)) = (
@@ -2906,6 +3142,18 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
                 http::HeaderValue::from_bytes(slice(ub, h.value)),
             ) {
                 headers.append(n, v);
+            }
+        }
+        if let Some(a) = &plugin {
+            for (n, v) in &a.set_headers {
+                if !gateway_sets_response(n)
+                    && let (Ok(n), Ok(v)) = (
+                        http::HeaderName::from_bytes(n.as_bytes()),
+                        http::HeaderValue::from_str(v),
+                    )
+                {
+                    headers.append(n, v);
+                }
             }
         }
         if let Ok(v) = http::HeaderValue::from_str(&log.request_id) {

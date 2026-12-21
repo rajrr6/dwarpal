@@ -273,8 +273,9 @@ key_header = "x-api-key"          # default `authorization`, with `Bearer `
 
 `[[plugin]]` loads a `.wasm` module that can look at each request and
 response head and change it: set or remove headers, rewrite the path, or
-answer the request itself (a body of up to 64 KiB). The host is in
-`src/plugins.rs`; the engines' hooks into it are being added.
+answer the request itself (a body of up to 64 KiB). Both engines run them,
+over HTTP/1.1, HTTP/2 and (core engine) HTTP/3, after routing, auth and rate
+limits.
 
 ```toml
 [[plugin]]
@@ -296,6 +297,13 @@ max_memory_mb = 16      # memory allowed per call
   canonical path.
 - On a request, plugins run in config order and one that answers stops the
   rest; on a response they run in reverse order.
+- A path a plugin sets replaces the request's path before the route's
+  `strip_prefix`; the query stays.
+- Plugins never see the gateway's API key header, and the headers the
+  gateway writes itself (`x-consumer-name`, `x-request-id`,
+  `x-forwarded-*`, trace and signature headers, and on responses
+  `ratelimit-*` and `alt-svc`) keep the gateway's values.
+- Routes without plugins skip all of this.
 - The ABI is described at the top of `src/plugins.rs`;
   [`examples/plugins/security-headers.wat`](examples/plugins/security-headers.wat)
   is a complete plugin.
