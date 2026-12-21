@@ -20,6 +20,7 @@
 
 use crate::access_log::{self, AccessLog};
 use crate::config::AuthMode;
+use crate::otel;
 use crate::ratelimit::Decision;
 use crate::router::{self, RouteMatch};
 use crate::runtime::{Runtime, Shared};
@@ -133,7 +134,7 @@ impl AsyncWrite for Up {
 
 /// TLS settings for upstream connections: the system's trusted
 /// certificates (or `SSL_CERT_FILE`), HTTP/1.1 offered by ALPN.
-fn tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
+pub(crate) fn tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
@@ -790,6 +791,14 @@ struct ReqLog {
     status: u16,
     outcome: &'static str,
     error: Option<String>,
+    /// HTTP version the client spoke: `1.0`, `1.1`, `2` or `3`.
+    proto: &'static str,
+    https: bool,
+    /// The request's trace, when tracing is on.
+    trace: Option<otel::TraceContext>,
+    /// The host header, kept only when tracing is on.
+    host: String,
+    target: Option<SocketAddr>,
 }
 
 impl ReqLog {
@@ -804,6 +813,11 @@ impl ReqLog {
             status: 0,
             outcome: "proxied",
             error: None,
+            proto: "1.1",
+            https: false,
+            trace: None,
+            host: String::new(),
+            target: None,
         }
     }
 
@@ -817,10 +831,40 @@ impl ReqLog {
         self.status = 0;
         self.outcome = "proxied";
         self.error = None;
+        self.proto = "1.1";
+        self.trace = None;
+        self.host.clear();
+        self.target = None;
     }
 
-    fn record(&self, shared: &Shared, rt: &Runtime, client_ip: &str) {
+    fn record(&mut self, shared: &Shared, rt: &Runtime, client_ip: &str) {
         let route = self.route.map(|i| &rt.cfg.routes[i]);
+        if let Some(ctx) = self.trace.take()
+            && let Some(tracer) = otel::tracer()
+            && !matches!(self.outcome, "health" | "acme_challenge")
+        {
+            tracer.finish(
+                ctx,
+                &otel::RequestSpan {
+                    method: &self.method,
+                    path: &self.path,
+                    https: self.https,
+                    protocol: self.proto,
+                    host: &self.host,
+                    client_ip,
+                    request_id: &self.request_id,
+                    route: route.map(|r| r.name.as_str()),
+                    route_prefix: route.map(|r| r.path_prefix.as_str()),
+                    upstream: route.map(|r| r.upstream.as_str()),
+                    target: self.target,
+                    consumer: self.consumer.as_deref(),
+                    status: self.status,
+                    outcome: self.outcome,
+                    error: self.error.as_deref(),
+                    duration: self.start.elapsed(),
+                },
+            );
+        }
         let ts_ms = access_log::now_ms();
         let duration_ms = self.start.elapsed().as_secs_f64() * 1000.0;
         if rt.cfg.server.access_log {
@@ -999,6 +1043,9 @@ async fn serve<C: AsyncRead + AsyncWrite + Unpin>(
         };
         IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
         log.reset();
+        if head.minor == 0 {
+            log.proto = "1.0";
+        }
         let rt = shared.current();
         let result = handle(&mut client, &mut c, &head, &mut log, &rt, shared, worker).await;
         if let Err(e) = &result {
@@ -1042,10 +1089,16 @@ fn prepare<'r>(
     let mut host_count = 0;
     let mut upgrade = false;
     let mut upgrade_to: Option<(usize, usize)> = None;
+    let tracer = otel::tracer();
+    let mut incoming = otel::Incoming::default();
     for h in &head.hdrs {
         let name = slice(b, h.name);
         let value = slice(b, h.value);
-        if eq_ic(name, "connection") {
+        if tracer.is_some() && eq_ic(name, "traceparent") {
+            incoming.traceparent(value);
+        } else if tracer.is_some() && eq_ic(name, "tracestate") {
+            incoming.tracestate(value);
+        } else if eq_ic(name, "connection") {
             if has_token(value, "close") {
                 keepalive = false;
             } else if has_token(value, "keep-alive") {
@@ -1069,6 +1122,11 @@ fn prepare<'r>(
     }
     if log.request_id.is_empty() {
         new_request_id(&mut log.request_id);
+    }
+    log.https = c.https;
+    if let Some(t) = tracer {
+        log.trace = Some(t.start(incoming));
+        log.host.push_str(std::str::from_utf8(host).unwrap_or(""));
     }
     let framing = match body_framing(b, &head.hdrs) {
         Ok(f) => f,
@@ -1226,6 +1284,7 @@ fn prepare<'r>(
             reuse: false,
         });
     };
+    log.target = Some(target_addr);
 
     // Build the upstream request head. An HTTP/1.0 client's request goes
     // out as HTTP/1.0 too, so the upstream never answers it chunked.
@@ -1253,6 +1312,7 @@ fn prepare<'r>(
             || eq_ic(name, consumer_header)
             || eq_ic(name, "x-request-id")
             || eq_ic(name, "x-forwarded-proto")
+            || (log.trace.is_some() && (eq_ic(name, "traceparent") || eq_ic(name, "tracestate")))
         {
             continue;
         }
@@ -1284,6 +1344,9 @@ fn prepare<'r>(
         out.extend_from_slice(b"\r\n");
     }
     let _ = write!(out, "x-request-id: {}\r\n", log.request_id);
+    if let Some(t) = &log.trace {
+        t.write_headers(out);
+    }
     match prev_xff {
         Some(p) if !p.is_empty() => {
             out.extend_from_slice(b"x-forwarded-for: ");
@@ -1755,6 +1818,7 @@ async fn serve_h2<C: AsyncRead + AsyncWrite + Unpin + 'static>(
                 tokio::task::spawn_local(async move {
                     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
                     let mut log = ReqLog::new();
+                    log.proto = "2";
                     let rt = shared.current();
                     let result =
                         handle_h2(req, respond, &ip, &mut log, &rt, &shared, &worker).await;
@@ -2336,6 +2400,7 @@ async fn serve_h3(
                     };
                     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
                     let mut log = ReqLog::new();
+                    log.proto = "3";
                     let rt = shared.current();
                     let result = handle_h3(req, stream, &ip, &mut log, &rt, &shared, &worker).await;
                     if let Err(e) = &result {

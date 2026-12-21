@@ -120,6 +120,7 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     let tls = cfg.server.tls.clone();
     let admin_listen = cfg.admin.as_ref().map(|a| a.listen.clone());
     let metrics_listen = cfg.metrics.as_ref().map(|m| m.listen.clone());
+    let tracing = cfg.tracing.clone();
 
     let mut server = match Server::new(None) {
         Ok(s) => s,
@@ -138,6 +139,19 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     conf.graceful_shutdown_timeout_seconds = Some(cfg.server.shutdown_timeout_secs);
     conf.work_stealing = cfg.server.work_stealing;
     server.bootstrap();
+
+    // After bootstrap, which may fork: the exporter thread must live in
+    // the process that serves.
+    if let Some(t) = &tracing {
+        if let Err(e) = dwarpal::otel::init(t) {
+            eprintln!("dwarpal: {e}");
+            return ExitCode::from(1);
+        }
+        eprintln!(
+            "dwarpal tracing to {} (sampling {} of new traces)",
+            t.endpoint, t.sample_ratio
+        );
+    }
 
     let runtime = match Runtime::build(cfg) {
         Ok(rt) => rt,

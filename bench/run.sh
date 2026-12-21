@@ -9,10 +9,13 @@
 #   bench/run.sh dwarpal nginx      # some of them
 #   bench/run.sh dwarpal-nows       # Pingora engine, work stealing off
 #   bench/run.sh dwarpal-pingora    # Dwarpal on the Pingora engine
+#   bench/run.sh dwarpal-base dwarpal   # this build against an older one
+#   bench/run.sh dwarpal-tracing    # tracing on, every request sampled
 #
 # Needs: docker with compose, oha (cargo install oha), python3, taskset.
 # Settings (environment): CONCURRENCY, DURATION, WARMUP, GATEWAY_CPUS,
 # UPSTREAM_CPUS, LOADGEN_CPUS, OUT, DWARPAL_IMAGE (default dwarpal:bench),
+# DWARPAL_BASE_IMAGE (default dwarpal:base, for dwarpal-base),
 # NGINX_IMAGE (default nginx:1.29.8, the Debian build), SCHEME (http, https,
 # h2 or h3; all but http cover dwarpal and nginx, with the test certificate
 # from tests/data; h3 uses bench/h3load, built on first use), H2_PARALLEL
@@ -34,8 +37,8 @@ H3LOAD=h3load/target/release/h3load
 if [ "$SCHEME" = h3 ] && [ ! -x "$H3LOAD" ]; then
     (cd h3load && cargo build --release --quiet)
 fi
-declare -A TLS_PORT=([dwarpal]=8443 [nginx]=8444)
-declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084 [dwarpal-pingora]=8085)
+declare -A TLS_PORT=([dwarpal]=8443 [nginx]=8444 [dwarpal-base]=8443)
+declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084 [dwarpal-pingora]=8085 [dwarpal-base]=8081 [dwarpal-tracing]=8086)
 
 for tool in docker oha python3 taskset curl; do
     command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 1; }

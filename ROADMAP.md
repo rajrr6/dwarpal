@@ -31,8 +31,10 @@ and to prove each claim with numbers anyone can reproduce.
   upstream; both engines now refuse it, and the Pingora engine runs the
   same smuggling checks as the core.
 - **v0.11:** Prometheus metrics on their own listener.
-- **v0.12 (this round):** automatic certificates over ACME and live reload
+- **v0.12:** automatic certificates over ACME and live reload
   of certificate files.
+- **v0.13 (this round):** OpenTelemetry tracing: W3C trace context in and
+  out, one span per request, OTLP/HTTP export, on both engines.
 
 ## Where Dwarpal can win
 
@@ -41,7 +43,7 @@ and to prove each claim with numbers anyone can reproduce.
 | 1 | Changes without reloads | Config changes apply by reloading, which starts new worker processes | Already live for routes, upstreams and keys. Extend to TLS certificates and plugins |
 | 2 | Connection reuse | Each worker process keeps its own upstream keep-alive pool | Pingora shares one pool across threads. Cloudflare reported large CPU and memory savings from this when it replaced NGINX with Pingora; measure it for Dwarpal |
 | 3 | Safe plugins | Extensions are C modules, njs or Lua (via OpenResty) | WebAssembly plugins: sandboxed, any language, hot-loaded |
-| 4 | Built-in observability | Basic status page; tracing and metrics need extra modules | OpenTelemetry traces and Prometheus metrics on by default |
+| 4 | Built-in observability | Basic status page; tracing and metrics need extra modules | OpenTelemetry traces and Prometheus metrics built in (both in since v0.13) |
 | 5 | Automatic HTTPS | ACME certificates need a separate module or tool | Certificates issued and renewed by themselves (in since v0.12, with HTTP/3 since v0.9) |
 | 6 | AI and fintech traffic | Not built in | Token-based limits and LLM provider routing; mTLS, request signing, JWT |
 
@@ -62,7 +64,7 @@ and to prove each claim with numbers anyone can reproduce.
    closed most of the gap to NGINX, and its HTTP parser is fuzzed. Next: a benchmark on
    dedicated hardware with 8 or more cores and a faster upstream, with
    several runs, before any claim of beating NGINX.
-2. OpenTelemetry tracing (Prometheus metrics are in, v0.11).
+2. OpenTelemetry tracing (in since v0.13, with Prometheus metrics since v0.11).
 3. TLS for the admin listener, TLS-ALPN-01 and DNS challenges (for
    wildcards), and certificates on the Pingora engine.
 4. WebAssembly plugins.

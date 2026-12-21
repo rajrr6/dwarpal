@@ -26,6 +26,38 @@ services:
       - ../tests/data:/certs:ro
     profiles: ["dwarpal"]
 
+  # The same config on an older build, to check a change for slowdowns:
+  # build main as DWARPAL_BASE_IMAGE (default dwarpal:base) first.
+  dwarpal-base:
+    image: ${DWARPAL_BASE_IMAGE:-dwarpal:base}
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    command: ["run", "--config", "/etc/dwarpal/gateway.toml"]
+    volumes:
+      - ./configs/dwarpal.toml:/etc/dwarpal/gateway.toml:ro
+      - ../tests/data:/certs:ro
+    profiles: ["dwarpal-base"]
+
+  # The core engine with tracing on, every request sampled, into a sink
+  # that answers 200 to every batch.
+  dwarpal-tracing:
+    image: ${DWARPAL_IMAGE:-dwarpal:bench}
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    command: ["run", "--config", "/etc/dwarpal/gateway.toml"]
+    volumes:
+      - ./configs/dwarpal-tracing.toml:/etc/dwarpal/gateway.toml:ro
+    depends_on: [otel-sink]
+    profiles: ["dwarpal-tracing"]
+
+  otel-sink:
+    image: nginx:1.29.8-alpine
+    network_mode: host
+    cpuset: "${UPSTREAM_CPUS:-2}"
+    volumes:
+      - ./configs/otel-sink.conf:/etc/nginx/nginx.conf:ro
+    profiles: ["dwarpal-tracing"]
+
   # Dwarpal on the Pingora engine. Not run by default.
   dwarpal-pingora:
     image: ${DWARPAL_IMAGE:-dwarpal:bench}

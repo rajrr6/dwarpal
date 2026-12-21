@@ -43,7 +43,7 @@ def main(folder):
             "mem": peak(out / f"{name}-c{conc}.mem"),
             "idle": peak(out / f"{name}-idle.mem"),
         })
-    order = {"baseline": 0, "dwarpal": 1, "nginx": 2, "kong": 3}
+    order = {"baseline": 0, "dwarpal-base": 1, "dwarpal": 2, "dwarpal-tracing": 3, "nginx": 4, "kong": 5}
     rows.sort(key=lambda r: (r["c"], order.get(r["name"], 9)))
 
     env = (out / "env.txt").read_text() if (out / "env.txt").exists() else ""

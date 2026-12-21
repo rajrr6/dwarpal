@@ -166,6 +166,21 @@ pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64
             );
         }
     }
+    if let Some((exported, failed, dropped)) = crate::otel::counts() {
+        header(
+            &mut out,
+            "dwarpal_trace_spans_total",
+            "counter",
+            "Trace spans by what became of them: sent to the collector, refused or not reached, or dropped because the queue was full.",
+        );
+        for (result, n) in [
+            ("exported", exported),
+            ("failed", failed),
+            ("dropped", dropped),
+        ] {
+            let _ = writeln!(out, "dwarpal_trace_spans_total{{result=\"{result}\"}} {n}");
+        }
+    }
     out
 }
 

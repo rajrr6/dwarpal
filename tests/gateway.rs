@@ -86,6 +86,11 @@ impl Drop for TempDir {
 }
 
 fn start_gateway(engine: &str, backend: u16, dead: u16) -> Gateway {
+    start_gateway_with(engine, backend, dead, "")
+}
+
+/// As `start_gateway`, with `extra` TOML at the end of the config.
+fn start_gateway_with(engine: &str, backend: u16, dead: u16, extra: &str) -> Gateway {
     let port = free_port();
     let admin = free_port();
     let tls_port = free_port();
@@ -147,6 +152,8 @@ upstream = "dead"
 [[api_key]]
 name = "alice"
 key_sha256 = "{hash}"
+
+{extra}
 "#
     );
     let dir = std::env::temp_dir().join(format!("dwarpal-test-{port}"));
@@ -1573,4 +1580,181 @@ fn prometheus_metrics(engine: &str) {
         request(gw.metrics, "GET", "/other", &[]).unwrap().status,
         404
     );
+}
+
+/// A stand-in OpenTelemetry collector: keeps each OTLP/HTTP request body.
+fn start_collector() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = Arc::clone(&bodies);
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let body = loop {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    break Some(String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).to_string());
+                }
+            };
+            if let Some(b) = body {
+                keep.lock().unwrap().push(b);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+            }
+        }
+    });
+    (port, bodies)
+}
+
+/// The value of a header line in an echoed request head.
+fn echoed(body: &str, name: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn opentelemetry_tracing_core() {
+    opentelemetry_tracing("core");
+}
+
+#[test]
+fn opentelemetry_tracing_pingora() {
+    opentelemetry_tracing("pingora");
+}
+
+fn opentelemetry_tracing(engine: &str) {
+    const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const PARENT: &str = "00f067aa0ba902b7";
+    let (collector, bodies) = start_collector();
+    let extra = format!(
+        "[tracing]\nendpoint = \"http://127.0.0.1:{collector}/v1/traces\"\nservice_name = \"gw-test\"\n"
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+
+    // A client's trace is continued: same trace id, the gateway's own span
+    // as the upstream's parent, and tracestate passed on.
+    let tp = format!("00-{TRACE}-{PARENT}-01");
+    let r = request(
+        gw.port,
+        "GET",
+        "/public/traced",
+        &[("traceparent", &tp), ("tracestate", "vendor=a")],
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    let sent = echoed(&r.body, "traceparent");
+    assert_eq!(sent.len(), 1, "{}", r.body);
+    let parts: Vec<&str> = sent[0].split('-').collect();
+    assert_eq!((parts[0], parts[1], parts[3]), ("00", TRACE, "01"));
+    let gateway_span = parts[2].to_string();
+    assert_ne!(gateway_span, PARENT);
+    assert_eq!(echoed(&r.body, "tracestate"), ["vendor=a"]);
+
+    // Without one, a new trace starts.
+    let r = request(gw.port, "GET", "/public/new", &[]).unwrap();
+    let sent = echoed(&r.body, "traceparent");
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].contains(TRACE));
+
+    // A gateway answer (404) is traced too.
+    assert_eq!(
+        request(gw.port, "GET", "/nowhere", &[("traceparent", &tp)])
+            .unwrap()
+            .status,
+        404
+    );
+
+    // The spans reach the collector within the exporter's one-second batch.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let spans = loop {
+        let all: Vec<serde_json::Value> = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|b| {
+                let v: serde_json::Value = serde_json::from_str(b).unwrap();
+                v["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        if all.len() >= 3 || Instant::now() > deadline {
+            break all;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(spans.len(), 3, "{spans:#?}");
+    let body = bodies.lock().unwrap()[0].clone();
+    assert!(body.contains(r#"{"key":"service.name","value":{"stringValue":"gw-test"}}"#));
+
+    let attr = |s: &serde_json::Value, k: &str| {
+        s["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["key"] == k)
+            .map(|a| a["value"].clone())
+    };
+    let traced = spans
+        .iter()
+        .find(|s| s["spanId"] == gateway_span.as_str())
+        .expect("the proxied request's span");
+    assert_eq!(traced["traceId"], TRACE);
+    assert_eq!(traced["parentSpanId"], PARENT);
+    assert_eq!(traced["traceState"], "vendor=a");
+    assert_eq!(traced["name"], "GET /public");
+    assert_eq!(traced["kind"], 2);
+    assert_eq!(
+        attr(traced, "http.response.status_code"),
+        Some(serde_json::json!({ "intValue": "200" }))
+    );
+    assert_eq!(
+        attr(traced, "dwarpal.route"),
+        Some(serde_json::json!({ "stringValue": "public" }))
+    );
+    assert_eq!(
+        attr(traced, "url.path"),
+        Some(serde_json::json!({ "stringValue": "/public/traced" }))
+    );
+    assert!(attr(traced, "dwarpal.upstream.address").is_some());
+    let missed = spans
+        .iter()
+        .find(|s| {
+            attr(s, "http.response.status_code") == Some(serde_json::json!({ "intValue": "404" }))
+        })
+        .expect("the 404's span");
+    assert_eq!(missed["traceId"], TRACE);
+    assert_eq!(missed["name"], "GET");
+
+    // The count goes up once the collector has answered.
+    let want = "dwarpal_trace_spans_total{result=\"exported\"} 3";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap();
+        if m.body.contains(want) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing {want}\n{}", m.body);
+        thread::sleep(Duration::from_millis(50));
+    }
 }

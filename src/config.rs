@@ -4,7 +4,7 @@
 //! Gateway configuration: parsed from TOML and checked before the server starts.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -20,6 +20,9 @@ pub struct Config {
     /// Prometheus metrics endpoint. Off when this section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<MetricsConfig>,
+    /// OpenTelemetry tracing. Off when this section is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracing: Option<TracingConfig>,
     #[serde(default, rename = "upstream")]
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default, rename = "route")]
@@ -271,6 +274,68 @@ pub struct MetricsConfig {
     pub allow_remote: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TracingConfig {
+    /// OTLP/HTTP traces URL of a collector, for example
+    /// `http://127.0.0.1:4318/v1/traces`. Spans are sent as JSON. A URL
+    /// with no path gets `/v1/traces`. Read at start only.
+    pub endpoint: String,
+    /// `service.name` on every span.
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+    /// Share of new traces to record, from 0 to 1. A request that carries
+    /// a `traceparent` keeps its caller's decision instead.
+    #[serde(default = "default_sample_ratio")]
+    pub sample_ratio: f64,
+    /// Extra headers on each request to the collector, such as an API key
+    /// for a hosted tracing service.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+fn default_service_name() -> String {
+    "dwarpal".to_string()
+}
+
+fn default_sample_ratio() -> f64 {
+    1.0
+}
+
+fn validate_tracing(t: &TracingConfig) -> Result<(), ConfigError> {
+    crate::otel::check_endpoint(&t.endpoint).map_err(ConfigError)?;
+    if t.service_name.trim().is_empty() {
+        return err("tracing.service_name must not be empty");
+    }
+    if !(0.0..=1.0).contains(&t.sample_ratio) {
+        return err("tracing.sample_ratio must be between 0 and 1");
+    }
+    for (k, v) in &t.headers {
+        let token = !k.is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+        if !token {
+            return err(format!("tracing.headers: '{k}' is not a header name"));
+        }
+        let reserved = [
+            "host",
+            "content-length",
+            "content-type",
+            "connection",
+            "transfer-encoding",
+        ];
+        if reserved.iter().any(|r| k.eq_ignore_ascii_case(r)) {
+            return err(format!("tracing.headers: '{k}' is set by the gateway"));
+        }
+        if !v.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) {
+            return err(format!(
+                "tracing.headers: the value of '{k}' has a byte a header cannot hold"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_acme(a: &AcmeConfig, engine: Engine) -> Result<(), ConfigError> {
     if engine == Engine::Pingora {
         return err("server.tls.acme needs the core engine");
@@ -389,6 +454,9 @@ impl Config {
             if !is_sha256_hex(&a.token_sha256) {
                 return err("admin.token_sha256 must be 64 hex characters");
             }
+        }
+        if let Some(t) = &self.tracing {
+            validate_tracing(t)?;
         }
         if let Some(m) = &self.metrics {
             let taken = |addr: SocketAddr| {
@@ -682,6 +750,30 @@ key_sha256 = "{HASH}"
         ] {
             let e = Config::from_toml(&with(tls)).unwrap_err();
             assert!(e.0.contains(want), "{e}");
+        }
+    }
+
+    #[test]
+    fn checks_tracing_settings() {
+        let base = r#"
+[server]
+listen = "127.0.0.1:8080"
+"#;
+        let with = |t: &str| Config::from_toml(&format!("{base}\n[tracing]\n{t}"));
+        let ok = with("endpoint = \"http://127.0.0.1:4318/v1/traces\"").unwrap();
+        let t = ok.tracing.unwrap();
+        assert_eq!((t.service_name.as_str(), t.sample_ratio), ("dwarpal", 1.0));
+        assert!(with("endpoint = \"https://otel.example.com\"\nsample_ratio = 0.1\nheaders = { x-api-key = \"abc\" }").is_ok());
+        for bad in [
+            "endpoint = \"127.0.0.1:4318\"",
+            "endpoint = \"http://u:p@otel.example.com\"",
+            "endpoint = \"http://x.example\"\nsample_ratio = 1.5",
+            "endpoint = \"http://x.example\"\nservice_name = \" \"",
+            "endpoint = \"http://x.example\"\nheaders = { \"bad name\" = \"v\" }",
+            "endpoint = \"http://x.example\"\nheaders = { host = \"v\" }",
+            "endpoint = \"http://x.example\"\nheaders = { x-a = \"line\\nbreak\" }",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
         }
     }
 

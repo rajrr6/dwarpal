@@ -5,6 +5,7 @@
 
 use crate::access_log::{self, AccessLog};
 use crate::config::{AuthMode, RouteConfig};
+use crate::otel;
 use crate::ratelimit::Decision;
 use crate::router::{self, RouteMatch};
 use crate::runtime::{Runtime, Shared};
@@ -14,7 +15,7 @@ use bytes::Bytes;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::*;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -41,6 +42,9 @@ pub struct Ctx {
     client_ip: Option<IpAddr>,
     /// Why the gateway answered itself, or "proxied".
     outcome: &'static str,
+    /// The request's trace, when tracing is on.
+    trace: Option<otel::TraceContext>,
+    target: Option<SocketAddr>,
 }
 
 /// Accepts a client's request id only if it is short and plain, so it is
@@ -129,6 +133,8 @@ impl ProxyHttp for Gateway {
             rate: None,
             client_ip: None,
             outcome: "proxied",
+            trace: None,
+            target: None,
         }
     }
 
@@ -145,6 +151,16 @@ impl ProxyHttp for Gateway {
             .filter(|v| valid_request_id(v))
             .map(str::to_string)
             .unwrap_or_else(new_request_id);
+        if let Some(t) = otel::tracer() {
+            let mut incoming = otel::Incoming::default();
+            for v in req.headers.get_all("traceparent") {
+                incoming.traceparent(v.as_bytes());
+            }
+            for v in req.headers.get_all("tracestate") {
+                incoming.tracestate(v.as_bytes());
+            }
+            ctx.trace = Some(t.start(incoming));
+        }
 
         // The same framing checks as the core engine and NGINX, against
         // request smuggling. Pingora on its own accepts some of these.
@@ -292,6 +308,7 @@ impl ProxyHttp for Gateway {
             ctx.outcome = "no_healthy_upstream";
             Error::explain(HTTPStatus(503), "no healthy upstream target")
         })?;
+        ctx.target = backend.addr.as_inet().copied();
         Ok(Box::new(HttpPeer::new(
             backend,
             upstream.tls,
@@ -328,6 +345,13 @@ impl ProxyHttp for Gateway {
             upstream_request.insert_header(server.consumer_header.clone(), c.as_str())?;
         }
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())?;
+        if let Some(t) = &ctx.trace {
+            upstream_request.remove_header("tracestate");
+            upstream_request.insert_header("traceparent", t.traceparent())?;
+            if let Some(state) = &t.tracestate {
+                upstream_request.insert_header("tracestate", state.as_str())?;
+            }
+        }
         // HTTP/2 clients may split cookies over several headers; HTTP/1.1
         // upstreams expect one (RFC 9113, section 8.2.3).
         if session.is_http2() && upstream_request.headers.get_all("cookie").iter().count() > 1 {
@@ -424,6 +448,7 @@ impl ProxyHttp for Gateway {
             .response_written()
             .map(|r| r.status.as_u16())
             .unwrap_or(0);
+        let trace = ctx.trace.take();
         let req = session.req_header();
         let route = ctx.route();
         let outcome = if e.is_some() && ctx.outcome == "proxied" {
@@ -431,6 +456,41 @@ impl ProxyHttp for Gateway {
         } else {
             ctx.outcome
         };
+        if let Some(trace) = trace
+            && let Some(tracer) = otel::tracer()
+            && outcome != "health"
+        {
+            let protocol = if session.is_http2() {
+                "2"
+            } else if req.version == pingora::http::Version::HTTP_10 {
+                "1.0"
+            } else {
+                "1.1"
+            };
+            let error = e.map(|e| e.to_string());
+            let client_ip = ctx.client_ip.map(|ip| ip.to_string()).unwrap_or_default();
+            tracer.finish(
+                trace,
+                &otel::RequestSpan {
+                    method: req.method.as_str(),
+                    path: req.uri.path(),
+                    https: session.digest().is_some_and(|d| d.ssl_digest.is_some()),
+                    protocol,
+                    host: request_host(req),
+                    client_ip: &client_ip,
+                    request_id: &ctx.request_id,
+                    route: route.map(|r| r.name.as_str()),
+                    route_prefix: route.map(|r| r.path_prefix.as_str()),
+                    upstream: route.map(|r| r.upstream.as_str()),
+                    target: ctx.target,
+                    consumer: ctx.consumer.as_deref(),
+                    status,
+                    outcome,
+                    error: error.as_deref(),
+                    duration: ctx.start.elapsed(),
+                },
+            );
+        }
         let ts_ms = access_log::now_ms();
         let duration_ms = ctx.start.elapsed().as_secs_f64() * 1000.0;
         if ctx.rt.cfg.server.access_log {

@@ -135,6 +135,25 @@ dashboard already keeps (`src/stats.rs`); the one cost per request is a
 latency histogram bucket. Requests in flight come from the core engine's
 own count; the Pingora engine has none to report.
 
+### Tracing
+
+`[tracing]` turns on OpenTelemetry tracing (`src/otel.rs`). Each request
+gets one server span. A client's W3C `traceparent` is continued when there
+is exactly one valid copy (its sampling flag decides), and `tracestate` is
+passed on; otherwise a new trace starts, sampled at `sample_ratio`. The
+upstream gets a `traceparent` whose parent is the gateway's span, so its own
+spans hang under it. Health checks and ACME challenges get no span.
+
+Finished spans go into a bounded queue (4,096) and one background thread
+sends them to the collector as OTLP/HTTP JSON, in batches of up to 512, at
+least once a second, over a fresh connection each time. A full queue drops
+spans rather than slow a request; dropped, sent and failed spans are counted
+in `dwarpal_trace_spans_total`. Ids come from a per-thread wyrand generator
+seeded from the OS, which is fast and unique enough for trace ids but not
+meant to be unguessable. A hand-written exporter keeps the OpenTelemetry SDK
+and its gRPC stack out of the build; `tests/otel/jaeger.sh` checks the JSON
+against a real Jaeger in CI. Tracing settings need a restart.
+
 ### Admin
 
 The admin service is a separate Pingora HTTP service on its own address.
@@ -152,6 +171,7 @@ JavaScript under a CSP that allows only its own files.
 | `router` | compile routes, match host/method/path, strip prefixes |
 | `auth` | SHA-256 key store with constant-time lookup |
 | `ratelimit` | token buckets in a concurrent map, bounded memory |
+| `otel` | W3C trace context, spans, and the OTLP/HTTP JSON exporter |
 | `fastcore` | the `core` engine: workers, HTTP/1.x parsing, pools |
 | `proxy` | the Pingora `ProxyHttp` implementation |
 | `access_log` | JSON log lines |
