@@ -81,7 +81,7 @@ impl Drop for TempDir {
     }
 }
 
-fn start_gateway(backend: u16, dead: u16) -> Gateway {
+fn start_gateway(engine: &str, backend: u16, dead: u16) -> Gateway {
     let port = free_port();
     let admin = free_port();
     let hash = dwarpal::auth::hash_key_hex(KEY);
@@ -91,6 +91,7 @@ fn start_gateway(backend: u16, dead: u16) -> Gateway {
 [server]
 listen = "127.0.0.1:{port}"
 threads = 2
+engine = "{engine}"
 
 [admin]
 listen = "127.0.0.1:{admin}"
@@ -225,10 +226,19 @@ fn request_with_body(
 }
 
 #[test]
-fn end_to_end() {
+fn end_to_end_core() {
+    end_to_end("core");
+}
+
+#[test]
+fn end_to_end_pingora() {
+    end_to_end("pingora");
+}
+
+fn end_to_end(engine: &str) {
     let backend = start_echo_backend();
     let dead = free_port();
-    let gw = start_gateway(backend, dead);
+    let gw = start_gateway(engine, backend, dead);
     let p = gw.port;
 
     // Health endpoint answered by the gateway itself.
@@ -334,9 +344,18 @@ fn start_http10_backend() -> u16 {
 }
 
 #[test]
-fn clients_always_get_http11_and_json_errors() {
+fn clients_always_get_http11_and_json_errors_core() {
+    clients_always_get_http11_and_json_errors("core");
+}
+
+#[test]
+fn clients_always_get_http11_and_json_errors_pingora() {
+    clients_always_get_http11_and_json_errors("pingora");
+}
+
+fn clients_always_get_http11_and_json_errors(engine: &str) {
     let backend = start_echo_backend();
-    let gw = start_gateway(backend, free_port());
+    let gw = start_gateway(engine, backend, free_port());
     let (p, a) = (gw.port, gw.admin);
     let auth = format!("Bearer {ADMIN_TOKEN}");
     let h = [("authorization", auth.as_str())];
@@ -399,9 +418,18 @@ fn clients_always_get_http11_and_json_errors() {
 }
 
 #[test]
-fn sigterm_stops_the_gateway_quickly() {
+fn sigterm_stops_the_gateway_quickly_core() {
+    sigterm_stops_the_gateway_quickly("core");
+}
+
+#[test]
+fn sigterm_stops_the_gateway_quickly_pingora() {
+    sigterm_stops_the_gateway_quickly("pingora");
+}
+
+fn sigterm_stops_the_gateway_quickly(engine: &str) {
     let backend = start_echo_backend();
-    let mut gw = start_gateway(backend, free_port());
+    let mut gw = start_gateway(engine, backend, free_port());
     let pid = gw.child.id().to_string();
     let start = Instant::now();
     assert!(
@@ -428,10 +456,19 @@ fn sigterm_stops_the_gateway_quickly() {
 }
 
 #[test]
-fn admin_api_changes_the_gateway_live() {
+fn admin_api_changes_the_gateway_live_core() {
+    admin_api_changes_the_gateway_live("core");
+}
+
+#[test]
+fn admin_api_changes_the_gateway_live_pingora() {
+    admin_api_changes_the_gateway_live("pingora");
+}
+
+fn admin_api_changes_the_gateway_live(engine: &str) {
     let backend = start_echo_backend();
     let dead = free_port();
-    let gw = start_gateway(backend, dead);
+    let gw = start_gateway(engine, backend, dead);
     let (p, a) = (gw.port, gw.admin);
     let auth = format!("Bearer {ADMIN_TOKEN}");
     let h = [("authorization", auth.as_str())];
@@ -560,4 +597,186 @@ fn new_key_prints_a_key_and_its_hash() {
     let key = field("key:");
     assert!(key.starts_with("dwp_") && key.len() == 68, "{key}");
     assert_eq!(field("sha256:"), dwarpal::auth::hash_key_hex(&key));
+}
+
+/// Answers each request with the raw bytes of its body, after waiting
+/// `delay`.
+fn start_body_backend(delay: Duration) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || serve_body(stream, delay));
+        }
+    });
+    port
+}
+
+fn serve_body(mut s: TcpStream, delay: Duration) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+        buf.drain(..end);
+        let body: Vec<u8> = if head.contains("transfer-encoding: chunked") {
+            while !buf.windows(5).any(|w| w == b"0\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let end = buf.windows(5).position(|w| w == b"0\r\n\r\n").unwrap() + 5;
+            buf.drain(..end).collect()
+        } else {
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            while buf.len() < len {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            buf.drain(..len).collect()
+        };
+        thread::sleep(delay);
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        if s.write_all(resp.as_bytes())
+            .and_then(|_| s.write_all(&body))
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Sends raw bytes and returns everything the gateway sends back.
+fn raw(port: u16, bytes: &[u8]) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(bytes).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Points a new route `/body` at a body-echo backend through the admin API.
+fn add_body_route(gw: &Gateway, delay: Duration) {
+    let backend = start_body_backend(delay);
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    let up = format!(
+        r#"{{"name":"body","targets":["127.0.0.1:{backend}"],"health_check_interval_secs":0}}"#
+    );
+    assert_eq!(
+        request_with_body(gw.admin, "PUT", "/api/upstreams/body", &h, &up)
+            .unwrap()
+            .status,
+        200
+    );
+    let route = r#"{"name":"body","path_prefix":"/body","upstream":"body"}"#;
+    assert_eq!(
+        request_with_body(gw.admin, "PUT", "/api/routes/body", &h, route)
+            .unwrap()
+            .status,
+        200
+    );
+}
+
+#[test]
+fn core_rejects_request_smuggling_shapes() {
+    let backend = start_echo_backend();
+    let gw = start_gateway("core", backend, free_port());
+    let cases: [&[u8]; 4] = [
+        b"POST /public HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"POST /public HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde",
+        b"POST /public HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
+        b"GET /public HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    ];
+    for c in cases {
+        let text = raw(gw.port, c);
+        assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+        assert!(
+            text.to_ascii_lowercase().contains("connection: close"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn core_forwards_bodies_and_pipelined_requests() {
+    let gw = start_gateway("core", start_echo_backend(), free_port());
+    add_body_route(&gw, Duration::ZERO);
+
+    // A length-delimited body.
+    let text = raw(
+        gw.port,
+        b"POST /body HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.ends_with("\r\n\r\nhello"), "{text}");
+
+    // A chunked body is forwarded as it came.
+    let chunked = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+    let mut req = b"POST /body HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    req.extend_from_slice(chunked);
+    let text = raw(gw.port, &req);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(
+        text.ends_with(std::str::from_utf8(chunked).unwrap()),
+        "{text}"
+    );
+
+    // Two pipelined requests on one connection get two answers, in order.
+    let text = raw(
+        gw.port,
+        b"POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\none\
+          POST /body HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 3\r\n\r\ntwo",
+    );
+    assert_eq!(text.matches("HTTP/1.1 200").count(), 2, "{text}");
+    let one = text.find("\r\n\r\none").unwrap();
+    let two = text.find("\r\n\r\ntwo").unwrap();
+    assert!(one < two, "{text}");
+}
+
+#[test]
+fn core_finishes_requests_in_progress_on_sigterm() {
+    let mut gw = start_gateway("core", start_echo_backend(), free_port());
+    add_body_route(&gw, Duration::from_millis(1500));
+    let port = gw.port;
+    let slow = thread::spawn(move || {
+        raw(
+            port,
+            b"POST /body HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 4\r\n\r\nslow",
+        )
+    });
+    thread::sleep(Duration::from_millis(300));
+    let pid = gw.child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let text = slow.join().unwrap();
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.ends_with("slow"), "{text}");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if gw.child.try_wait().unwrap().is_some() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("gateway still running after SIGTERM");
 }

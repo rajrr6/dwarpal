@@ -1,32 +1,35 @@
 // Copyright 2026 The Dwarpal Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Experimental proxy core that does not use Pingora.
+//! Dwarpal's own proxy core, the `core` engine.
 //!
 //! The design follows NGINX's: one worker thread per CPU core, each with its
 //! own listening socket (`SO_REUSEPORT`, so the kernel spreads connections
 //! across workers), its own single-threaded async runtime and its own pool of
-//! upstream connections. Nothing is shared between workers on the request
-//! path except the read-only config and the rate limiter.
+//! upstream connections. Workers share only the live config (read through
+//! [`Shared`], so admin changes apply at once), the rate limiter and stats.
 //!
-//! Scope of this test core: HTTP/1.0 and 1.1 over plain TCP, keep-alive and
-//! pipelining, `Content-Length` and chunked bodies in both directions,
-//! routing, API keys, rate limits and the same headers the Pingora build
-//! adds. Not yet: TLS, HTTP/2, upgrades (WebSocket), health checks, the admin
-//! API, stats and access logs. Start it with `dwarpal core-run`.
+//! It speaks HTTP/1.0 and 1.1 over plain TCP with keep-alive and pipelining,
+//! `Content-Length` and chunked bodies in both directions, and rejects the
+//! header combinations used for request smuggling. Not yet: TLS to
+//! upstreams, HTTP/2 and upgrades (WebSocket); use `engine = "pingora"` for
+//! those.
 
-use crate::auth::KeyStore;
-use crate::config::{AuthMode, Config};
-use crate::ratelimit::{Decision, RateLimiter};
-use crate::router::{self, RouteMatch, Router};
+use crate::access_log::{self, AccessLog};
+use crate::config::AuthMode;
+use crate::ratelimit::Decision;
+use crate::router::{self, RouteMatch};
+use crate::runtime::{Runtime, Shared};
+use crate::stats::Event;
 use bytes::{Buf, BytesMut};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{self, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -35,100 +38,87 @@ use tokio::time::timeout;
 const MAX_HEAD: usize = 64 * 1024;
 /// Most headers in one head.
 const MAX_HEADERS: usize = 100;
-/// Idle upstream connections kept per upstream, per worker.
-const POOL_PER_UPSTREAM: usize = 256;
+/// Idle upstream connections kept per target, per worker.
+const POOL_PER_TARGET: usize = 256;
+/// Bodies up to this size that are already read go out in one write with
+/// their head.
+const COALESCE: u64 = 64 * 1024;
 const CLIENT_IDLE: Duration = Duration::from_secs(60);
 const UPSTREAM_CONNECT: Duration = Duration::from_secs(5);
 const UPSTREAM_READ: Duration = Duration::from_secs(60);
 
-/// Read-only state shared by all workers.
-struct Shared {
-    cfg: Config,
-    router: Router,
-    keys: KeyStore,
-    limiter: RateLimiter,
-    /// For each route, the index of its upstream.
-    route_upstream: Vec<usize>,
-    /// For each upstream, its resolved targets.
-    targets: Vec<Vec<SocketAddr>>,
-    /// Lowercase header names, compared without allocating.
-    api_key_header: String,
-    consumer_header: String,
-    id_prefix: String,
-    id_counter: AtomicU64,
-}
-
-/// State one worker owns: its upstream connection pools.
+/// What one worker owns: idle upstream connections, by target.
 struct Worker {
-    pools: Vec<RefCell<Vec<TcpStream>>>,
-    next_target: Vec<Cell<usize>>,
+    pools: RefCell<HashMap<SocketAddr, Vec<TcpStream>>>,
 }
 
-/// Starts the workers and blocks until they stop.
-pub fn run(cfg: Config) -> io::Result<()> {
-    cfg.validate()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.0))?;
-    let listen: SocketAddr = cfg
-        .server
-        .listen
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no listen address"))?;
-    let mut targets = Vec::new();
-    for u in &cfg.upstreams {
-        if u.tls {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("upstream {}: the test core has no TLS yet", u.name),
-            ));
+/// Set when the process starts shutting down: workers stop accepting and
+/// close connections when their current request ends.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+/// Requests being handled right now, across all workers.
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Asks the workers to stop: they accept nothing new and close each
+/// connection after its current request.
+pub fn begin_shutdown() {
+    STOPPING.store(true, Ordering::SeqCst);
+}
+
+/// Requests in progress, for graceful shutdown.
+pub fn in_flight() -> u64 {
+    IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+/// Runs alongside Pingora's server, which still handles signals, the admin
+/// API and health checks. On SIGTERM it waits out the grace period (workers
+/// keep accepting), then stops the workers taking new requests and waits for
+/// the ones in progress, up to `timeout`.
+pub struct Drain {
+    pub grace: Duration,
+    pub timeout: Duration,
+}
+
+#[async_trait::async_trait]
+impl pingora::services::background::BackgroundService for Drain {
+    async fn start(&self, mut shutdown: pingora::server::ShutdownWatch) {
+        while !*shutdown.borrow() {
+            if shutdown.changed().await.is_err() {
+                return;
+            }
         }
-        let mut addrs = Vec::new();
-        for t in &u.targets {
-            addrs.push(t.to_socket_addrs()?.next().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, format!("cannot resolve {t}"))
-            })?);
-        }
-        targets.push(addrs);
-    }
-    let route_upstream = cfg
-        .routes
-        .iter()
-        .map(|r| {
-            cfg.upstreams
-                .iter()
-                .position(|u| u.name == r.upstream)
-                .expect("validated")
+        let (grace, timeout) = (self.grace, self.timeout);
+        // Pingora drops async tasks when it shuts its runtimes down, but
+        // waits up to the shutdown timeout for blocking ones, so the wait
+        // runs as a blocking task.
+        let _ = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(grace);
+            begin_shutdown();
+            let deadline = Instant::now() + timeout;
+            while in_flight() > 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         })
-        .collect();
-    let mut prefix = [0u8; 6];
-    let _ = getrandom::fill(&mut prefix);
-    let threads = cfg.server.threads.unwrap_or_else(|| {
+        .await;
+    }
+}
+
+/// Starts one worker thread per configured thread (default: one per CPU)
+/// on `listen`. The threads run until the process exits.
+pub fn start(
+    shared: Arc<Shared>,
+    listen: SocketAddr,
+    threads: Option<usize>,
+) -> io::Result<Vec<std::thread::JoinHandle<()>>> {
+    let threads = threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
     });
-    let shared = Arc::new(Shared {
-        router: Router::new(&cfg.routes),
-        keys: KeyStore::new(&cfg.api_keys),
-        limiter: RateLimiter::new(100_000),
-        route_upstream,
-        targets,
-        api_key_header: cfg.server.api_key_header.to_ascii_lowercase(),
-        consumer_header: cfg.server.consumer_header.to_ascii_lowercase(),
-        id_prefix: hex::encode(prefix),
-        id_counter: AtomicU64::new(0),
-        cfg,
-    });
-    if shared.cfg.admin.is_some() {
-        eprintln!("dwarpal core: the test core has no admin API yet; [admin] is ignored");
-    }
-    eprintln!("dwarpal core (experimental) listening on {listen} with {threads} workers");
-
     let mut handles = Vec::new();
     for i in 0..threads {
         let shared = Arc::clone(&shared);
         // One socket per worker: the kernel spreads new connections across
-        // them. A single shared socket measured about 5% slower, with most
+        // them. A single shared socket measured slower, with most
         // connections landing on one worker.
         let listener = bind(listen)?;
         handles.push(
@@ -137,10 +127,7 @@ pub fn run(cfg: Config) -> io::Result<()> {
                 .spawn(move || worker_main(shared, listener))?,
         );
     }
-    for h in handles {
-        let _ = h.join();
-    }
-    Ok(())
+    Ok(handles)
 }
 
 fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
@@ -154,60 +141,48 @@ fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     Ok(socket.into())
 }
 
-std::thread_local! {
-    static ACCEPTED: Cell<u64> = const { Cell::new(0) };
-}
-
 fn worker_main(shared: Arc<Shared>, listener: std::net::TcpListener) {
+    // Checking for I/O every 31 tasks instead of tokio's default 61
+    // measured 5 to 10% faster here.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .event_interval(31)
         .build()
         .expect("worker runtime");
     let local = tokio::task::LocalSet::new();
     let worker = Rc::new(Worker {
-        pools: shared
-            .targets
-            .iter()
-            .map(|_| RefCell::new(Vec::new()))
-            .collect(),
-        next_target: shared.targets.iter().map(|_| Cell::new(0)).collect(),
+        pools: RefCell::new(HashMap::new()),
     });
     local.block_on(&rt, async move {
         let listener = TcpListener::from_std(listener).expect("listener");
-        if std::env::var("XP_DEBUG").is_ok() {
-            tokio::task::spawn_local(async {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    eprintln!(
-                        "{:?} accepted {}",
-                        std::thread::current().name(),
-                        ACCEPTED.with(|c| c.get())
-                    );
-                }
-            });
-        }
-        loop {
-            let (stream, peer) = match listener.accept().await {
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        while !STOPPING.load(Ordering::Relaxed) {
+            let accepted = tokio::select! {
+                a = listener.accept() => a,
+                _ = tick.tick() => continue,
+            };
+            let (stream, peer) = match accepted {
                 Ok(c) => c,
                 Err(e) => {
                     // Out of file descriptors and the like: back off briefly.
-                    eprintln!("dwarpal core: accept failed: {e}");
+                    log::warn!("accept failed: {e}");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
             };
             let _ = stream.set_nodelay(true);
-            ACCEPTED.with(|c| c.set(c.get() + 1));
             let shared = Arc::clone(&shared);
             let worker = Rc::clone(&worker);
             tokio::task::spawn_local(async move {
-                let _ = serve(stream, peer.ip(), &shared, &worker).await;
+                let _ = serve(stream, peer, &shared, &worker).await;
             });
         }
+        // Close the socket so the kernel stops queueing connections for this
+        // worker, and let the connections still open finish.
+        drop(listener);
+        std::future::pending::<()>().await;
     });
 }
-
-/// Byte ranges of one header inside the head buffer.
 #[derive(Clone, Copy)]
 struct Hdr {
     name: (usize, usize),
@@ -449,13 +424,16 @@ impl Chunked {
 }
 
 /// Forwards one body from `src` (with `buf` holding bytes already read) to
-/// `dst`. On return `buf` holds any bytes past the body.
+/// `dst`. On return `buf` holds any bytes past the body. With `rechunk`, a
+/// body that ends when `src` closes is sent to `dst` chunked, so the client
+/// connection can stay open.
 async fn copy_body(
     framing: Framing,
     src: &mut TcpStream,
     buf: &mut BytesMut,
     dst: &mut TcpStream,
     read_timeout: Duration,
+    rechunk: bool,
 ) -> io::Result<()> {
     match framing {
         Framing::None => Ok(()),
@@ -489,7 +467,14 @@ async fn copy_body(
         }
         Framing::UntilClose => loop {
             if !buf.is_empty() {
-                dst.write_all(buf).await?;
+                if rechunk {
+                    let size = format!("{:x}\r\n", buf.len());
+                    dst.write_all(size.as_bytes()).await?;
+                    dst.write_all(buf).await?;
+                    dst.write_all(b"\r\n").await?;
+                } else {
+                    dst.write_all(buf).await?;
+                }
                 buf.clear();
             }
             buf.reserve(16 * 1024);
@@ -497,6 +482,9 @@ async fn copy_body(
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read timed out"))??;
             if n == 0 {
+                if rechunk {
+                    dst.write_all(b"0\r\n\r\n").await?;
+                }
                 return Ok(());
             }
         },
@@ -523,37 +511,127 @@ fn valid_request_id(v: &[u8]) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Writes a JSON error response, like the Pingora build's.
-async fn respond_error(
-    client: &mut TcpStream,
+/// What one request did, for stats and the access log.
+struct ReqLog {
+    start: Instant,
+    method: String,
+    path: String,
+    request_id: String,
+    route: Option<usize>,
+    consumer: Option<String>,
     status: u16,
-    error: &str,
-    message: &str,
-    request_id: &str,
-    extra: &[(&str, String)],
-    keepalive: bool,
-) -> io::Result<()> {
-    let body = serde_json::json!({ "error": error, "message": message, "request_id": request_id })
-        .to_string();
-    let mut out = Vec::with_capacity(256 + body.len());
-    let reason = match status {
+    outcome: &'static str,
+    error: Option<String>,
+}
+
+impl ReqLog {
+    fn new() -> ReqLog {
+        ReqLog {
+            start: Instant::now(),
+            method: String::with_capacity(8),
+            path: String::with_capacity(64),
+            request_id: String::with_capacity(32),
+            route: None,
+            consumer: None,
+            status: 0,
+            outcome: "proxied",
+            error: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.start = Instant::now();
+        self.method.clear();
+        self.path.clear();
+        self.request_id.clear();
+        self.route = None;
+        self.consumer = None;
+        self.status = 0;
+        self.outcome = "proxied";
+        self.error = None;
+    }
+
+    fn record(&self, shared: &Shared, rt: &Runtime, client_ip: &str) {
+        let route = self.route.map(|i| &rt.cfg.routes[i]);
+        let ts_ms = access_log::now_ms();
+        let duration_ms = self.start.elapsed().as_secs_f64() * 1000.0;
+        if rt.cfg.server.access_log {
+            access_log::write(&AccessLog {
+                ts: access_log::format_unix_millis(ts_ms as i64),
+                request_id: &self.request_id,
+                client_ip: Some(client_ip.to_string()),
+                method: &self.method,
+                path: &self.path,
+                route: route.map(|r| r.name.as_str()),
+                upstream: route.map(|r| r.upstream.as_str()),
+                consumer: self.consumer.as_deref(),
+                status: self.status,
+                duration_ms,
+                outcome: self.outcome,
+                error: self.error.clone(),
+            });
+        }
+        if self.outcome != "health" {
+            shared.stats.record(Event {
+                ts_ms,
+                request_id: &self.request_id,
+                method: &self.method,
+                path: &self.path,
+                route: route.map(|r| r.name.as_str()),
+                consumer: self.consumer.as_deref(),
+                status: self.status,
+                duration_ms,
+                outcome: self.outcome,
+            });
+        }
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
-        413 => "Payload Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Error",
-    };
+    }
+}
+
+/// Writes a JSON error response, like the Pingora engine's, and notes it
+/// in the request's log.
+#[allow(clippy::too_many_arguments)]
+async fn respond_error(
+    client: &mut TcpStream,
+    log: &mut ReqLog,
+    status: u16,
+    error: &'static str,
+    message: &str,
+    extra: &[(&str, String)],
+    keepalive: bool,
+) -> io::Result<()> {
+    log.status = status;
+    log.outcome = error;
+    let body = serde_json::json!({
+        "error": error,
+        "message": message,
+        "request_id": log.request_id,
+    })
+    .to_string();
+    let mut out = Vec::with_capacity(256 + body.len());
     let _ = write!(
         out,
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-request-id: {request_id}\r\n",
-        body.len()
+        "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-request-id: {}\r\n",
+        reason(status),
+        body.len(),
+        log.request_id
     );
     for (k, v) in extra {
         let _ = write!(out, "{k}: {v}\r\n");
@@ -566,37 +644,64 @@ async fn respond_error(
     client.write_all(&out).await
 }
 
-/// What one request ended with, for the connection loop.
+/// A request id unique to this process: a random prefix and a counter.
+fn new_request_id(into: &mut String) {
+    static PREFIX: OnceLock<String> = OnceLock::new();
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let prefix = PREFIX.get_or_init(|| {
+        let mut b = [0u8; 6];
+        let _ = getrandom::fill(&mut b);
+        hex::encode(b)
+    });
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let _ = std::fmt::Write::write_fmt(into, format_args!("{prefix}-{n:010x}"));
+}
+
+/// What one request left the connection fit for.
+#[derive(PartialEq, Eq)]
 enum Next {
     KeepAlive,
     Close,
 }
 
+/// Per-connection buffers, reused for every request on it.
+struct Conn {
+    buf: BytesMut,
+    ubuf: BytesMut,
+    out: Vec<u8>,
+    hdrs: Vec<Hdr>,
+    client_ip: String,
+}
+
 async fn serve(
     mut client: TcpStream,
-    client_ip: IpAddr,
+    peer: SocketAddr,
     shared: &Shared,
     worker: &Worker,
 ) -> io::Result<()> {
-    let mut buf = BytesMut::with_capacity(8 * 1024);
-    let mut ubuf = BytesMut::with_capacity(8 * 1024);
-    let mut out: Vec<u8> = Vec::with_capacity(1024);
-    let mut hdrs: Vec<Hdr> = Vec::with_capacity(32);
-    let mut rid = String::with_capacity(32);
-    let ip_text = client_ip.to_string();
+    let mut c = Conn {
+        buf: BytesMut::with_capacity(8 * 1024),
+        ubuf: BytesMut::with_capacity(8 * 1024),
+        out: Vec::with_capacity(1024),
+        hdrs: Vec::with_capacity(32),
+        client_ip: peer.ip().to_string(),
+    };
+    let mut log = ReqLog::new();
     loop {
-        // Read until a whole request head is in `buf`.
+        // Read until a whole request head is in the buffer.
         let head = loop {
-            if !buf.is_empty() {
-                match parse_request(&buf, &mut hdrs) {
+            if !c.buf.is_empty() {
+                match parse_request(&c.buf, &mut c.hdrs) {
                     Ok(Parsed::Done(h)) => break h,
-                    Ok(Parsed::Partial) if buf.len() >= MAX_HEAD => {
+                    Ok(Parsed::Partial) if c.buf.len() >= MAX_HEAD => {
+                        log.reset();
+                        new_request_id(&mut log.request_id);
                         let _ = respond_error(
                             &mut client,
+                            &mut log,
                             431,
                             "bad_request",
                             "request head too large",
-                            "",
                             &[],
                             false,
                         )
@@ -605,63 +710,68 @@ async fn serve(
                     }
                     Ok(Parsed::Partial) => {}
                     Err(e) => {
+                        log.reset();
+                        new_request_id(&mut log.request_id);
                         let _ =
-                            respond_error(&mut client, 400, "bad_request", e, "", &[], false).await;
+                            respond_error(&mut client, &mut log, 400, "bad_request", e, &[], false)
+                                .await;
                         return Ok(());
                     }
                 }
+            } else if STOPPING.load(Ordering::Relaxed) {
+                return Ok(());
             }
-            if buf.capacity() - buf.len() < 2048 {
-                buf.reserve(8 * 1024);
+            if c.buf.capacity() - c.buf.len() < 2048 {
+                c.buf.reserve(8 * 1024);
             }
-            match timeout(CLIENT_IDLE, client.read_buf(&mut buf)).await {
+            match timeout(CLIENT_IDLE, client.read_buf(&mut c.buf)).await {
                 Ok(Ok(0)) | Err(_) => return Ok(()),
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => return Err(e),
             }
         };
-        let next = handle(
-            &mut client,
-            &ip_text,
-            &mut buf,
-            &head,
-            &mut ubuf,
-            &mut out,
-            &mut rid,
-            shared,
-            worker,
-        )
-        .await;
-        hdrs = head.hdrs;
-        match next? {
-            Next::KeepAlive => {}
-            Next::Close => return Ok(()),
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        log.reset();
+        let rt = shared.current();
+        let result = handle(&mut client, &mut c, &head, &mut log, &rt, shared, worker).await;
+        if let Err(e) = &result {
+            if log.status == 0 {
+                log.outcome = "client_closed";
+            }
+            log.error = Some(e.to_string());
+        }
+        log.record(shared, &rt, &c.client_ip);
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        c.hdrs = head.hdrs;
+        if result? == Next::Close || STOPPING.load(Ordering::Relaxed) {
+            return Ok(());
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle(
     client: &mut TcpStream,
-    client_ip: &str,
-    buf: &mut BytesMut,
+    c: &mut Conn,
     head: &ReqHead,
-    ubuf: &mut BytesMut,
-    out: &mut Vec<u8>,
-    rid: &mut String,
+    log: &mut ReqLog,
+    rt: &Runtime,
     shared: &Shared,
     worker: &Worker,
 ) -> io::Result<Next> {
-    let b: &[u8] = buf;
+    let b: &[u8] = &c.buf;
     let method = slice(b, head.method);
     let target = slice(b, head.target);
+    log.method
+        .push_str(std::str::from_utf8(method).unwrap_or("?"));
+    let target_str = std::str::from_utf8(target).unwrap_or("");
+    log.path
+        .push_str(target_str.split('?').next().unwrap_or(""));
 
-    // Keep-alive, host, request id and framing from the request headers.
+    // Keep-alive, host, request id and body framing from the headers.
     let mut keepalive = head.minor == 1;
     let mut host: &[u8] = b"";
     let mut host_count = 0;
     let mut upgrade = false;
-    rid.clear();
     for h in &head.hdrs {
         let name = slice(b, h.name);
         let value = slice(b, h.value);
@@ -677,28 +787,31 @@ async fn handle(
         } else if eq_ic(name, "host") {
             host = value;
             host_count += 1;
-        } else if eq_ic(name, "x-request-id") && valid_request_id(value) {
-            rid.push_str(std::str::from_utf8(value).unwrap_or(""));
+        } else if eq_ic(name, "x-request-id")
+            && log.request_id.is_empty()
+            && valid_request_id(value)
+        {
+            log.request_id
+                .push_str(std::str::from_utf8(value).unwrap_or(""));
         }
     }
-    if rid.is_empty() {
-        let n = shared.id_counter.fetch_add(1, Ordering::Relaxed);
-        let _ = std::fmt::Write::write_fmt(rid, format_args!("{}-{n:010x}", shared.id_prefix));
+    if log.request_id.is_empty() {
+        new_request_id(&mut log.request_id);
     }
     let framing = match body_framing(b, &head.hdrs) {
         Ok(f) => f,
         Err(e) => {
-            respond_error(client, 400, "bad_request", e, rid, &[], false).await?;
+            respond_error(client, log, 400, "bad_request", e, &[], false).await?;
             return Ok(Next::Close);
         }
     };
     if (head.minor == 1 && host_count != 1) || host_count > 1 {
         respond_error(
             client,
+            log,
             400,
             "bad_request",
-            "one host header is required",
-            rid,
+            "a request needs exactly one host header",
             &[],
             false,
         )
@@ -708,167 +821,151 @@ async fn handle(
     if upgrade {
         respond_error(
             client,
+            log,
             501,
             "not_implemented",
-            "the test core does not support upgrades",
-            rid,
+            "the core engine does not support upgrades yet",
             &[],
             false,
         )
         .await?;
         return Ok(Next::Close);
     }
-    let Ok(method_str) = std::str::from_utf8(method) else {
-        respond_error(client, 400, "bad_request", "bad method", rid, &[], false).await?;
-        return Ok(Next::Close);
-    };
-    let Ok(target_str) = std::str::from_utf8(target) else {
-        respond_error(client, 400, "bad_request", "bad path", rid, &[], false).await?;
-        return Ok(Next::Close);
-    };
-    if !target_str.starts_with('/') {
+    if !target_str.starts_with('/') || std::str::from_utf8(method).is_err() {
         respond_error(
             client,
+            log,
             400,
             "bad_request",
-            "only origin-form paths",
-            rid,
+            "the request could not be read",
             &[],
             false,
         )
         .await?;
         return Ok(Next::Close);
     }
+    let method_str = std::str::from_utf8(method).unwrap_or("");
     let path = target_str.split('?').next().unwrap_or("/");
     let host_str = std::str::from_utf8(host).unwrap_or("");
 
-    // Errors before proxying: answer, then skip the request body so the
-    // connection can carry on; a chunked or long body closes it instead.
-    let reject_keepalive = keepalive && matches!(framing, Framing::None);
+    // When the gateway answers itself, the request's body (if any) has not
+    // been read, so the connection stays open only without one.
+    let can_reuse = keepalive && framing == Framing::None;
+    let answered = |next_ok: bool| {
+        if next_ok {
+            Next::KeepAlive
+        } else {
+            Next::Close
+        }
+    };
 
-    let health = &shared.cfg.server.health_path;
-    if path == health {
-        let body = b"ok\n";
-        out.clear();
+    if path == rt.cfg.server.health_path {
+        log.status = 200;
+        log.outcome = "health";
+        let body = b"{\"status\":\"ok\"}";
+        c.out.clear();
         let _ = write!(
-            out,
-            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nx-request-id: {rid}\r\n{}\r\n",
+            c.out,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-request-id: {}\r\n{}\r\n",
             body.len(),
-            if reject_keepalive {
+            log.request_id,
+            if can_reuse {
                 ""
             } else {
                 "connection: close\r\n"
             }
         );
-        out.extend_from_slice(body);
-        client.write_all(out).await?;
-        buf.advance(head.len);
-        return Ok(if reject_keepalive {
-            Next::KeepAlive
-        } else {
-            Next::Close
-        });
+        c.out.extend_from_slice(body);
+        client.write_all(&c.out).await?;
+        c.buf.advance(head.len);
+        return Ok(answered(can_reuse));
     }
 
-    let route_idx = match shared.router.find(host_str, method_str, path) {
+    let route_idx = match rt.router.find(host_str, method_str, path) {
         RouteMatch::Found(i) => i,
         RouteMatch::MethodNotAllowed => {
             respond_error(
                 client,
+                log,
                 405,
                 "method_not_allowed",
-                "this route does not allow this method",
-                rid,
+                "method not allowed on this route",
                 &[],
-                reject_keepalive,
+                can_reuse,
             )
             .await?;
-            buf.advance(head.len);
-            return Ok(if reject_keepalive {
-                Next::KeepAlive
-            } else {
-                Next::Close
-            });
+            c.buf.advance(head.len);
+            return Ok(answered(can_reuse));
         }
         RouteMatch::NotFound => {
             respond_error(
                 client,
+                log,
                 404,
-                "not_found",
+                "no_route",
                 "no route matches this request",
-                rid,
                 &[],
-                reject_keepalive,
+                can_reuse,
             )
             .await?;
-            buf.advance(head.len);
-            return Ok(if reject_keepalive {
-                Next::KeepAlive
-            } else {
-                Next::Close
-            });
+            c.buf.advance(head.len);
+            return Ok(answered(can_reuse));
         }
     };
-    let route = &shared.cfg.routes[route_idx];
+    log.route = Some(route_idx);
+    let route = &rt.cfg.routes[route_idx];
 
-    // API key and rate limit, as in the Pingora build.
-    let mut consumer: Option<&str> = None;
+    // API key and rate limit, as in the Pingora engine.
     let mut consumer_limit = None;
     if route.auth == AuthMode::ApiKey {
+        let key_header = rt.cfg.server.api_key_header.as_str();
         let presented = head
             .hdrs
             .iter()
-            .find(|h| eq_ic(slice(b, h.name), &shared.api_key_header))
+            .find(|h| eq_ic(slice(b, h.name), key_header))
             .and_then(|h| std::str::from_utf8(slice(b, h.value)).ok())
             .unwrap_or("");
-        match shared.keys.authenticate(presented) {
+        match rt.keys.authenticate(presented) {
             None => {
                 respond_error(
                     client,
+                    log,
                     401,
                     "unauthorized",
                     "missing or invalid API key",
-                    rid,
                     &[],
-                    reject_keepalive,
+                    can_reuse,
                 )
                 .await?;
-                buf.advance(head.len);
-                return Ok(if reject_keepalive {
-                    Next::KeepAlive
-                } else {
-                    Next::Close
-                });
+                c.buf.advance(head.len);
+                return Ok(answered(can_reuse));
             }
-            Some(c) if !c.may_call(&route.name) => {
+            Some(k) if !k.may_call(&route.name) => {
+                log.consumer = Some(k.name.clone());
                 respond_error(
                     client,
+                    log,
                     403,
                     "forbidden",
                     "this key may not call this route",
-                    rid,
                     &[],
-                    reject_keepalive,
+                    can_reuse,
                 )
                 .await?;
-                buf.advance(head.len);
-                return Ok(if reject_keepalive {
-                    Next::KeepAlive
-                } else {
-                    Next::Close
-                });
+                c.buf.advance(head.len);
+                return Ok(answered(can_reuse));
             }
-            Some(c) => {
-                consumer = Some(c.name.as_str());
-                consumer_limit = c.rate_limit;
+            Some(k) => {
+                log.consumer = Some(k.name.clone());
+                consumer_limit = k.rate_limit;
             }
         }
     }
     let mut rate: Option<Decision> = None;
     if let Some(limit) = consumer_limit.or(route.rate_limit) {
-        let key = match consumer {
-            Some(c) => format!("{}|key:{c}", route.name),
-            None => format!("{}|ip:{client_ip}", route.name),
+        let key = match &log.consumer {
+            Some(name) => format!("{}|key:{name}", route.name),
+            None => format!("{}|ip:{}", route.name, c.client_ip),
         };
         let d = shared.limiter.check(&key, &limit);
         if !d.allowed {
@@ -879,25 +976,45 @@ async fn handle(
             ];
             respond_error(
                 client,
+                log,
                 429,
                 "rate_limited",
                 "too many requests",
-                rid,
                 &extra,
-                reject_keepalive,
+                can_reuse,
             )
             .await?;
-            buf.advance(head.len);
-            return Ok(if reject_keepalive {
-                Next::KeepAlive
-            } else {
-                Next::Close
-            });
+            c.buf.advance(head.len);
+            return Ok(answered(can_reuse));
         }
         rate = Some(d);
     }
 
-    // Build the upstream request head.
+    // Pick a healthy target.
+    let Some(target_addr) = rt
+        .balancers
+        .get(&route.upstream)
+        .and_then(|lb| lb.select(b"", 256))
+        .and_then(|backend| backend.addr.as_inet().copied())
+    else {
+        respond_error(
+            client,
+            log,
+            503,
+            "no_healthy_upstream",
+            "no healthy upstream target",
+            &[],
+            false,
+        )
+        .await?;
+        return Ok(Next::Close);
+    };
+
+    // Build the upstream request head. An HTTP/1.0 client's request goes
+    // out as HTTP/1.0 too, so the upstream never answers it chunked.
+    let api_key_header = rt.cfg.server.api_key_header.as_str();
+    let consumer_header = rt.cfg.server.consumer_header.as_str();
+    let out = &mut c.out;
     out.clear();
     out.extend_from_slice(method);
     out.push(b' ');
@@ -906,13 +1023,17 @@ async fn handle(
     } else {
         out.extend_from_slice(target);
     }
-    out.extend_from_slice(b" HTTP/1.1\r\n");
+    out.extend_from_slice(if head.minor == 1 {
+        b" HTTP/1.1\r\n"
+    } else {
+        b" HTTP/1.0\r\n"
+    });
     let mut prev_xff: Option<&[u8]> = None;
     for h in &head.hdrs {
         let name = slice(b, h.name);
         if hop_by_hop(name)
-            || eq_ic(name, &shared.api_key_header)
-            || eq_ic(name, &shared.consumer_header)
+            || eq_ic(name, api_key_header)
+            || eq_ic(name, consumer_header)
             || eq_ic(name, "x-request-id")
             || eq_ic(name, "x-forwarded-proto")
         {
@@ -927,53 +1048,56 @@ async fn handle(
         out.extend_from_slice(slice(b, h.value));
         out.extend_from_slice(b"\r\n");
     }
-    if let Some(c) = consumer {
-        let _ = write!(out, "{}: {c}\r\n", shared.consumer_header);
+    if let Some(name) = &log.consumer {
+        let _ = write!(out, "{consumer_header}: {name}\r\n");
     }
-    let _ = write!(out, "x-request-id: {rid}\r\n");
+    let _ = write!(out, "x-request-id: {}\r\n", log.request_id);
     match prev_xff {
         Some(p) if !p.is_empty() => {
             out.extend_from_slice(b"x-forwarded-for: ");
             out.extend_from_slice(p);
-            let _ = write!(out, ", {client_ip}\r\n");
+            let _ = write!(out, ", {}\r\n", c.client_ip);
         }
         _ => {
-            let _ = write!(out, "x-forwarded-for: {client_ip}\r\n");
+            let _ = write!(out, "x-forwarded-for: {}\r\n", c.client_ip);
         }
     }
     out.extend_from_slice(b"x-forwarded-proto: http\r\n\r\n");
     let is_head = method == b"HEAD";
-    buf.advance(head.len);
+    let client_minor = head.minor;
+    c.buf.advance(head.len);
     // A request body already read in full goes out with the head.
     let body_now = match framing {
-        Framing::Length(n) if n as usize <= buf.len() && n <= 64 * 1024 => {
-            out.extend_from_slice(&buf[..n as usize]);
-            buf.advance(n as usize);
+        Framing::Length(n) if n <= COALESCE && n as usize <= c.buf.len() => {
+            c.out.extend_from_slice(&c.buf[..n as usize]);
+            c.buf.advance(n as usize);
             Framing::None
         }
         f => f,
     };
 
-    // Send it: a pooled connection first, a fresh one if that fails before
-    // any response byte arrives. Only requests without a body are retried.
-    let up = shared.route_upstream[route_idx];
+    // Send it: a pooled connection first, a fresh one if a pooled one fails
+    // before any response byte arrives. Only requests sent whole are retried.
     let mut attempt = 0;
     let (mut upstream, resp) = loop {
         attempt += 1;
-        // Take the pooled connection in its own statement: the pool must not
-        // stay borrowed across the await below, where other requests run.
-        let pooled_conn = worker.pools[up].borrow_mut().pop();
+        let pooled_conn = worker
+            .pools
+            .borrow_mut()
+            .get_mut(&target_addr)
+            .and_then(Vec::pop);
         let (mut conn, pooled) = match pooled_conn {
-            Some(c) => (c, true),
-            None => match connect(shared, worker, up).await {
-                Ok(c) => (c, false),
-                Err(_) => {
+            Some(s) => (s, true),
+            None => match connect(target_addr).await {
+                Ok(s) => (s, false),
+                Err(e) => {
+                    log.error = Some(e.to_string());
                     respond_error(
                         client,
+                        log,
                         502,
-                        "upstream_unavailable",
-                        "could not reach the upstream",
-                        rid,
+                        "upstream_error",
+                        "the upstream service failed to answer",
                         &[],
                         false,
                     )
@@ -983,36 +1107,32 @@ async fn handle(
             },
         };
         let sent = async {
-            conn.write_all(out).await?;
-            copy_body(body_now, client, buf, &mut conn, CLIENT_IDLE).await?;
-            ubuf.clear();
-            read_response_head(&mut conn, ubuf).await
+            conn.write_all(&c.out).await?;
+            copy_body(body_now, client, &mut c.buf, &mut conn, CLIENT_IDLE, false).await?;
+            c.ubuf.clear();
+            read_response_head(&mut conn, &mut c.ubuf).await
         }
         .await;
         match sent {
             Ok(r) => break (conn, r),
             Err(e) => {
-                let retry = pooled && attempt < 3 && body_now == Framing::None && ubuf.is_empty();
-                if retry {
+                if pooled && attempt < 3 && body_now == Framing::None && c.ubuf.is_empty() {
                     continue;
                 }
-                let (status, code, msg) = if e.kind() == io::ErrorKind::TimedOut {
-                    (
-                        504,
-                        "upstream_timeout",
-                        "the upstream did not answer in time",
-                    )
+                log.error = Some(e.to_string());
+                let (status, msg) = if e.kind() == io::ErrorKind::TimedOut {
+                    (504, "the upstream service did not answer in time")
                 } else {
-                    (502, "upstream_error", "the upstream connection failed")
+                    (502, "the upstream service failed to answer")
                 };
-                respond_error(client, status, code, msg, rid, &[], false).await?;
+                respond_error(client, log, status, "upstream_error", msg, &[], false).await?;
                 return Ok(Next::Close);
             }
         }
     };
 
-    // Response framing and reuse.
-    let ub: &[u8] = ubuf;
+    // Response framing, and whether the upstream connection can be reused.
+    let ub: &[u8] = &c.ubuf;
     let mut up_keepalive = resp.minor == 1;
     for h in &resp.hdrs {
         if eq_ic(slice(ub, h.name), "connection") {
@@ -1033,13 +1153,14 @@ async fn handle(
                 Framing::UntilClose
             }
             Ok(f) => f,
-            Err(_) => {
+            Err(e) => {
+                log.error = Some(e.to_string());
                 respond_error(
                     client,
+                    log,
                     502,
                     "upstream_error",
-                    "the upstream sent an invalid response",
-                    rid,
+                    "the upstream service failed to answer",
                     &[],
                     false,
                 )
@@ -1048,11 +1169,19 @@ async fn handle(
             }
         }
     };
+    // A body that ends when the upstream closes is re-sent chunked to an
+    // HTTP/1.1 client, which keeps its connection; an HTTP/1.0 client gets
+    // it as is and the connection closes.
+    let rechunk = rframing == Framing::UntilClose && client_minor == 1;
     if rframing == Framing::UntilClose {
-        keepalive = false;
         up_keepalive = false;
+        if !rechunk {
+            keepalive = false;
+        }
     }
+    log.status = resp.status;
 
+    let out = &mut c.out;
     out.clear();
     let _ = write!(out, "HTTP/1.1 {} ", resp.status);
     out.extend_from_slice(slice(ub, resp.reason));
@@ -1067,7 +1196,10 @@ async fn handle(
         out.extend_from_slice(slice(ub, h.value));
         out.extend_from_slice(b"\r\n");
     }
-    let _ = write!(out, "x-request-id: {rid}\r\n");
+    if rechunk {
+        out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    }
+    let _ = write!(out, "x-request-id: {}\r\n", log.request_id);
     if let Some(d) = rate {
         let _ = write!(
             out,
@@ -1075,27 +1207,36 @@ async fn handle(
             d.limit, d.remaining
         );
     }
-    if !keepalive {
+    if !keepalive || STOPPING.load(Ordering::Relaxed) {
         out.extend_from_slice(b"connection: close\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    ubuf.advance(resp.len);
+    c.ubuf.advance(resp.len);
     // A body already read in full goes out in the same write as the head.
     let rframing = match rframing {
-        Framing::Length(n) if n as usize <= ubuf.len() && n <= 64 * 1024 => {
-            out.extend_from_slice(&ubuf[..n as usize]);
-            ubuf.advance(n as usize);
+        Framing::Length(n) if n <= COALESCE && n as usize <= c.ubuf.len() => {
+            c.out.extend_from_slice(&c.ubuf[..n as usize]);
+            c.ubuf.advance(n as usize);
             Framing::None
         }
         f => f,
     };
-    client.write_all(out).await?;
-    copy_body(rframing, &mut upstream, ubuf, client, UPSTREAM_READ).await?;
+    client.write_all(&c.out).await?;
+    copy_body(
+        rframing,
+        &mut upstream,
+        &mut c.ubuf,
+        client,
+        UPSTREAM_READ,
+        rechunk,
+    )
+    .await?;
 
     // Return the upstream connection only when it is clean.
-    if up_keepalive && ubuf.is_empty() {
-        let mut pool = worker.pools[up].borrow_mut();
-        if pool.len() < POOL_PER_UPSTREAM {
+    if up_keepalive && c.ubuf.is_empty() {
+        let mut pools = worker.pools.borrow_mut();
+        let pool = pools.entry(target_addr).or_default();
+        if pool.len() < POOL_PER_TARGET {
             pool.push(upstream);
         }
     }
@@ -1106,20 +1247,16 @@ async fn handle(
     })
 }
 
-fn has_header(buf: &[u8], hdrs: &[Hdr], name: &str) -> bool {
-    hdrs.iter().any(|h| eq_ic(slice(buf, h.name), name))
-}
-
-async fn connect(shared: &Shared, worker: &Worker, up: usize) -> io::Result<TcpStream> {
-    let targets = &shared.targets[up];
-    let i = worker.next_target[up].get();
-    worker.next_target[up].set(i.wrapping_add(1));
-    let addr = targets[i % targets.len()];
+async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
     let s = timeout(UPSTREAM_CONNECT, TcpStream::connect(addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
     let _ = s.set_nodelay(true);
     Ok(s)
+}
+
+fn has_header(buf: &[u8], hdrs: &[Hdr], name: &str) -> bool {
+    hdrs.iter().any(|h| eq_ic(slice(buf, h.name), name))
 }
 
 struct RespHead {

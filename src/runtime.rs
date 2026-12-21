@@ -298,9 +298,10 @@ impl Shared {
         }
         if cfg.server.threads != old.cfg.server.threads
             || cfg.server.work_stealing != old.cfg.server.work_stealing
+            || cfg.server.engine != old.cfg.server.engine
         {
             return Err(ApplyError::NeedsRestart(
-                "server.threads and server.work_stealing apply at start; restart the gateway to change them".into(),
+                "server.threads, server.work_stealing and server.engine apply at start; restart the gateway to change them".into(),
             ));
         }
         // Name lookups block, so they run on a blocking thread.

@@ -1,4 +1,5 @@
-# Dwarpal: one route, no auth, no rate limit, no admin listener.
+# Dwarpal, core engine (the default): one route, no auth, no rate limit,
+# no admin listener.
 [server]
 listen = "0.0.0.0:8081"
 threads = 2

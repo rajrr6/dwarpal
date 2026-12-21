@@ -1,8 +1,9 @@
-# Dwarpal test core (dwarpal core-run): otherwise the same as dwarpal.toml.
+# Dwarpal on the Pingora engine: otherwise the same as dwarpal.toml.
 [server]
 listen = "0.0.0.0:8085"
 threads = 2
 access_log = false
+engine = "pingora"
 
 [[upstream]]
 name = "backend"

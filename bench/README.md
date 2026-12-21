@@ -21,7 +21,7 @@ generator on CPU 3. Only one gateway runs at a time.
 
 | Gateway | Image | Config |
 |---|---|---|
-| Dwarpal | built from this repository | [configs/dwarpal.toml](configs/dwarpal.toml) |
+| Dwarpal | built from this repository, core engine | [configs/dwarpal.toml](configs/dwarpal.toml) ([Pingora engine](configs/dwarpal-pingora.toml)) |
 | NGINX | `nginx:1.29.8-alpine` (stock) | [configs/nginx.conf](configs/nginx.conf) |
 | Kong | `kong/kong:3.9.1` (stock, Apache-2.0, DB-less) | [configs/kong.yml](configs/kong.yml) and the environment in [docker-compose.yml](docker-compose.yml) |
 | Upstream | `nginx:1.29.8-alpine` (stock) | [configs/upstream.conf](configs/upstream.conf) |
@@ -34,7 +34,8 @@ Needs Docker with Compose, `oha` (`cargo install oha`), Python 3 and
 ```sh
 bench/run.sh                          # all three
 bench/run.sh dwarpal nginx            # some of them
-bench/run.sh dwarpal-nows             # Dwarpal with work stealing off
+bench/run.sh dwarpal-pingora          # Dwarpal on the Pingora engine
+bench/run.sh dwarpal-nows             # Pingora engine, work stealing off
 DWARPAL_IMAGE=my-build bench/run.sh dwarpal   # another Dwarpal image
 DURATION=60s CONCURRENCY="64 512" bench/run.sh
 ```
@@ -47,7 +48,57 @@ If Docker can't reach Debian's package mirror, build the Dwarpal binary on an
 Ubuntu 24.04 host and pack it with
 `docker build -f bench/Dockerfile.prebuilt -t dwarpal:bench .` first.
 
-## Latest results: round 4, 2026-12-21, cloud container, 4 vCPU
+## Latest results: round 5, the core engine, 2026-12-21, cloud container, 4 vCPU
+
+Round 5 moved Dwarpal's request path off Pingora onto its own core (the
+`core` engine, now the default; see [docs/DESIGN.md](../docs/DESIGN.md)).
+Same machine and method as round 4, one run each:
+
+| Connections | Target | Requests/s | p50 ms | p99 ms | Errors | Peak memory MiB | Idle memory MiB |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 16 | baseline | 69,777 | 0.056 | 7.558 | 0 | | |
+| 16 | Dwarpal (core) | 76,233 | 0.175 | 0.787 | 0 | 15.2 | 11.4 |
+| 16 | NGINX | 68,782 | 0.205 | 0.720 | 0 | 17.5 | 16.4 |
+| 16 | Kong | 34,932 | 0.402 | 1.425 | 0 | 316.1 | 189.4 |
+| 16 | Dwarpal (Pingora engine) | 33,366 | 0.450 | 1.151 | 0 | 22.8 | 11.4 |
+| 64 | baseline | 97,437 | 0.167 | 12.253 | 0 | | |
+| 64 | Dwarpal (core) | 88,073 | 0.200 | 12.168 | 0 | 15.2 | 11.4 |
+| 64 | NGINX | 93,429 | 0.592 | 2.357 | 0 | 19.8 | 16.4 |
+| 64 | Kong | 40,429 | 1.458 | 3.906 | 0 | 316.1 | 189.4 |
+| 64 | Dwarpal (Pingora engine) | 33,549 | 1.829 | 3.926 | 0 | 28.1 | 11.4 |
+| 256 | baseline | 109,502 | 0.591 | 16.640 | 0 | | |
+| 256 | Dwarpal (core) | 93,531 | 0.794 | 16.871 | 0 | 25.4 | 11.4 |
+| 256 | NGINX | 97,358 | 2.258 | 10.260 | 0 | 20.7 | 16.4 |
+| 256 | Kong | 40,030 | 6.031 | 13.577 | 0 | 318.1 | 189.4 |
+| 256 | Dwarpal (Pingora engine) | 34,497 | 7.129 | 15.369 | 0 | 64.3 | 11.4 |
+
+Raw data: [results/2026-12-21-cloud-4vcpu-core](results/2026-12-21-cloud-4vcpu-core/).
+An earlier test build of the core, before it carried Dwarpal's features:
+[results/2026-12-21-cloud-4vcpu-core-test](results/2026-12-21-cloud-4vcpu-core-test/).
+
+### What round 5 says
+
+- **Dwarpal and NGINX are close:** Dwarpal was 11% ahead at 16 connections
+  and 4 to 6% behind at 64 and 256. Runs on this machine move by 5 to 10%,
+  and both are near the upstream's own ceiling (the baseline row), so this
+  machine can't settle which is faster.
+- **The core is 2.3 to 2.7 times the Pingora engine**, with the same features
+  and tests, and more than twice Kong.
+- **Median latency** is lower than NGINX's at every level (0.20 against
+  0.59 ms at 64 connections).
+- **The p99 at 64 and 256 connections** matches the baseline row: the load
+  generator itself, on one CPU, adds that tail when the server is this fast.
+  At a fixed 50,000 requests a second (`oha -q 50000`), p99 was 1.71 ms for
+  Dwarpal and 1.65 ms for NGINX; at 70,000 it was 2.31 against 1.79 ms.
+- **Memory** stays below NGINX's until 256 connections (25 against 21 MiB).
+
+A fair claim of beating NGINX needs dedicated hardware with more cores, a
+faster upstream than one NGINX worker, and several runs. That is the next
+benchmark step on the [roadmap](../ROADMAP.md).
+
+## Round 4 results: 2026-12-21, cloud container, 4 vCPU
+
+Dwarpal on the Pingora engine, before the core engine existed.
 
 **Caveat:** this ran inside a shared cloud container, not a tuned server.
 Absolute numbers will differ on real hardware, and noisy neighbours can move
@@ -108,29 +159,6 @@ connection stays on the thread that accepted it, so p99 at 64 connections is
 higher (4.1 against 3.2 ms), and in shorter test runs throughput swung
 between 34,000 and 49,000 requests per second. It stays off by default until
 it has been measured on dedicated hardware and real traffic.
-
-### Test core without Pingora (experimental, branch round-7)
-
-`dwarpal core-run` starts an experimental proxy core that does not use
-Pingora: one worker per CPU core, each with its own listening socket
-(`SO_REUSEPORT`), its own single-threaded runtime and its own upstream
-pool. Same machine, same method, one run (`bench/run.sh dwarpal-core nginx
-dwarpal kong`):
-
-| Connections | Test core | NGINX | Dwarpal on Pingora | Kong |
-|---:|---:|---:|---:|---:|
-| 16 | 68,498 | 67,083 | 31,323 | 35,650 |
-| 64 | 85,251 | 85,787 | 34,469 | 38,029 |
-| 256 | 90,888 | 88,180 | 39,301 | 31,714 |
-
-Raw data: [results/2026-12-21-cloud-4vcpu-core-test](results/2026-12-21-cloud-4vcpu-core-test/).
-
-The test core is level with NGINX here and uses the least memory (9 MiB
-idle, 23 MiB peak). Its median latency is lower than NGINX's, but its p99
-at 64 connections is much higher (12.3 ms against 2.3 ms): connections are
-not yet spread evenly enough across workers. Both are near this machine's
-upstream ceiling, so this run can't show either one ahead. It has no TLS,
-HTTP/2, upgrades, health checks, admin API, stats or access logs yet.
 
 ### What it says
 

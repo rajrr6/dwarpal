@@ -61,6 +61,20 @@ pub struct ServerConfig {
     /// on your own traffic first. Read at start only.
     #[serde(default = "default_true")]
     pub work_stealing: bool,
+    /// Which proxy engine serves traffic: `core`, Dwarpal's own (default),
+    /// or `pingora`. Read at start only.
+    #[serde(default)]
+    pub engine: Engine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    /// One worker per CPU core, NGINX style. No upstream TLS yet.
+    #[default]
+    Core,
+    /// Cloudflare's Pingora framework.
+    Pingora,
 }
 
 fn default_true() -> bool {
@@ -370,6 +384,15 @@ impl Config {
         }
         if needs_keys && self.api_keys.is_empty() {
             return err("a route uses auth = \"api_key\" but no [[api_key]] is defined");
+        }
+        if self.server.engine == Engine::Core
+            && let Some(u) = self.upstreams.iter().find(|u| u.tls)
+        {
+            return err(format!(
+                "upstream '{}' uses TLS, which the core engine does not support yet; \
+                 set server.engine = \"pingora\"",
+                u.name
+            ));
         }
         Ok(())
     }

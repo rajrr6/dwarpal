@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dwarpal::admin::AdminApp;
+use dwarpal::config::{Config, Engine};
 use dwarpal::runtime::{HealthChecker, Runtime, Shared};
-use dwarpal::{auth, config::Config, proxy};
+use dwarpal::{auth, fastcore, proxy};
 use pingora::apps::http_app::HttpServer;
 use pingora::prelude::*;
 use pingora::proxy::http_proxy_service;
@@ -19,11 +20,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::sync::Arc;
 
 const USAGE: &str = "\
-dwarpal: a config-driven API gateway built on Pingora
+dwarpal: a config-driven API gateway
 
 USAGE:
     dwarpal run --config <file>        Start the gateway
-    dwarpal core-run --config <file>   Start the experimental core without Pingora
     dwarpal validate --config <file>   Check a config file and exit
     dwarpal hash-key                   Read an API key on stdin, print its SHA-256
     dwarpal new-key                    Make a random key or admin token and its SHA-256
@@ -46,26 +46,6 @@ fn main() -> ExitCode {
                 Ok(cfg) => run(cfg, path),
                 Err(e) => {
                     eprintln!("dwarpal: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("core-run") => {
-            let Some(path) = config_path(&args) else {
-                eprint!("{USAGE}");
-                return ExitCode::from(2);
-            };
-            let cfg = match Config::from_file(&path) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    eprintln!("dwarpal: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            match dwarpal::fastcore::run(cfg) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("dwarpal core: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -134,6 +114,9 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
 
     let listen = cfg.server.listen.clone();
     let threads = cfg.server.threads;
+    let engine = cfg.server.engine;
+    let shutdown_timeout = cfg.server.shutdown_timeout_secs;
+    let grace_period = cfg.server.grace_period_secs;
     let admin_listen = cfg.admin.as_ref().map(|a| a.listen.clone());
 
     let mut server = match Server::new(None) {
@@ -163,15 +146,33 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     };
     let shared = Arc::new(Shared::new(runtime, Some(path)));
 
-    let mut svc = http_proxy_service(
-        &server.configuration,
-        proxy::Gateway::new(Arc::clone(&shared)),
-    );
-    svc.add_tcp(&listen);
-    if let Some(t) = threads {
-        svc.threads = Some(t);
+    match engine {
+        Engine::Pingora => {
+            let mut svc = http_proxy_service(
+                &server.configuration,
+                proxy::Gateway::new(Arc::clone(&shared)),
+            );
+            svc.add_tcp(&listen);
+            if let Some(t) = threads {
+                svc.threads = Some(t);
+            }
+            server.add_service(svc);
+        }
+        Engine::Core => {
+            let addr = listen.parse().expect("validated");
+            if let Err(e) = fastcore::start(Arc::clone(&shared), addr, threads) {
+                eprintln!("dwarpal: cannot listen on {listen}: {e}");
+                return ExitCode::from(1);
+            }
+            server.add_service(background_service(
+                "drain",
+                fastcore::Drain {
+                    grace: std::time::Duration::from_secs(grace_period),
+                    timeout: std::time::Duration::from_secs(shutdown_timeout),
+                },
+            ));
+        }
     }
-    server.add_service(svc);
     server.add_service(background_service(
         "health checks",
         HealthChecker {
@@ -190,6 +191,10 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         eprintln!("dwarpal admin dashboard on http://{admin_listen}/");
     }
 
-    eprintln!("dwarpal listening on {listen}");
+    let engine_name = match engine {
+        Engine::Core => "core",
+        Engine::Pingora => "pingora",
+    };
+    eprintln!("dwarpal listening on {listen} (engine: {engine_name})");
     server.run_forever()
 }
