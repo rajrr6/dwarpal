@@ -1,0 +1,1 @@
+{"errorDistribution":{},"latencyPercentiles":{"p50":0.001013,"p99":0.002238},"statusCodeDistribution":{"200":1161822},"summary":{"requestsPerSec":58078.706706741126}}
