@@ -215,6 +215,7 @@ impl pingora::services::background::BackgroundService for Drain {
 pub fn start(
     shared: Arc<Shared>,
     listen: SocketAddr,
+    tls: Option<(SocketAddr, Arc<rustls::ServerConfig>)>,
     threads: Option<usize>,
 ) -> io::Result<Vec<std::thread::JoinHandle<()>>> {
     let threads = threads.unwrap_or_else(|| {
@@ -229,10 +230,14 @@ pub fn start(
         // them. A single shared socket measured slower, with most
         // connections landing on one worker.
         let listener = bind(listen)?;
+        let tls_listener = match &tls {
+            Some((addr, config)) => Some((bind(*addr)?, Arc::clone(config))),
+            None => None,
+        };
         handles.push(
             std::thread::Builder::new()
                 .name(format!("dwarpal-core-{i}"))
-                .spawn(move || worker_main(shared, listener))?,
+                .spawn(move || worker_main(shared, listener, tls_listener))?,
         );
     }
     Ok(handles)
@@ -249,7 +254,42 @@ fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     Ok(socket.into())
 }
 
-fn worker_main(shared: Arc<Shared>, listener: std::net::TcpListener) {
+/// Reads a certificate chain and private key for the HTTPS listener.
+pub fn server_tls_config(cert_file: &str, key_file: &str) -> io::Result<Arc<rustls::ServerConfig>> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_file)
+        .and_then(|i| i.collect::<Result<_, _>>())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{cert_file}: {e}")))?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{cert_file}: no certificate found"),
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_file(key_file)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{key_file}: {e}")))?;
+    // The same crypto provider as for upstream TLS; see `tls_config`.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// How long a client gets to finish the TLS handshake.
+const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
+
+fn worker_main(
+    shared: Arc<Shared>,
+    listener: std::net::TcpListener,
+    tls: Option<(std::net::TcpListener, Arc<rustls::ServerConfig>)>,
+) {
     // Checking for I/O every 31 tasks instead of tokio's default 61
     // measured 5 to 10% faster here.
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -264,10 +304,23 @@ fn worker_main(shared: Arc<Shared>, listener: std::net::TcpListener) {
     });
     local.block_on(&rt, async move {
         let listener = TcpListener::from_std(listener).expect("listener");
+        let (tls_listener, acceptor) = match tls {
+            Some((l, config)) => (
+                Some(TcpListener::from_std(l).expect("TLS listener")),
+                Some(tokio_rustls::TlsAcceptor::from(config)),
+            ),
+            None => (None, None),
+        };
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         while !STOPPING.load(Ordering::Relaxed) {
-            let accepted = tokio::select! {
-                a = listener.accept() => a,
+            let (accepted, https) = tokio::select! {
+                a = listener.accept() => (a, false),
+                a = async {
+                    match &tls_listener {
+                        Some(l) => l.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => (a, true),
                 _ = tick.tick() => continue,
             };
             let (stream, peer) = match accepted {
@@ -282,13 +335,23 @@ fn worker_main(shared: Arc<Shared>, listener: std::net::TcpListener) {
             let _ = stream.set_nodelay(true);
             let shared = Arc::clone(&shared);
             let worker = Rc::clone(&worker);
-            tokio::task::spawn_local(async move {
-                let _ = serve(stream, peer, &shared, &worker).await;
-            });
+            if https {
+                let acceptor = acceptor.clone().expect("acceptor with TLS listener");
+                tokio::task::spawn_local(async move {
+                    if let Ok(Ok(tls)) = timeout(TLS_HANDSHAKE, acceptor.accept(stream)).await {
+                        let _ = serve(tls, peer, true, &shared, &worker).await;
+                    }
+                });
+            } else {
+                tokio::task::spawn_local(async move {
+                    let _ = serve(stream, peer, false, &shared, &worker).await;
+                });
+            }
         }
-        // Close the socket so the kernel stops queueing connections for this
+        // Close the sockets so the kernel stops queueing connections for this
         // worker, and let the connections still open finish.
         drop(listener);
+        drop(tls_listener);
         std::future::pending::<()>().await;
     });
 }
@@ -721,8 +784,8 @@ fn reason(status: u16) -> &'static str {
 /// Writes a JSON error response, like the Pingora engine's, and notes it
 /// in the request's log.
 #[allow(clippy::too_many_arguments)]
-async fn respond_error(
-    client: &mut TcpStream,
+async fn respond_error<C: AsyncWrite + Unpin>(
+    client: &mut C,
     log: &mut ReqLog,
     status: u16,
     error: &'static str,
@@ -784,11 +847,14 @@ struct Conn {
     out: Vec<u8>,
     hdrs: Vec<Hdr>,
     client_ip: String,
+    /// The client came in over TLS.
+    https: bool,
 }
 
-async fn serve(
-    mut client: TcpStream,
+async fn serve<C: AsyncRead + AsyncWrite + Unpin>(
+    mut client: C,
     peer: SocketAddr,
+    https: bool,
     shared: &Shared,
     worker: &Worker,
 ) -> io::Result<()> {
@@ -798,6 +864,7 @@ async fn serve(
         out: Vec::with_capacity(1024),
         hdrs: Vec::with_capacity(32),
         client_ip: peer.ip().to_string(),
+        https,
     };
     let mut log = ReqLog::new();
     loop {
@@ -862,8 +929,8 @@ async fn serve(
     }
 }
 
-async fn handle(
-    client: &mut TcpStream,
+async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut C,
     c: &mut Conn,
     head: &ReqHead,
     log: &mut ReqLog,
@@ -1177,7 +1244,11 @@ async fn handle(
             let _ = write!(out, "x-forwarded-for: {}\r\n", c.client_ip);
         }
     }
-    out.extend_from_slice(b"x-forwarded-proto: http\r\n\r\n");
+    out.extend_from_slice(if c.https {
+        b"x-forwarded-proto: https\r\n\r\n"
+    } else {
+        b"x-forwarded-proto: http\r\n\r\n"
+    });
     let is_head = method == b"HEAD";
     let client_minor = head.minor;
     c.buf.advance(head.len);

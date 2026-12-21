@@ -23,6 +23,7 @@ services:
     command: ["run", "--config", "/etc/dwarpal/gateway.toml"]
     volumes:
       - ./configs/dwarpal.toml:/etc/dwarpal/gateway.toml:ro
+      - ../tests/data:/certs:ro
     profiles: ["dwarpal"]
 
   # Dwarpal on the Pingora engine. Not run by default.
@@ -46,11 +47,12 @@ services:
     profiles: ["dwarpal-nows"]
 
   nginx:
-    image: nginx:1.29.8-alpine
+    image: ${NGINX_IMAGE:-nginx:1.29.8}
     network_mode: host
     cpuset: "${GATEWAY_CPUS:-0,1}"
     volumes:
       - ./configs/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../tests/data:/certs:ro
     profiles: ["nginx"]
 
   kong:

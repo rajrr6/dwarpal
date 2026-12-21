@@ -22,7 +22,7 @@ generator on CPU 3. Only one gateway runs at a time.
 | Gateway | Image | Config |
 |---|---|---|
 | Dwarpal | built from this repository, core engine | [configs/dwarpal.toml](configs/dwarpal.toml) ([Pingora engine](configs/dwarpal-pingora.toml)) |
-| NGINX | `nginx:1.29.8-alpine` (stock) | [configs/nginx.conf](configs/nginx.conf) |
+| NGINX | `nginx:1.29.8` (stock, the Debian build; see [below](#nginx-image) for Alpine) | [configs/nginx.conf](configs/nginx.conf) |
 | Kong | `kong/kong:3.9.1` (stock, Apache-2.0, DB-less) | [configs/kong.yml](configs/kong.yml) and the environment in [docker-compose.yml](docker-compose.yml) |
 | Upstream | `nginx:1.29.8-alpine` (stock) | [configs/upstream.conf](configs/upstream.conf) |
 
@@ -38,7 +38,13 @@ bench/run.sh dwarpal-pingora          # Dwarpal on the Pingora engine
 bench/run.sh dwarpal-nows             # Pingora engine, work stealing off
 DWARPAL_IMAGE=my-build bench/run.sh dwarpal   # another Dwarpal image
 DURATION=60s CONCURRENCY="64 512" bench/run.sh
+SCHEME=https bench/run.sh dwarpal nginx   # over HTTPS (TLS 1.3, test certificate)
+NGINX_IMAGE=nginx:1.29.8-alpine bench/run.sh nginx   # another NGINX image
 ```
+
+With `SCHEME=https`, the load generator talks HTTPS to Dwarpal on port 8443
+and NGINX on 8444, both with the ECDSA test certificate in
+[tests/data](../tests/data/); both forward plain HTTP to the upstream.
 
 To repeat the whole benchmark and get the median and spread, so one noisy
 run can't decide the result (the gateway order flips each run):
@@ -86,7 +92,40 @@ If Docker can't reach Debian's package mirror, build the Dwarpal binary on an
 Ubuntu 24.04 host and pack it with
 `docker build -f bench/Dockerfile.prebuilt -t dwarpal:bench .` first.
 
-## Repeated runs: 2026-12-21, cloud container, 4 vCPU
+## Latest results: HTTPS and HTTP, 2026-12-21, cloud container, 4 vCPU
+
+Three runs each of `bench/repeat.sh dwarpal nginx` with 15 second runs,
+NGINX on its Debian image, the order flipped each run. Both gateways
+negotiated TLS 1.3 with `TLS_AES_256_GCM_SHA384`.
+
+| Connections | HTTPS: Dwarpal | HTTPS: NGINX | Dwarpal vs NGINX | HTTP: Dwarpal | HTTP: NGINX | Dwarpal vs NGINX |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 62,015 | 57,182 | +8.5% | 67,298 | 73,477 | -8.4% |
+| 64 | 68,695 | 71,333 | -3.7% | 81,782 | 85,774 | -4.7% |
+| 256 | 77,004 | 66,412 | +15.9% | 94,141 | 88,390 | +6.5% |
+
+Medians in requests per second. Raw data, spread and latency:
+[HTTPS](results/2026-12-21-cloud-4vcpu-https-repeat/),
+[HTTP](results/2026-12-21-cloud-4vcpu-http-repeat-nginx-debian/).
+
+Three runs on a shared machine is not enough to call either one faster: in
+every row Dwarpal was ahead in one or two runs of three, and single runs
+swing by 10 to 25%. What it does show is that Dwarpal's HTTPS costs about
+the same as NGINX's. Dedicated hardware is still the test that counts; see
+[On another machine](#on-another-machine).
+
+### NGINX image
+
+The runs before this one used NGINX's Alpine image. On this machine the
+Debian image is much faster: over HTTPS about 46,000 requests per second
+at 256 connections on Alpine against 86,000 on Debian in single runs, and
+over plain HTTP about 58,000 against 73,000 at 16 connections (medians).
+Alpine builds with musl, and its memory allocator is a likely reason. The
+benchmark now uses the Debian image by default, so NGINX is measured at its
+best. The older results below were against Alpine, and their lead for
+Dwarpal at 16 connections does not hold against the Debian image.
+
+## Repeated runs: 2026-12-21, cloud container, 4 vCPU, NGINX on Alpine
 
 Five runs of `bench/repeat.sh dwarpal nginx` (Dwarpal with the core engine,
 upstream TLS and WebSocket support included), the order flipped each run:
@@ -104,7 +143,7 @@ behind at 64 and 256, where each run swings by 10 to 20% and both sit near
 the single-CPU upstream's ceiling. Dedicated hardware is still the test that
 counts; see [On another machine](#on-another-machine).
 
-## Latest results: round 5, the core engine, 2026-12-21, cloud container, 4 vCPU
+## Round 5, the core engine, 2026-12-21, cloud container, 4 vCPU
 
 Round 5 moved Dwarpal's request path off Pingora onto its own core (the
 `core` engine, now the default; see [docs/DESIGN.md](../docs/DESIGN.md)).

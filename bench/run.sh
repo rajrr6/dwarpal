@@ -12,7 +12,9 @@
 #
 # Needs: docker with compose, oha (cargo install oha), python3, taskset.
 # Settings (environment): CONCURRENCY, DURATION, WARMUP, GATEWAY_CPUS,
-# UPSTREAM_CPUS, LOADGEN_CPUS, OUT, DWARPAL_IMAGE (default dwarpal:bench).
+# UPSTREAM_CPUS, LOADGEN_CPUS, OUT, DWARPAL_IMAGE (default dwarpal:bench),
+# NGINX_IMAGE (default nginx:1.29.8, the Debian build), SCHEME (http or https; https covers dwarpal and nginx, with the test
+# certificate from tests/data).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -25,6 +27,8 @@ export UPSTREAM_CPUS=${UPSTREAM_CPUS:-2}
 LOADGEN_CPUS=${LOADGEN_CPUS:-3}
 OUT=${OUT:-results/$(date -u +%Y%m%dT%H%M%SZ)}
 
+SCHEME=${SCHEME:-http}
+declare -A TLS_PORT=([dwarpal]=8443 [nginx]=8444)
 declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084 [dwarpal-pingora]=8085)
 
 for tool in docker oha python3 taskset curl; do
@@ -52,15 +56,21 @@ sample_mem() {
 
 run_load() {
     local name=$1 port=$2 container=${3:-}
-    taskset -c "$LOADGEN_CPUS" oha -z "$WARMUP" -c 64 --no-tui --output-format quiet "http://127.0.0.1:$port/api/" || true
+    local url="http://127.0.0.1:$port/api/" tls=()
+    if [ "$SCHEME" = https ] && [ "$name" != baseline ]; then
+        [ -n "${TLS_PORT[$name]:-}" ] || { echo "$name has no HTTPS setup here" >&2; exit 1; }
+        # The test certificate is for localhost; oha checks nothing with --insecure.
+        url="https://localhost:${TLS_PORT[$name]}/api/" tls=(--insecure)
+    fi
+    taskset -c "$LOADGEN_CPUS" oha -z "$WARMUP" -c 64 "${tls[@]}" --no-tui --output-format quiet "$url" || true
     for c in $CONCURRENCY; do
         local mem="$OUT/$name-c$c.mem" sampler=""
         if [ -n "$container" ]; then
             sample_mem "$container" "$mem" & sampler=$!
         fi
         echo "  $name, $c connections, $DURATION"
-        taskset -c "$LOADGEN_CPUS" oha -z "$DURATION" -c "$c" --no-tui --output-format json \
-            "http://127.0.0.1:$port/api/" > "$OUT/$name-c$c.json"
+        taskset -c "$LOADGEN_CPUS" oha -z "$DURATION" -c "$c" "${tls[@]}" --no-tui --output-format json \
+            "$url" > "$OUT/$name-c$c.json"
         if [ -n "$sampler" ]; then kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null || true; fi
     done
 }
@@ -80,6 +90,7 @@ run_load() {
     echo "loadgen_cpus: $LOADGEN_CPUS"
     echo "duration: $DURATION"
     echo "concurrency: $CONCURRENCY"
+    echo "scheme: $SCHEME"
 } > "$OUT/env.txt"
 
 docker compose down --remove-orphans >/dev/null 2>&1 || true

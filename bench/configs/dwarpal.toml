@@ -5,6 +5,12 @@ listen = "0.0.0.0:8081"
 threads = 2
 access_log = false
 
+# HTTPS for bench/run.sh with SCHEME=https, with the test certificate.
+[server.tls]
+listen = "0.0.0.0:8443"
+cert_file = "/certs/server.pem"
+key_file = "/certs/server.key"
+
 [[upstream]]
 name = "backend"
 targets = ["127.0.0.1:9000"]

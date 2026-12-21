@@ -16,10 +16,13 @@ and to prove each claim with numbers anyone can reproduce.
   switch (about 20% more again, with less even load).
 - **v0.5:** Dwarpal's own proxy core, now the default engine:
   one worker per CPU core like NGINX, 2.3 to 2.7 times the Pingora engine and
-  between 6% behind and 11% ahead of NGINX on the benchmark machine. Pingora stays
+  between 6% behind and 11% ahead of NGINX on Alpine on the benchmark machine
+  (within about 8% either way of NGINX on Debian, v0.7). Pingora stays
   as the `pingora` engine.
-- **v0.6 (this round):** TLS to upstreams and WebSocket upgrades in the core
+- **v0.6:** TLS to upstreams and WebSocket upgrades in the core
   engine, so it covers everything the Pingora engine did.
+- **v0.7 (this round):** HTTPS listeners (`[server.tls]`) on both engines,
+  and HTTPS benchmarks against NGINX.
 
 ## Where Dwarpal can win
 
@@ -48,8 +51,8 @@ and to prove each claim with numbers anyone can reproduce.
    dedicated hardware with 8 or more cores and a faster upstream, with
    several runs, before any claim of beating NGINX.
 2. Prometheus metrics and OpenTelemetry tracing.
-3. TLS on all listeners, then HTTP/2 for clients, automatic certificates and
-   live certificate reload.
+3. HTTP/2 for clients, then HTTP/3, automatic certificates and live
+   certificate reload, and TLS for the admin listener.
 4. WebAssembly plugins.
 5. AI-aware limits and LLM routing.
 6. mTLS, request signing, JWT; fuzzing and security review.

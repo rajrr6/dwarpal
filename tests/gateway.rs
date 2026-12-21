@@ -64,6 +64,7 @@ fn serve_echo(mut s: TcpStream) {
 struct Gateway {
     child: Child,
     port: u16,
+    tls_port: u16,
     admin: u16,
     config: std::path::PathBuf,
     _dir: TempDir,
@@ -86,6 +87,8 @@ impl Drop for TempDir {
 fn start_gateway(engine: &str, backend: u16, dead: u16) -> Gateway {
     let port = free_port();
     let admin = free_port();
+    let tls_port = free_port();
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
     let hash = dwarpal::auth::hash_key_hex(KEY);
     let admin_hash = dwarpal::auth::hash_key_hex(ADMIN_TOKEN);
     let cfg = format!(
@@ -94,6 +97,11 @@ fn start_gateway(engine: &str, backend: u16, dead: u16) -> Gateway {
 listen = "127.0.0.1:{port}"
 threads = 2
 engine = "{engine}"
+
+[server.tls]
+listen = "127.0.0.1:{tls_port}"
+cert_file = "{data}/server.pem"
+key_file = "{data}/server.key"
 
 [admin]
 listen = "127.0.0.1:{admin}"
@@ -153,6 +161,7 @@ key_sha256 = "{hash}"
     let gw = Gateway {
         child,
         port,
+        tls_port,
         admin,
         config: path,
         _dir: TempDir(dir),
@@ -1007,4 +1016,68 @@ fn websocket_upgrade(engine: &str) {
         echoed.extend_from_slice(&chunk[..n]);
     }
     assert_eq!(&echoed[..], b"hello over the socket");
+}
+
+/// Sends one request over HTTPS, trusting only the test CA, and returns the
+/// raw response.
+fn https_request(port: u16, request: &[u8]) -> String {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in
+        CertificateDer::pem_file_iter(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ca.pem"))
+            .unwrap()
+    {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let conn = rustls::ClientConnection::new(
+        std::sync::Arc::new(config),
+        ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut s = rustls::StreamOwned::new(conn, tcp);
+    s.write_all(request).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[test]
+fn https_listener_core() {
+    https_listener("core");
+}
+
+#[test]
+fn https_listener_pingora() {
+    https_listener("pingora");
+}
+
+fn https_listener(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    let text = https_request(
+        gw.tls_port,
+        b"GET /public/secure HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    let lower = text.to_ascii_lowercase();
+    assert!(lower.contains("get /public/secure http/1.1"), "{text}");
+    assert!(lower.contains("x-forwarded-proto: https"), "{text}");
+    // The plain listener still answers, and says so upstream.
+    let r = request(gw.port, "GET", "/public/plain", &[]).unwrap();
+    assert!(
+        r.body
+            .to_ascii_lowercase()
+            .contains("x-forwarded-proto: http\r\n"),
+        "{}",
+        r.body
+    );
 }

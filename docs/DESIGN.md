@@ -30,8 +30,10 @@ Non-goals so far: a database or clustering. Config stays one file.
   the admin API, so changes apply at once. It connects to upstreams over TLS
   with rustls (the system's trusted certificates, or `SSL_CERT_FILE`), keeping
   TLS and plain connections in separate pools, and after a `101` answer to an
-  upgrade request it passes bytes both ways untouched (WebSocket). Not yet:
-  HTTP/2. Pingora's server still runs the admin API, health
+  upgrade request it passes bytes both ways untouched (WebSocket). With
+  `[server.tls]` each worker also accepts HTTPS on its own `SO_REUSEPORT`
+  socket (rustls, TLS 1.2 and 1.3, a 10 second handshake limit) and sets
+  `x-forwarded-proto` to `https`. Not yet: HTTP/2. Pingora's server still runs the admin API, health
   checks and signal handling.
 - **`pingora`:** the `ProxyHttp` implementation in `src/proxy.rs`, described
   below. In the benchmarks in `bench/` it
@@ -150,7 +152,7 @@ dropped. Shared state across instances (for example Redis) is planned.
 |---|---|
 | 1 | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
 | 2 (this) | admin dashboard and API, hot reload, live stats, audit log |
-| next | developer portal; TLS listeners, Prometheus metrics, timeouts and retries, HTTP health checks |
+| next | developer portal; HTTP/2 and HTTP/3 for clients, Prometheus metrics, timeouts and retries, HTTP health checks |
 | 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, PII redaction |
 | 4 | Security: mTLS, HMAC request signing, JWT, IP allow lists, audit log |
 | 5 | WebAssembly plugins, shared rate-limit store |
