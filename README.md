@@ -58,6 +58,9 @@ controls and payments-grade security built in rather than bolted on.
   live traffic and per-route counts, upstream health, and adding or editing
   routes, upstreams and API keys. Changes go live at once without a restart,
   are saved to the config file, and are written to an audit log.
+- **Developer portal**, invite only, on its own listener: API users see the
+  routes they may call, their docs, limits and usage. See
+  [Developer portal](#developer-portal).
 - **Hot reload:** edit the config file and reload it from the dashboard or the
   API, with no dropped connections.
 
@@ -139,11 +142,57 @@ Security notes:
 | `PUT /api/upstreams/{name}` / `DELETE` | create or replace / remove an upstream |
 | `POST /api/keys` | create a key: `{"name", "routes"?, "rate_limit"?}`; returns the key once |
 | `PUT /api/keys/{name}` / `DELETE` | replace a key's routes and limit: `{"routes", "rate_limit"?}`, `routes` required (`[]` means every `api_key` route) / remove it |
+| `POST /api/invites` | invite an API user to the portal: `{"name", "routes"?, "rate_limit"?, "expires_in_hours"?}` (default 72, at most 720); returns the link once |
+| `GET /api/invites` / `DELETE /api/invites/{name}` | list open invites / cancel one |
 | `POST /api/reload` | re-read the config file |
 
 ```sh
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9901/api/stats
 ```
+
+## Developer portal
+
+A page where API users see the routes they may call, their docs, their
+limits and their own usage. Access is by invite only: there is no sign-up
+and no database.
+
+1. Add a `[portal]` section, with docs per route under `[portal.docs]`:
+
+   ```toml
+   [portal]
+   listen = "127.0.0.1:9902"
+   public_url = "https://developers.example.com"
+   gateway_url = "https://api.example.com"
+
+   [portal.docs]
+   orders = """
+   GET /orders/{id} returns one order as JSON.
+   """
+   ```
+
+2. Invite a user through the admin API, and send them the link:
+
+   ```sh
+   curl -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"name":"carol","routes":["orders"]}' \
+        http://127.0.0.1:9901/api/invites
+   ```
+
+3. The user opens the link. The portal turns the invite into an API key and
+   shows it once; the invite then stops working. From then on the user signs
+   in with the key.
+
+How it stays safe:
+
+- The invite token sits after `#` in the link, so browsers never send it to
+  a server and it never shows in access logs. The config file holds only
+  its SHA-256 hash, with an expiry, like keys.
+- Using an invite removes it and adds the key in one config change, saved to
+  the config file, so it works once and survives a restart.
+- A user sees only the routes their key may call, plus open routes that have
+  docs. Failed sign-ins and invite uses are throttled per client IP.
+- Over plain HTTP the portal must be loopback, as for `[admin]`; add
+  `[portal.tls]` to serve it on any address.
+- Usage counts start again when the gateway restarts.
 
 ## Configuration
 
@@ -170,6 +219,12 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
 | `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |
 | | `server_certificate` | `true` to use `[server.tls]`'s certificate (files or ACME) instead |
+| `[portal]` | `listen` | developer portal (optional); `listen` must be loopback unless `[portal.tls]` is set |
+| | `public_url`, `gateway_url`, `title` | the portal's own address (for invite links), the gateway's address (for examples), the page title |
+| | `allow_remote` | allow a non-loopback portal address over plain HTTP (default `false`) |
+| `[portal.tls]` | `cert_file`, `key_file`, `server_certificate` | serve the portal over HTTPS, as for `[admin.tls]` |
+| `[portal.docs]` | route name = text | docs shown to users for each route, as plain text |
+| `[[portal.invite]]` | `name`, `token_sha256`, `expires`, `routes`, `rate_limit` | open invites, written by the admin API; each becomes an `[[api_key]]` when used |
 | `[metrics]` | `listen` | address for `GET /metrics` in Prometheus's text format (optional, no token); must be loopback |
 | | `allow_remote` | allow a non-loopback metrics address, for a private network (default `false`) |
 | `[metrics.tls]` | `cert_file`, `key_file`, `server_certificate` | serve metrics over HTTPS, as for `[admin.tls]`; it adds no token, so a non-loopback address still needs `allow_remote` |
