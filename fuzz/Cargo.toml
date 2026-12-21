@@ -12,6 +12,8 @@ cargo-fuzz = true
 dwarpal = { path = "..", features = ["fuzzing"] }
 httparse = "1.10.1"
 libfuzzer-sys = "0.4"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
 
 [[bin]]
 name = "request_head"
@@ -30,6 +32,27 @@ bench = false
 [[bin]]
 name = "upstream_head"
 path = "fuzz_targets/upstream_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "router"
+path = "fuzz_targets/router.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admin"
+path = "fuzz_targets/admin.rs"
 test = false
 doc = false
 bench = false

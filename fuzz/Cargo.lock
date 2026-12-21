@@ -721,6 +721,8 @@ dependencies = [
  "dwarpal",
  "httparse",
  "libfuzzer-sys",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
