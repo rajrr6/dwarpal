@@ -21,6 +21,7 @@ pub mod jwt;
 pub mod llm;
 pub mod metrics;
 pub mod otel;
+pub mod plugins;
 pub mod proxy;
 pub mod ratelimit;
 pub mod router;

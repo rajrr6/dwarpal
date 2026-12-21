@@ -168,7 +168,7 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     let runtime = match Runtime::build(cfg) {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("dwarpal: cannot resolve upstream targets: {e}");
+            eprintln!("dwarpal: cannot start: {e}");
             return ExitCode::from(1);
         }
     };

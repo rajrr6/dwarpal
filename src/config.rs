@@ -30,6 +30,9 @@ pub struct Config {
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default, rename = "route")]
     pub routes: Vec<RouteConfig>,
+    /// WebAssembly plugins, run in this order.
+    #[serde(default, rename = "plugin", skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginConfig>,
     #[serde(default, rename = "api_key")]
     pub api_keys: Vec<ApiKeyConfig>,
     #[serde(default, rename = "jwt_issuer", skip_serializing_if = "Vec::is_empty")]
@@ -506,6 +509,36 @@ pub struct LlmProviderConfig {
     /// Text before the key. Default `Bearer ` for `authorization`, else none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_prefix: Option<String>,
+}
+
+/// A WebAssembly plugin. See `src/plugins.rs` for what it may do.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginConfig {
+    pub name: String,
+    /// Path of the `.wasm` file, read when the config loads or reloads.
+    pub file: String,
+    /// Routes it runs on, by name. Empty: every route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    /// When the plugin traps or runs out of fuel or memory: `false` (the
+    /// default) answers 500; `true` goes on as if it had changed nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fail_open: bool,
+    /// Work allowed per call, in fuel units (about one per instruction).
+    #[serde(default = "default_plugin_fuel")]
+    pub fuel: u64,
+    /// Memory allowed per call, in MiB.
+    #[serde(default = "default_plugin_memory")]
+    pub max_memory_mb: u32,
+}
+
+fn default_plugin_fuel() -> u64 {
+    10_000_000
+}
+
+fn default_plugin_memory() -> u32 {
+    16
 }
 
 /// HTTPS for the admin or metrics listener.
@@ -1153,6 +1186,38 @@ impl Config {
         }
         if needs_keys && self.api_keys.is_empty() {
             return err("a route uses auth = \"api_key\" but no [[api_key]] is defined");
+        }
+        let mut plugin_names = HashSet::new();
+        for p in &self.plugins {
+            if !valid_name(&p.name) {
+                return err(format!(
+                    "plugin name '{}' may use only letters, digits, - _ .",
+                    p.name
+                ));
+            }
+            if !plugin_names.insert(p.name.as_str()) {
+                return err(format!("plugin '{}' is defined twice", p.name));
+            }
+            if p.file.is_empty() {
+                return err(format!("plugin '{}' needs a file", p.name));
+            }
+            for r in &p.routes {
+                if !route_names.contains(r.as_str()) {
+                    return err(format!("plugin '{}' names unknown route '{r}'", p.name));
+                }
+            }
+            if p.fuel == 0 || p.fuel > 10_000_000_000 {
+                return err(format!(
+                    "plugin '{}' fuel must be between 1 and 10000000000",
+                    p.name
+                ));
+            }
+            if p.max_memory_mb == 0 || p.max_memory_mb > 1024 {
+                return err(format!(
+                    "plugin '{}' max_memory_mb must be between 1 and 1024",
+                    p.name
+                ));
+            }
         }
         if let Some(l) = &self.llm {
             self.validate_llm(l, &route_names)?;
