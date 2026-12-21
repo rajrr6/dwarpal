@@ -105,8 +105,8 @@ impl Usage {
         let field = |names: &[&str]| names.iter().find_map(|n| v.get(*n)?.as_u64());
         // `None` sorts below any `Some`, so this keeps the larger count.
         let max = |a: Option<u64>, b: Option<u64>| a.max(b);
-        // OpenAI and compatible: prompt/completion; Anthropic and the
-        // OpenAI Responses API: input/output.
+        // OpenAI-style: prompt/completion; Messages-API-style and the
+        // Responses API: input/output.
         self.input = max(self.input, field(&["prompt_tokens", "input_tokens"]));
         self.output = max(self.output, field(&["completion_tokens", "output_tokens"]));
         self.total = max(self.total, field(&["total_tokens"]));
@@ -122,9 +122,9 @@ impl Usage {
         }
     }
 
-    /// Finds `usage` objects anywhere in `v` (OpenAI puts it at the top,
-    /// Anthropic's stream under `message` or at the top, the Responses API
-    /// under `response`).
+    /// Finds `usage` objects anywhere in `v` (OpenAI-style answers put it at
+    /// the top, Messages-API-style streams under `message` or at the top,
+    /// the Responses API under `response`).
     fn scan(&mut self, v: &Value) {
         match v {
             Value::Object(map) => {
@@ -573,7 +573,7 @@ name = "openai"
 targets = ["127.0.0.1:3001"]
 
 [[upstream]]
-name = "anthropic"
+name = "provider-b"
 targets = ["127.0.0.1:3002"]
 
 [[route]]
@@ -609,16 +609,16 @@ models = ["gpt-*", "o?"]
 key_env = "OPENAI_KEY"
 
 [[llm.route.provider]]
-upstream = "anthropic"
-models = ["claude-*"]
-key_env = "ANTHROPIC_KEY"
+upstream = "provider-b"
+models = ["model-b-*"]
+key_env = "PROVIDER_B_KEY"
 key_header = "x-api-key"
 "#;
 
     fn llm(text: &str) -> Llm {
         Llm::with_env(&cfg(text), Arc::default(), &|name| match name {
             "OPENAI_KEY" => Some("sk-openai".into()),
-            "ANTHROPIC_KEY" => Some("sk-ant".into()),
+            "PROVIDER_B_KEY" => Some("sk-b".into()),
             _ => None,
         })
     }
@@ -672,9 +672,9 @@ key_header = "x-api-key"
             [("authorization".into(), "Bearer sk-openai".into())]
         );
 
-        let (up, headers, _) = allow(l.check(&req(r#"{"model":"claude-x"}"#, Some("a"))));
-        assert_eq!(up.as_deref(), Some("anthropic"));
-        assert_eq!(headers, [("x-api-key".into(), "sk-ant".into())]);
+        let (up, headers, _) = allow(l.check(&req(r#"{"model":"model-b-x"}"#, Some("a"))));
+        assert_eq!(up.as_deref(), Some("provider-b"));
+        assert_eq!(headers, [("x-api-key".into(), "sk-b".into())]);
 
         assert_eq!(
             refusal(l.check(&req(r#"{"model":"llama"}"#, Some("a")))),
@@ -740,8 +740,8 @@ key_header = "x-api-key"
     #[test]
     fn reads_streamed_usage() {
         let l = llm(TWO_PROVIDERS);
-        // Anthropic: input in message_start, output totals in message_delta.
-        let (_, _, mut t) = allow(l.check(&req(r#"{"model":"claude-x"}"#, Some("a"))));
+        // Messages-API-style: input in message_start, output totals in message_delta.
+        let (_, _, mut t) = allow(l.check(&req(r#"{"model":"model-b-x"}"#, Some("a"))));
         l.observe(
             &mut t,
             200,

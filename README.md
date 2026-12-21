@@ -190,9 +190,9 @@ models = ["gpt-*", "o*"]          # `*` matches any text; empty means any model
 key_env = "OPENAI_API_KEY"        # the provider key comes from the environment
 
 [[llm.route.provider]]
-upstream = "anthropic"
-models = ["claude-*"]
-key_env = "ANTHROPIC_API_KEY"
+upstream = "provider-b"
+models = ["model-b-*"]
+key_env = "PROVIDER_B_API_KEY"
 key_header = "x-api-key"          # default `authorization`, with `Bearer `
 ```
 
@@ -202,7 +202,7 @@ key_header = "x-api-key"          # default `authorization`, with `Bearer `
   429 with `Retry-After`.
 - When the answer ends, the reservation is replaced by the token counts the
   provider reported, read from the JSON body or the server-sent event
-  stream (OpenAI and Anthropic formats). With no counts, the estimate
+  stream (OpenAI-style and Messages-API-style formats). With no counts, the estimate
   stands. Failed answers cost nothing.
 - A model no provider takes gets 400; a provider whose key variable is not
   set gets 503. Provider keys are never written in the config file.
