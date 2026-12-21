@@ -23,6 +23,7 @@ dwarpal: a config-driven API gateway built on Pingora
 
 USAGE:
     dwarpal run --config <file>        Start the gateway
+    dwarpal core-run --config <file>   Start the experimental core without Pingora
     dwarpal validate --config <file>   Check a config file and exit
     dwarpal hash-key                   Read an API key on stdin, print its SHA-256
     dwarpal new-key                    Make a random key or admin token and its SHA-256
@@ -45,6 +46,26 @@ fn main() -> ExitCode {
                 Ok(cfg) => run(cfg, path),
                 Err(e) => {
                     eprintln!("dwarpal: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("core-run") => {
+            let Some(path) = config_path(&args) else {
+                eprint!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            let cfg = match Config::from_file(&path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("dwarpal: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match dwarpal::fastcore::run(cfg) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("dwarpal core: {e}");
                     ExitCode::from(1)
                 }
             }

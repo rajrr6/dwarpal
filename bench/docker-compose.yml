@@ -25,6 +25,16 @@ services:
       - ./configs/dwarpal.toml:/etc/dwarpal/gateway.toml:ro
     profiles: ["dwarpal"]
 
+  # The experimental core without Pingora (dwarpal core-run). Not run by default.
+  dwarpal-core:
+    image: ${DWARPAL_IMAGE:-dwarpal:bench}
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    command: ["core-run", "--config", "/etc/dwarpal/gateway.toml"]
+    volumes:
+      - ./configs/dwarpal-core.toml:/etc/dwarpal/gateway.toml:ro
+    profiles: ["dwarpal-core"]
+
   # The same build with server.work_stealing = false. Not run by default.
   dwarpal-nows:
     image: ${DWARPAL_IMAGE:-dwarpal:bench}

@@ -8,6 +8,7 @@
 #   bench/run.sh                    # all gateways
 #   bench/run.sh dwarpal nginx      # some of them
 #   bench/run.sh dwarpal-nows       # Dwarpal with work stealing off
+#   bench/run.sh dwarpal-core       # the experimental core without Pingora
 #
 # Needs: docker with compose, oha (cargo install oha), python3, taskset.
 # Settings (environment): CONCURRENCY, DURATION, WARMUP, GATEWAY_CPUS,
@@ -24,7 +25,7 @@ export UPSTREAM_CPUS=${UPSTREAM_CPUS:-2}
 LOADGEN_CPUS=${LOADGEN_CPUS:-3}
 OUT=${OUT:-results/$(date -u +%Y%m%dT%H%M%SZ)}
 
-declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084)
+declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084 [dwarpal-core]=8085)
 
 for tool in docker oha python3 taskset curl; do
     command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 1; }

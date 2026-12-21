@@ -1,0 +1,15 @@
+# Dwarpal test core (dwarpal core-run): otherwise the same as dwarpal.toml.
+[server]
+listen = "0.0.0.0:8085"
+threads = 2
+access_log = false
+
+[[upstream]]
+name = "backend"
+targets = ["127.0.0.1:9000"]
+health_check_interval_secs = 0   # NGINX OSS and Kong (as configured) run no active checks either
+
+[[route]]
+name = "api"
+path_prefix = "/api"
+upstream = "backend"
