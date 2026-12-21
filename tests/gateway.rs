@@ -15,12 +15,32 @@ use std::time::{Duration, Instant};
 const KEY: &str = "test-key-123";
 const ADMIN_TOKEN: &str = "admin-token-123";
 
+/// A port for the gateway to listen on, TCP and UDP (for HTTP/3).
+///
+/// Ports come from below the OS's ephemeral range, which on Linux starts at
+/// 32768. A port the OS picks for `bind(0)` is ephemeral, and it was free
+/// again as soon as this function returned it, so a test backend binding
+/// port 0 or an outgoing connection could take it before the gateway
+/// started: "gateway did not start". Ports handed out here are never given
+/// out by the OS, and a counter keeps two tests in this run from sharing one.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::AtomicU16;
+    const FIRST: u16 = 10_000;
+    const COUNT: u16 = 20_000;
+    // Spread runs by process id, so two test binaries running at once start
+    // far apart.
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = (std::process::id() % u32::from(COUNT)) as u16;
+    for _ in 0..COUNT {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = FIRST + (start.wrapping_add(n) % COUNT);
+        let tcp = TcpListener::bind(("127.0.0.1", port));
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", port));
+        if tcp.is_ok() && udp.is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port between {FIRST} and {}", FIRST + COUNT - 1);
 }
 
 /// Answers every request with its own request head as the body.
