@@ -9,8 +9,11 @@ and to prove each claim with numbers anyone can reproduce.
   keys, token-bucket rate limits, JSON access logs, CI with license checks.
 - **v0.2:** admin dashboard and API, live config changes without reloads,
   traffic stats, audit log.
-- **v0.3 (this round):** repeatable benchmarks against NGINX and Kong
+- **v0.3:** repeatable benchmarks against NGINX and Kong
   ([bench/](bench/README.md)), Dockerfile, access log switch.
+- **v0.4 (this round):** leaner request path, 7 to 30% more requests per
+  second on the same machine, level with Kong; optional `work_stealing`
+  switch (about 20% more again, with less even load).
 
 ## Where Dwarpal can win
 
@@ -34,7 +37,10 @@ and to prove each claim with numbers anyone can reproduce.
 
 ## Order of work
 
-1. Benchmarks (this round), then fix whatever they show is slow.
+1. Benchmarks, then fix whatever they show is slow. Done for Dwarpal's own
+   code in v0.4. Next: Pingora's per-request costs (large future copies,
+   header map building), and a run on dedicated hardware with 8 or more
+   cores, where shared upstream pools should count for more.
 2. Prometheus metrics and OpenTelemetry tracing.
 3. TLS on all listeners, automatic certificates, live certificate reload.
 4. WebAssembly plugins.

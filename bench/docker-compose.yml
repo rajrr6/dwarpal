@@ -17,13 +17,23 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: dwarpal:bench
+    image: ${DWARPAL_IMAGE:-dwarpal:bench}
     network_mode: host
     cpuset: "${GATEWAY_CPUS:-0,1}"
     command: ["run", "--config", "/etc/dwarpal/gateway.toml"]
     volumes:
       - ./configs/dwarpal.toml:/etc/dwarpal/gateway.toml:ro
     profiles: ["dwarpal"]
+
+  # The same build with server.work_stealing = false. Not run by default.
+  dwarpal-nows:
+    image: ${DWARPAL_IMAGE:-dwarpal:bench}
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    command: ["run", "--config", "/etc/dwarpal/gateway.toml"]
+    volumes:
+      - ./configs/dwarpal-nows.toml:/etc/dwarpal/gateway.toml:ro
+    profiles: ["dwarpal-nows"]
 
   nginx:
     image: nginx:1.29.8-alpine
