@@ -17,6 +17,15 @@ controls and payments-grade security built in rather than bolted on.
 
 - **Routing** by path prefix (whole segments), host (exact or `*.wildcard`) and
   method. Longest, most specific match wins. Optional prefix stripping.
+  Prefixes match whatever the letter case, and a path an upstream could read
+  differently (`..`, `//`, `;`, `%2F`, needless `%` escapes) is refused with
+  400, so a route's key check can't be stepped around. Two routes whose
+  prefixes differ only by case (`/Api` and `/api`) are refused in config.
+- **Headers the gateway sets can't be forged.** A client's copy of the key,
+  consumer, request id and forwarding headers is dropped, under the
+  underscore spelling too (`x_consumer_name`), which many upstreams read as
+  the same header. Chunked request trailers are not passed on, and a chunked
+  body on HTTP/1.0 is refused.
 - **Load balancing** round robin across targets, with **TCP health checks**.
 - **HTTPS, HTTP/2 and HTTP/3 for clients** on a second listener, with your
   certificate and key (`[server.tls]`). HTTP/2 works on both engines,
@@ -250,6 +259,7 @@ a `message` and the `request_id`:
 
 | Status | `error` | When |
 |---|---|---|
+| 400 | `bad_request` | path not in plain form (`..`, `//`, `;`, `%2F`, …) |
 | 404 | `no_route` | no route matches |
 | 405 | `method_not_allowed` | path matches, method doesn't |
 | 401 | `unauthorized` | key missing or wrong |
