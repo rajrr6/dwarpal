@@ -33,15 +33,20 @@ pub fn write(entry: &AccessLog<'_>) {
     }
 }
 
-/// RFC 3339 UTC timestamp with milliseconds, without a date crate.
-pub fn now_rfc3339() -> String {
-    let d = std::time::SystemTime::now()
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    format_unix_millis(d.as_millis() as i64)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
 }
 
-fn format_unix_millis(ms: i64) -> String {
+/// RFC 3339 UTC timestamp with milliseconds, without a date crate.
+pub fn now_rfc3339() -> String {
+    format_unix_millis(now_ms() as i64)
+}
+
+pub fn format_unix_millis(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let millis = ms.rem_euclid(1000);
     let days = secs.div_euclid(86_400);

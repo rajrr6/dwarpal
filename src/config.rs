@@ -51,6 +51,55 @@ pub struct ServerConfig {
     /// before the process exits. Default 5.
     #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
+    /// Write one JSON access log line per request to stdout. Default true.
+    /// The dashboard's counters work either way.
+    #[serde(default = "default_true")]
+    pub access_log: bool,
+    /// Let idle worker threads take tasks queued on busy ones. Default true.
+    /// Turning it off gave about 20% more requests per second in our
+    /// benchmark, but load can then sit unevenly on the threads, so measure
+    /// on your own traffic first. Read at start only.
+    #[serde(default = "default_true")]
+    pub work_stealing: bool,
+    /// Which proxy engine serves traffic: `core`, Dwarpal's own (default),
+    /// or `pingora`. Read at start only.
+    #[serde(default)]
+    pub engine: Engine,
+    /// An HTTPS listener, alongside `listen`. Read at start only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<ServerTls>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerTls {
+    /// Address for HTTPS, for example `0.0.0.0:8443`.
+    pub listen: String,
+    /// PEM file with the certificate chain, server certificate first.
+    pub cert_file: String,
+    /// PEM file with the private key (PKCS#8, PKCS#1 or SEC1).
+    pub key_file: String,
+    /// Offer HTTP/2 to clients as well as HTTP/1.1 (default `true`).
+    #[serde(default = "default_true")]
+    pub http2: bool,
+    /// Also serve HTTP/3 over QUIC on the same address, over UDP (default
+    /// `false`). Core engine only.
+    #[serde(default)]
+    pub http3: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    /// One worker per CPU core, NGINX style.
+    #[default]
+    Core,
+    /// Cloudflare's Pingora framework.
+    Pingora,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_shutdown_timeout() -> u64 {
@@ -232,6 +281,29 @@ impl Config {
             }
             if !is_sha256_hex(&a.token_sha256) {
                 return err("admin.token_sha256 must be 64 hex characters");
+            }
+        }
+        if let Some(t) = &self.server.tls {
+            match t.listen.parse::<SocketAddr>() {
+                Err(_) => return err(format!("server.tls.listen '{}' is not ip:port", t.listen)),
+                Ok(addr)
+                    if Some(addr) == self.server.listen.parse::<SocketAddr>().ok()
+                        || self
+                            .admin
+                            .as_ref()
+                            .is_some_and(|a| a.listen.parse::<SocketAddr>().ok() == Some(addr)) =>
+                {
+                    return err(
+                        "server.tls.listen must differ from server.listen and admin.listen",
+                    );
+                }
+                Ok(_) => {}
+            }
+            if t.cert_file.is_empty() || t.key_file.is_empty() {
+                return err("server.tls needs cert_file and key_file");
+            }
+            if t.http3 && self.server.engine == Engine::Pingora {
+                return err("server.tls.http3 needs the core engine");
             }
         }
         if self.server.grace_period_secs > MAX_SHUTDOWN_SECS
@@ -430,6 +502,49 @@ key_sha256 = "{HASH}"
     }
 
     #[test]
+    fn checks_the_https_listener() {
+        let with = |tls: &str| {
+            base().replace(
+                "listen = \"127.0.0.1:8080\"\n",
+                &format!("listen = \"127.0.0.1:8080\"\n\n[server.tls]\n{tls}\n"),
+            )
+        };
+        let ok = with("listen = \"127.0.0.1:8443\"\ncert_file = \"c.pem\"\nkey_file = \"k.pem\"");
+        let cfg = Config::from_toml(&ok).unwrap();
+        let tls = cfg.server.tls.unwrap();
+        assert_eq!(tls.listen, "127.0.0.1:8443");
+        assert!(tls.http2, "HTTP/2 is on unless turned off");
+        assert!(!tls.http3, "HTTP/3 is off unless turned on");
+        let h3 = |engine: &str| {
+            with("listen = \"127.0.0.1:8443\"\ncert_file = \"c\"\nkey_file = \"k\"\nhttp3 = true")
+                .replace(
+                    "[server.tls]",
+                    &format!("engine = \"{engine}\"\n\n[server.tls]"),
+                )
+        };
+        assert!(Config::from_toml(&h3("core")).is_ok());
+        let e = Config::from_toml(&h3("pingora")).unwrap_err();
+        assert!(e.0.contains("needs the core engine"), "{e}");
+        for (tls, want) in [
+            (
+                "listen = \"8443\"\ncert_file = \"c\"\nkey_file = \"k\"",
+                "not ip:port",
+            ),
+            (
+                "listen = \"127.0.0.1:8080\"\ncert_file = \"c\"\nkey_file = \"k\"",
+                "must differ",
+            ),
+            (
+                "listen = \"127.0.0.1:8443\"\ncert_file = \"\"\nkey_file = \"k\"",
+                "cert_file and key_file",
+            ),
+        ] {
+            let e = Config::from_toml(&with(tls)).unwrap_err();
+            assert!(e.0.contains(want), "{e}");
+        }
+    }
+
+    #[test]
     fn rejects_unknown_upstream() {
         let text = base().replace("upstream = \"users\"\nauth", "upstream = \"nope\"\nauth");
         let e = Config::from_toml(&text).unwrap_err();
@@ -472,6 +587,8 @@ key_sha256 = "{HASH}"
         let cfg = Config::from_toml(&base()).unwrap();
         assert_eq!(cfg.server.grace_period_secs, 0);
         assert_eq!(cfg.server.shutdown_timeout_secs, 5);
+        assert!(cfg.server.access_log);
+        assert!(cfg.server.work_stealing);
         let t = base().replace(
             "[server]\n",
             "[server]\ngrace_period_secs = 3\nshutdown_timeout_secs = 20\n",
