@@ -189,17 +189,16 @@ pub struct Drain {
 
 #[async_trait::async_trait]
 impl pingora::services::background::BackgroundService for Drain {
-    async fn start(&self, mut shutdown: pingora::server::ShutdownWatch) {
-        while !*shutdown.borrow() {
-            if shutdown.changed().await.is_err() {
-                return;
-            }
-        }
+    async fn start(&self, shutdown: pingora::server::ShutdownWatch) {
         let (grace, timeout) = (self.grace, self.timeout);
-        // Pingora drops async tasks when it shuts its runtimes down, but
-        // waits up to the shutdown timeout for blocking ones, so the wait
-        // runs as a blocking task.
+        // Pingora drops async tasks the moment it shuts its runtimes down,
+        // but waits up to the shutdown timeout for blocking ones. So the
+        // watcher is a blocking task from the start: one started only after
+        // the signal could lose the race and never run.
         let _ = tokio::task::spawn_blocking(move || {
+            while !*shutdown.borrow() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             std::thread::sleep(grace);
             begin_shutdown();
             let deadline = Instant::now() + timeout;
