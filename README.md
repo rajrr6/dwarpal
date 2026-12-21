@@ -35,7 +35,9 @@ controls and payments-grade security built in rather than bolted on.
 - **Automatic certificates** over ACME (Let's Encrypt or any ACME
   certificate authority), issued and renewed by themselves, and
   certificate files reloaded when they change, both with no restart, on
-  both engines.
+  both engines. HTTP-01, TLS-ALPN-01 and DNS-01 challenges; DNS-01 also
+  gets wildcard certificates, through Cloudflare or a script of your own
+  for any other DNS service.
 - **HTTPS for the admin and metrics listeners** (`[admin.tls]`,
   `[metrics.tls]`), with their own certificate files or the proxy's own
   certificate, ACME included.
@@ -173,6 +175,11 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[server.tls]` | `listen`, `cert_file`, `key_file` | HTTPS listener (optional): `ip:port`, and PEM files for the certificate chain and private key, reloaded when they change; the plain `listen` keeps serving HTTP |
 | `[server.tls.acme]` | `domains`, `cache_dir`, `terms_agreed` | get the certificate over ACME instead of from files: the names on it, a private folder for the keys, and `true` once you accept the certificate authority's terms |
 | | `contact`, `directory`, `ca_file` | email addresses for the account, the ACME directory URL (default Let's Encrypt), and extra roots to trust for a private certificate authority |
+| | `challenge` | `"http-01"` (default: the plain listener on port 80), `"tls-alpn-01"` (the HTTPS listener on port 443; core engine) or `"dns-01"` (a TXT record; the only one that gets `*.example.com` wildcards) |
+| `[server.tls.acme.dns]` | `provider` | for `dns-01`: `"cloudflare"` or `"command"` |
+| | `api_token_file` | `cloudflare`: a file holding an API token with DNS edit rights on the zone |
+| | `command` | `command`: a program and its arguments, run with `add` or `remove`, the record name and its value; it must exit 0 |
+| | `propagation_secs` | seconds to wait after adding the records before the certificate authority looks (default `30`) |
 | | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
@@ -241,6 +248,7 @@ is merged:
 | #16 OpenTelemetry tracing | this build against main, HTTP, median of 3 | +4% | +1% | +6% |
 | #16 OpenTelemetry tracing | every request traced against tracing off | −17% | −1% | −8% |
 | #17 HTTPS for admin and metrics, certificates on Pingora | this build against main, HTTPS, median of 3 (256 run again: the first had a noisy low) | −1% | 0% | −1% |
+| #19 TLS-ALPN-01, DNS-01 and wildcard certificates | this build against main, HTTPS, median of 3, second run (the first read −15%, −9%, −8% with runs that disagreed; the HTTPS request path did not change) | +7% | −4% | +15% |
 
 ## Design
 

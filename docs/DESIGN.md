@@ -124,11 +124,22 @@ connection on. The proxy's certificate is loaded once, and
   It starts from the cached certificate, or a self-signed placeholder until
   the first one is issued, and renews once a third of the lifetime is left
   (30 days for Let's Encrypt's 90-day certificates), retrying with backoff
-  from 30 seconds to 30 minutes. Challenges are HTTP-01: both engines
-  answer `/.well-known/acme-challenge/` on the plain listener, which the
-  certificate authority reaches on port 80. `tests/acme/pebble.sh` checks
-  the whole flow against Pebble, Let's Encrypt's test server, in CI, on
-  each engine.
+  from 30 seconds to 30 minutes. Three challenges:
+  - **HTTP-01** (default): both engines answer
+    `/.well-known/acme-challenge/` on the plain listener, which the
+    certificate authority reaches on port 80.
+  - **TLS-ALPN-01** (core engine): the HTTPS listener also offers ALPN
+    `acme-tls/1`; a handshake that asks for it gets a self-signed
+    certificate carrying the key authorization's digest (RFC 8737) and is
+    then closed. Pingora's listener cannot offer that ALPN, so the config
+    refuses it there.
+  - **DNS-01**, the only one that can get wildcards: `src/dns.rs` adds
+    `_acme-challenge` TXT records through Cloudflare's API or the
+    operator's own program, waits `propagation_secs`, and removes them
+    when the order ends, however it ends. `tests/acme/pebble.sh` checks
+  the whole flow against Pebble, Let's Encrypt's test server, in CI, for
+  each challenge (DNS-01 with a wildcard, through Pebble's test DNS
+  server) and each engine.
 
 ### Metrics
 
