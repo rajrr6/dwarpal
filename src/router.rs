@@ -132,14 +132,86 @@ fn normalize_prefix(p: &str) -> String {
     }
 }
 
+/// Strips `prefix` from the start of `s`, ignoring ASCII case.
+fn strip_prefix_ic<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+/// Matches on whole segments, ignoring ASCII case. Many upstreams route
+/// case-insensitively, so `/ADMIN` must reach the same route (and the same
+/// auth) as `/admin`.
 fn prefix_matches(prefix: &str, path: &str) -> bool {
     if prefix == "/" {
         return true;
     }
-    match path.strip_prefix(prefix) {
+    match strip_prefix_ic(path, prefix) {
         Some(rest) => rest.is_empty() || rest.starts_with('/'),
         None => false,
     }
+}
+
+/// Why a request path (without its query) is refused before routing, or
+/// `None` if it is in canonical form.
+///
+/// Routing compares the path as sent, and the upstream gets it unchanged.
+/// An upstream that decodes `%61`, resolves `..`, merges `//` or drops
+/// `;params` could otherwise see a different path than the one the route,
+/// and so its auth, was chosen for. Paths that could be read two ways are
+/// therefore refused rather than rewritten.
+pub fn path_problem(path: &str) -> Option<&'static str> {
+    let bytes = path.as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return Some("the request path must start with /");
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => return Some("the request path must not contain a backslash"),
+            b';' => return Some("the request path must not contain path parameters (;)"),
+            b if b < 0x21 || b == 0x7f => {
+                return Some("the request path must not contain control characters");
+            }
+            b'%' => {
+                let hex = |b: u8| (b as char).to_digit(16);
+                let (Some(h), Some(l)) = (
+                    bytes.get(i + 1).copied().and_then(hex),
+                    bytes.get(i + 2).copied().and_then(hex),
+                ) else {
+                    return Some("the request path has an invalid percent escape");
+                };
+                let c = (h * 16 + l) as u8;
+                if c == b'/' || c == b'\\' {
+                    return Some("the request path must not contain an encoded slash");
+                }
+                if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~') {
+                    return Some(
+                        "the request path must not percent-encode letters, digits or - . _ ~",
+                    );
+                }
+                if c < 0x20 || c == 0x7f {
+                    return Some("the request path must not contain control characters");
+                }
+                i += 3;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut segments = path[1..].split('/').peekable();
+    while let Some(seg) = segments.next() {
+        match seg {
+            // A trailing slash is fine; an empty segment elsewhere is `//`.
+            "" if segments.peek().is_some() => {
+                return Some("the request path must not contain //");
+            }
+            "." | ".." => return Some("the request path must not contain . or .. segments"),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn strip_port(host: &str) -> &str {
@@ -159,7 +231,7 @@ pub fn strip_path_prefix(prefix: &str, path_and_query: &str) -> String {
     if prefix == "/" {
         return path_and_query.to_string();
     }
-    match path_and_query.strip_prefix(prefix.as_str()) {
+    match strip_prefix_ic(path_and_query, prefix.as_str()) {
         Some("") => "/".to_string(),
         Some(rest) if rest.starts_with('?') => format!("/{rest}"),
         Some(rest) => rest.to_string(),
@@ -238,6 +310,59 @@ mod tests {
             r.find("h", "DELETE", "/orders/1"),
             RouteMatch::MethodNotAllowed
         );
+    }
+
+    #[test]
+    fn prefixes_match_whatever_the_case() {
+        let r = Router::new(&[
+            route("site", "/", None, &[]),
+            route("admin", "/admin", None, &[]),
+        ]);
+        for p in ["/admin", "/ADMIN/users", "/Admin/x"] {
+            assert_eq!(r.find("h", "GET", p), RouteMatch::Found(1), "{p}");
+        }
+        assert_eq!(r.find("h", "GET", "/adminx"), RouteMatch::Found(0));
+        assert_eq!(strip_path_prefix("/api", "/API/v1?q=1"), "/v1?q=1");
+    }
+
+    #[test]
+    fn canonical_paths_pass() {
+        for p in [
+            "/",
+            "/admin/users",
+            "/users/",
+            "/a/b.c/~x_y-z",
+            "/files/a%20b",
+            "/caf%C3%A9",
+            "/q/%3A%40",
+            "/.well-known/acme-challenge/abc",
+        ] {
+            assert_eq!(path_problem(p), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn paths_an_upstream_could_read_differently_are_refused() {
+        for p in [
+            "/%61dmin/users",
+            "/admin%2Fusers",
+            "/admin%2fusers",
+            "/admin%5Cusers",
+            "/%2e%2e/admin",
+            "/x/../admin/users",
+            "/./admin",
+            "/admin/..",
+            "//admin/users",
+            "/admin//users",
+            "/admin;x/users",
+            "/admin\\users",
+            "/bad%zz",
+            "/bad%4",
+            "/nul%00",
+            "admin",
+        ] {
+            assert!(path_problem(p).is_some(), "{p} should be refused");
+        }
     }
 
     #[test]
