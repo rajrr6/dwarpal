@@ -17,17 +17,25 @@ dashmap = "6.2.1"
 env_logger = "0.11.13"
 getrandom = "0.4.4"
 hex = "0.4.3"
+h2 = "0.4.21"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 http = "1"
+httparse = "1.10.1"
 log = "0.4.35"
 mimalloc = "0.1.52"
 pingora = { version = "0.9.1", features = ["lb", "rustls"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.7.3"
 sha2 = "0.11.3"
+socket2 = { version = "0.6.7", features = ["all"] }
 subtle = "2.6.1"
-tokio = { version = "1.55.0", features = ["time", "macros", "sync", "rt"] }
+tokio = { version = "1.55.0", features = ["time", "macros", "sync", "rt", "net", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 toml = "1.2.3"
-uuid = { version = "1.29.3", features = ["v4"] }
 
 [profile.release]
 lto = "thin"

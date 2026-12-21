@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dwarpal::admin::AdminApp;
+use dwarpal::config::{Config, Engine};
 use dwarpal::runtime::{HealthChecker, Runtime, Shared};
-use dwarpal::{auth, config::Config, proxy};
+use dwarpal::{auth, fastcore, proxy};
 use pingora::apps::http_app::HttpServer;
 use pingora::prelude::*;
 use pingora::proxy::http_proxy_service;
@@ -19,7 +20,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::sync::Arc;
 
 const USAGE: &str = "\
-dwarpal: a config-driven API gateway built on Pingora
+dwarpal: a config-driven API gateway
 
 USAGE:
     dwarpal run --config <file>        Start the gateway
@@ -113,6 +114,10 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
 
     let listen = cfg.server.listen.clone();
     let threads = cfg.server.threads;
+    let engine = cfg.server.engine;
+    let shutdown_timeout = cfg.server.shutdown_timeout_secs;
+    let grace_period = cfg.server.grace_period_secs;
+    let tls = cfg.server.tls.clone();
     let admin_listen = cfg.admin.as_ref().map(|a| a.listen.clone());
 
     let mut server = match Server::new(None) {
@@ -125,11 +130,12 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     // Pingora otherwise waits 5 minutes after SIGTERM, longer than Docker
     // or systemd wait before killing the process.
     let Some(conf) = Arc::get_mut(&mut server.configuration) else {
-        eprintln!("dwarpal: cannot set the shutdown timeouts");
+        eprintln!("dwarpal: cannot set the server options");
         return ExitCode::from(1);
     };
     conf.grace_period_seconds = Some(cfg.server.grace_period_secs);
     conf.graceful_shutdown_timeout_seconds = Some(cfg.server.shutdown_timeout_secs);
+    conf.work_stealing = cfg.server.work_stealing;
     server.bootstrap();
 
     let runtime = match Runtime::build(cfg) {
@@ -141,15 +147,73 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     };
     let shared = Arc::new(Shared::new(runtime, Some(path)));
 
-    let mut svc = http_proxy_service(
-        &server.configuration,
-        proxy::Gateway::new(Arc::clone(&shared)),
-    );
-    svc.add_tcp(&listen);
-    if let Some(t) = threads {
-        svc.threads = Some(t);
+    match engine {
+        Engine::Pingora => {
+            let mut svc = http_proxy_service(
+                &server.configuration,
+                proxy::Gateway::new(Arc::clone(&shared)),
+            );
+            svc.add_tcp(&listen);
+            if let Some(t) = &tls {
+                match pingora::listeners::tls::TlsSettings::intermediate(&t.cert_file, &t.key_file)
+                {
+                    Ok(mut settings) => {
+                        if t.http2 {
+                            settings.enable_h2();
+                        }
+                        svc.add_tls_with_settings(&t.listen, None, settings);
+                    }
+                    Err(e) => {
+                        eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            if let Some(t) = threads {
+                svc.threads = Some(t);
+            }
+            server.add_service(svc);
+        }
+        Engine::Core => {
+            let addr = listen.parse().expect("validated");
+            let tls = match &tls {
+                Some(t) => {
+                    let loaded = fastcore::server_tls_config(&t.cert_file, &t.key_file, t.http2)
+                        .and_then(|tls| {
+                            let quic = if t.http3 {
+                                Some(fastcore::quic_server_config(&t.cert_file, &t.key_file)?)
+                            } else {
+                                None
+                            };
+                            Ok(fastcore::Https {
+                                addr: t.listen.parse().expect("validated"),
+                                tls,
+                                quic,
+                            })
+                        });
+                    match loaded {
+                        Ok(h) => Some(h),
+                        Err(e) => {
+                            eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                None => None,
+            };
+            if let Err(e) = fastcore::start(Arc::clone(&shared), addr, tls, threads) {
+                eprintln!("dwarpal: cannot listen on {listen}: {e}");
+                return ExitCode::from(1);
+            }
+            server.add_service(background_service(
+                "drain",
+                fastcore::Drain {
+                    grace: std::time::Duration::from_secs(grace_period),
+                    timeout: std::time::Duration::from_secs(shutdown_timeout),
+                },
+            ));
+        }
     }
-    server.add_service(svc);
     server.add_service(background_service(
         "health checks",
         HealthChecker {
@@ -168,6 +232,21 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         eprintln!("dwarpal admin dashboard on http://{admin_listen}/");
     }
 
-    eprintln!("dwarpal listening on {listen}");
+    let engine_name = match engine {
+        Engine::Core => "core",
+        Engine::Pingora => "pingora",
+    };
+    eprintln!("dwarpal listening on {listen} (engine: {engine_name})");
+    if let Some(t) = &tls {
+        eprintln!(
+            "dwarpal listening for HTTPS on {}{}",
+            t.listen,
+            if t.http3 {
+                " (and HTTP/3 over UDP)"
+            } else {
+                ""
+            }
+        );
+    }
     server.run_forever()
 }
