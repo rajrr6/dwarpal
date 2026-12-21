@@ -170,11 +170,12 @@ key_sha256 = "{hash}"
         _dir: TempDir(dir),
     };
 
+    // The proxy can answer before the admin listener is up, so wait for
+    // both.
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        if let Ok(r) = request(port, "GET", "/__dwarpal/health", &[])
-            && r.status == 200
-        {
+        let up = |p: u16, path: &str| request(p, "GET", path, &[]).is_ok_and(|r| r.status == 200);
+        if up(port, "/__dwarpal/health") && up(admin, "/") {
             return gw;
         }
         thread::sleep(Duration::from_millis(100));
