@@ -1,0 +1,494 @@
+// Copyright 2026 The Dwarpal Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The HTTPS listener's certificate, which can change while the gateway
+//! runs: reloaded when its files change, or issued and renewed over ACME
+//! (Let's Encrypt and other ACME certificate authorities).
+//!
+//! Both the TCP listener (HTTP/1.1 and HTTP/2) and the QUIC one (HTTP/3)
+//! ask [`CertResolver`] for the certificate on every handshake, so a new
+//! one is used from the next connection on, with no restart.
+
+use crate::config::{AcmeConfig, ServerTls};
+use arc_swap::ArcSwap;
+use dashmap::DashMap;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Hands out the current certificate on every TLS handshake.
+#[derive(Debug)]
+pub struct CertResolver {
+    current: ArcSwap<CertifiedKey>,
+}
+
+impl CertResolver {
+    pub fn new(key: CertifiedKey) -> Arc<CertResolver> {
+        Arc::new(CertResolver {
+            current: ArcSwap::from_pointee(key),
+        })
+    }
+
+    /// Uses `key` from the next handshake on.
+    pub fn set(&self, key: CertifiedKey) {
+        self.current.store(Arc::new(key));
+    }
+
+    /// The certificate in use now, leaf first.
+    pub fn current(&self) -> Arc<CertifiedKey> {
+        self.current.load_full()
+    }
+}
+
+impl ResolvesServerCert for CertResolver {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.current.load_full())
+    }
+}
+
+fn invalid(what: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.to_string())
+}
+
+/// Builds a signing certificate from PEM text: the chain, server first,
+/// and its private key.
+pub fn certified_key(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<CertifiedKey> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<_, _>>()
+        .map_err(|e| invalid(format!("certificate: {e}")))?;
+    if certs.is_empty() {
+        return Err(invalid("no certificate found"));
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| invalid(format!("key: {e}")))?;
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let signer = provider
+        .key_provider
+        .load_private_key(key)
+        .map_err(|e| invalid(format!("key: {e}")))?;
+    let ck = CertifiedKey::new(certs, signer);
+    ck.keys_match()
+        .map_err(|e| invalid(format!("certificate and key do not match: {e}")))?;
+    Ok(ck)
+}
+
+/// When the leaf certificate's validity starts and ends, in seconds since
+/// 1970.
+pub fn validity(key: &CertifiedKey) -> io::Result<(i64, i64)> {
+    let leaf = key.cert.first().ok_or_else(|| invalid("empty chain"))?;
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf)
+        .map_err(|e| invalid(format!("certificate: {e}")))?;
+    let v = cert.validity();
+    Ok((v.not_before.timestamp(), v.not_after.timestamp()))
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// True once a certificate has less than a third of its lifetime left:
+/// 30 days for Let's Encrypt's 90-day certificates, and still sensible as
+/// lifetimes get shorter.
+pub fn needs_renewal(not_before: i64, not_after: i64, now: i64) -> bool {
+    let lifetime = (not_after - not_before).max(0);
+    not_after - now < lifetime / 3
+}
+
+// --- Files ---------------------------------------------------------------
+
+fn modified(path: &str) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Loads `cert_file` and `key_file`, then watches them: when either
+/// changes and the pair loads, it is used from the next handshake on. A
+/// pair that fails to load is logged and the old certificate stays.
+pub fn from_files(cert_file: &str, key_file: &str) -> io::Result<Arc<CertResolver>> {
+    let load = |c: &str, k: &str| -> io::Result<CertifiedKey> {
+        let cert = std::fs::read(c).map_err(|e| invalid(format!("{c}: {e}")))?;
+        let key = std::fs::read(k).map_err(|e| invalid(format!("{k}: {e}")))?;
+        certified_key(&cert, &key).map_err(|e| invalid(format!("{c}: {e}")))
+    };
+    let resolver = CertResolver::new(load(cert_file, key_file)?);
+    let (c, k, r) = (
+        cert_file.to_string(),
+        key_file.to_string(),
+        Arc::clone(&resolver),
+    );
+    std::thread::Builder::new()
+        .name("dwarpal-cert-reload".into())
+        .spawn(move || {
+            let mut seen = (modified(&c), modified(&k));
+            loop {
+                std::thread::sleep(FILE_CHECK);
+                let now = (modified(&c), modified(&k));
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                match load(&c, &k) {
+                    Ok(key) => {
+                        r.set(key);
+                        log::warn!("reloaded the HTTPS certificate from {c}");
+                    }
+                    Err(e) => log::error!("kept the old HTTPS certificate: {e}"),
+                }
+            }
+        })?;
+    Ok(resolver)
+}
+
+/// How often certificate files are checked for changes.
+const FILE_CHECK: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(10)
+};
+
+// --- ACME ----------------------------------------------------------------
+
+/// HTTP-01 answers waiting for the certificate authority: token to key
+/// authorization. The plain HTTP listener serves them.
+fn challenges() -> &'static DashMap<String, String> {
+    static C: OnceLock<DashMap<String, String>> = OnceLock::new();
+    C.get_or_init(DashMap::new)
+}
+
+/// The path prefix of HTTP-01 challenge requests.
+pub const CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
+
+/// The answer to an HTTP-01 challenge request for `path`, if one waits.
+pub fn challenge_answer(path: &str) -> Option<String> {
+    let token = path.strip_prefix(CHALLENGE_PREFIX)?;
+    challenges().get(token).map(|v| v.value().clone())
+}
+
+/// Files kept in the ACME cache folder.
+struct Cache {
+    dir: PathBuf,
+}
+
+impl Cache {
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.path(name)).ok()
+    }
+
+    /// Writes a file only the gateway's user can read, then moves it into
+    /// place, so a crash never leaves half a file.
+    fn write(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let tmp = self.path(&format!(".{name}.tmp"));
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, self.path(name))
+    }
+}
+
+/// A self-signed certificate for the listener to start with while the
+/// first real one is issued. Clients will not trust it.
+fn placeholder(domains: &[String]) -> io::Result<CertifiedKey> {
+    let c = rcgen::generate_simple_self_signed(domains.to_vec()).map_err(invalid)?;
+    certified_key(
+        c.cert.pem().as_bytes(),
+        c.signing_key.serialize_pem().as_bytes(),
+    )
+}
+
+/// Starts the certificate from the ACME cache (or a placeholder) and a
+/// background thread that issues it, then renews it before it runs out.
+pub fn from_acme(acme: &AcmeConfig) -> io::Result<Arc<CertResolver>> {
+    let cache = Cache {
+        dir: PathBuf::from(&acme.cache_dir),
+    };
+    let cached = match (cache.read("cert.pem"), cache.read("key.pem")) {
+        (Some(c), Some(k)) => match certified_key(&c, &k) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                log::error!("ignoring the cached certificate in {}: {e}", acme.cache_dir);
+                None
+            }
+        },
+        _ => None,
+    };
+    let resolver = CertResolver::new(match cached {
+        Some(k) => k,
+        None => placeholder(&acme.domains)?,
+    });
+    let (acme, r) = (acme.clone(), Arc::clone(&resolver));
+    std::thread::Builder::new()
+        .name("dwarpal-acme".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("ACME runtime");
+            rt.block_on(renew_forever(acme, cache, r));
+        })?;
+    Ok(resolver)
+}
+
+/// After a failed issue, wait this long before the next try, doubling up
+/// to `RETRY_MAX`; otherwise look at the certificate every `RECHECK`.
+const RETRY_FIRST: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+const RECHECK: Duration = Duration::from_secs(12 * 60 * 60);
+
+async fn renew_forever(acme: AcmeConfig, cache: Cache, resolver: Arc<CertResolver>) {
+    let mut retry = RETRY_FIRST;
+    loop {
+        let due = match validity(&resolver.current()) {
+            // A placeholder or a certificate for other names is renewed at
+            // once.
+            Ok((from, to)) => {
+                needs_renewal(from, to, now()) || !covers(&resolver.current(), &acme.domains)
+            }
+            Err(_) => true,
+        };
+        let wait = if !due {
+            RECHECK
+        } else {
+            match issue(&acme, &cache).await {
+                Ok(key) => {
+                    resolver.set(key);
+                    log::warn!(
+                        "issued an HTTPS certificate for {}",
+                        acme.domains.join(", ")
+                    );
+                    retry = RETRY_FIRST;
+                    RECHECK
+                }
+                Err(e) => {
+                    log::error!(
+                        "could not get an HTTPS certificate for {}: {e}; trying again in {} seconds",
+                        acme.domains.join(", "),
+                        retry.as_secs()
+                    );
+                    let wait = retry;
+                    retry = (retry * 2).min(RETRY_MAX);
+                    wait
+                }
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// True when the certificate names every domain.
+fn covers(key: &CertifiedKey, domains: &[String]) -> bool {
+    let Some(leaf) = key.cert.first() else {
+        return false;
+    };
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(leaf) else {
+        return false;
+    };
+    // A self-signed placeholder is not the real thing, whatever it names.
+    if cert.issuer() == cert.subject() {
+        return false;
+    }
+    let names: Vec<String> = cert
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .map(|san| {
+            san.value
+                .general_names
+                .iter()
+                .filter_map(|n| match n {
+                    x509_parser::extensions::GeneralName::DNSName(d) => {
+                        Some(d.to_ascii_lowercase())
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    domains
+        .iter()
+        .all(|d| names.contains(&d.to_ascii_lowercase()))
+}
+
+/// Gets a certificate over ACME with HTTP-01 challenges and saves it.
+async fn issue(
+    acme: &AcmeConfig,
+    cache: &Cache,
+) -> Result<CertifiedKey, Box<dyn std::error::Error>> {
+    use instant_acme::{
+        Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
+        NewOrder, OrderStatus, RetryPolicy,
+    };
+    let builder = || match &acme.ca_file {
+        Some(ca) => Account::builder_with_root(ca),
+        None => Account::builder(),
+    };
+    let account = match cache
+        .read("account.json")
+        .and_then(|b| serde_json::from_slice::<AccountCredentials>(&b).ok())
+    {
+        Some(creds) => builder()?.from_credentials(creds).await?,
+        None => {
+            let contact: Vec<String> = acme.contact.iter().map(|c| format!("mailto:{c}")).collect();
+            let contact: Vec<&str> = contact.iter().map(String::as_str).collect();
+            let (account, creds) = builder()?
+                .create(
+                    &NewAccount {
+                        contact: &contact,
+                        terms_of_service_agreed: acme.terms_agreed,
+                        only_return_existing: false,
+                    },
+                    acme.directory.clone(),
+                    None,
+                )
+                .await?;
+            cache.write("account.json", serde_json::to_string(&creds)?.as_bytes())?;
+            account
+        }
+    };
+
+    let ids: Vec<Identifier> = acme
+        .domains
+        .iter()
+        .map(|d| Identifier::Dns(d.clone()))
+        .collect();
+    let mut order = account.new_order(&NewOrder::new(&ids)).await?;
+    let mut tokens = Vec::new();
+    let mut auths = order.authorizations();
+    while let Some(auth) = auths.next().await {
+        let mut auth = auth?;
+        if auth.status == AuthorizationStatus::Valid {
+            continue;
+        }
+        let mut challenge = auth
+            .challenge(ChallengeType::Http01)
+            .ok_or("the certificate authority offered no HTTP-01 challenge")?;
+        let answer = challenge.key_authorization().as_str().to_string();
+        challenges().insert(challenge.token.clone(), answer);
+        tokens.push(challenge.token.clone());
+        challenge.set_ready().await?;
+    }
+    let retry = RetryPolicy::new().timeout(Duration::from_secs(120));
+    let status = order.poll_ready(&retry).await;
+    for t in &tokens {
+        challenges().remove(t);
+    }
+    let status = status?;
+    if status != OrderStatus::Ready {
+        return Err(format!("the order ended as {status:?}").into());
+    }
+    let key_pem = order.finalize().await?;
+    let cert_pem = order.poll_certificate(&retry).await?;
+    let key = certified_key(cert_pem.as_bytes(), key_pem.as_bytes())?;
+    cache.write("key.pem", key_pem.as_bytes())?;
+    cache.write("cert.pem", cert_pem.as_bytes())?;
+    Ok(key)
+}
+
+/// The certificate source the config asks for.
+pub fn resolver_for(tls: &ServerTls) -> io::Result<Arc<CertResolver>> {
+    match &tls.acme {
+        Some(acme) => from_acme(acme),
+        None => from_files(&tls.cert_file, &tls.key_file),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CERT: &[u8] = include_bytes!("../tests/data/server.pem");
+    const KEY: &[u8] = include_bytes!("../tests/data/server.key");
+
+    #[test]
+    fn loads_a_certificate_and_reads_its_dates() {
+        let key = certified_key(CERT, KEY).unwrap();
+        let (from, to) = validity(&key).unwrap();
+        assert!(from < to);
+        assert!(certified_key(CERT, b"not a key").is_err());
+        assert!(certified_key(b"", KEY).is_err());
+    }
+
+    #[test]
+    fn renews_with_a_third_of_the_lifetime_left() {
+        let day = 86_400;
+        let (from, to) = (0, 90 * day);
+        assert!(!needs_renewal(from, to, 59 * day));
+        assert!(needs_renewal(from, to, 61 * day));
+        assert!(needs_renewal(from, to, 100 * day));
+    }
+
+    #[test]
+    fn a_placeholder_never_counts_as_issued() {
+        let p = placeholder(&["example.com".to_string()]).unwrap();
+        assert!(!covers(&p, &["example.com".to_string()]));
+    }
+
+    #[test]
+    fn serves_only_waiting_challenges() {
+        challenges().insert("tok-1".into(), "tok-1.thumb".into());
+        assert_eq!(
+            challenge_answer("/.well-known/acme-challenge/tok-1").as_deref(),
+            Some("tok-1.thumb")
+        );
+        assert_eq!(challenge_answer("/.well-known/acme-challenge/other"), None);
+        assert_eq!(challenge_answer("/tok-1"), None);
+        challenges().remove("tok-1");
+    }
+
+    #[test]
+    fn reloads_changed_files_and_keeps_the_old_pair_on_a_bad_one() {
+        let dir = std::env::temp_dir().join(format!("dwarpal-certs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (c, k) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&c, CERT).unwrap();
+        std::fs::write(&k, KEY).unwrap();
+        let r = from_files(c.to_str().unwrap(), k.to_str().unwrap()).unwrap();
+        let first = r.current().cert[0].clone();
+
+        // A key that doesn't parse: the old pair stays.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&k, b"broken").unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(r.current().cert[0], first);
+
+        // A new valid pair is picked up.
+        let new = rcgen::generate_simple_self_signed(vec!["b.test".to_string()]).unwrap();
+        std::fs::write(&c, new.cert.pem()).unwrap();
+        std::fs::write(&k, new.signing_key.serialize_pem()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while r.current().cert[0] == first && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_ne!(r.current().cert[0], first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swaps_the_certificate_in_use() {
+        let r = CertResolver::new(certified_key(CERT, KEY).unwrap());
+        let before = r.current();
+        r.set(placeholder(&["a.test".to_string()]).unwrap());
+        assert_ne!(before.cert[0], r.current().cert[0]);
+    }
+}

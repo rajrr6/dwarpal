@@ -179,19 +179,19 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
             let addr = listen.parse().expect("validated");
             let tls = match &tls {
                 Some(t) => {
-                    let loaded = fastcore::server_tls_config(&t.cert_file, &t.key_file, t.http2)
-                        .and_then(|tls| {
-                            let quic = if t.http3 {
-                                Some(fastcore::quic_server_config(&t.cert_file, &t.key_file)?)
-                            } else {
-                                None
-                            };
-                            Ok(fastcore::Https {
-                                addr: t.listen.parse().expect("validated"),
-                                tls,
-                                quic,
-                            })
-                        });
+                    let loaded = dwarpal::certs::resolver_for(t).and_then(|certs| {
+                        let tls = fastcore::server_tls_config(Arc::clone(&certs), t.http2)?;
+                        let quic = if t.http3 {
+                            Some(fastcore::quic_server_config(certs)?)
+                        } else {
+                            None
+                        };
+                        Ok(fastcore::Https {
+                            addr: t.listen.parse().expect("validated"),
+                            tls,
+                            quic,
+                        })
+                    });
                     match loaded {
                         Ok(h) => Some(h),
                         Err(e) => {
@@ -257,6 +257,20 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         Engine::Pingora => "pingora",
     };
     eprintln!("dwarpal listening on {listen} (engine: {engine_name})");
+    if let Some(t) = &tls
+        && let Some(a) = &t.acme
+    {
+        eprintln!(
+            "dwarpal gets the HTTPS certificate for {} over ACME from {}",
+            a.domains.join(", "),
+            a.directory
+        );
+        if !listen.ends_with(":80") {
+            eprintln!(
+                "dwarpal: note: the certificate authority connects to port 80; forward it to {listen}"
+            );
+        }
+    }
     if let Some(t) = &tls {
         eprintln!(
             "dwarpal listening for HTTPS on {}{}",
