@@ -23,6 +23,9 @@ pub struct Config {
     /// OpenTelemetry tracing. Off when this section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracing: Option<TracingConfig>,
+    /// Token limits and provider routing for LLM APIs. Off when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm: Option<LlmConfig>,
     #[serde(default, rename = "upstream")]
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default, rename = "route")]
@@ -263,6 +266,61 @@ pub struct AdminConfig {
     /// address need not be loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ListenerTls>,
+}
+
+/// Token limits and provider routing for routes that front LLM APIs.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmConfig {
+    /// Largest request body read on an LLM route; past it the gateway
+    /// answers 413. Default 1 MiB.
+    #[serde(default = "default_llm_body")]
+    pub max_body_bytes: usize,
+    #[serde(default, rename = "route", skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<LlmRouteConfig>,
+}
+
+fn default_llm_body() -> usize {
+    1024 * 1024
+}
+
+/// LLM limits for one route.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmRouteConfig {
+    /// The `[[route]]` this applies to.
+    pub route: String,
+    /// Tokens each key may use per minute (each client IP on an open
+    /// route), counting prompt and completion.
+    pub tokens_per_minute: u64,
+    /// Refuse a request that asks for more output tokens than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_per_request: Option<u64>,
+    /// Where to send each model. Empty: the route's own upstream.
+    #[serde(default, rename = "provider", skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<LlmProviderConfig>,
+}
+
+/// One LLM provider: which models go to it and how to sign in.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmProviderConfig {
+    /// The `[[upstream]]` to send these models to.
+    pub upstream: String,
+    /// Model names this provider takes, with `*` matching any text
+    /// (`gpt-*`). Empty: any model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Environment variable holding the provider's API key. Keys are never
+    /// written in the config file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_env: String,
+    /// Header the key goes in. Default `authorization`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_header: String,
+    /// Text before the key. Default `Bearer ` for `authorization`, else none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_prefix: Option<String>,
 }
 
 /// HTTPS for the admin or metrics listener.
@@ -690,6 +748,71 @@ impl Config {
         }
         if needs_keys && self.api_keys.is_empty() {
             return err("a route uses auth = \"api_key\" but no [[api_key]] is defined");
+        }
+        if let Some(l) = &self.llm {
+            self.validate_llm(l, &route_names)?;
+        }
+        Ok(())
+    }
+
+    fn validate_llm(&self, l: &LlmConfig, route_names: &HashSet<&str>) -> Result<(), ConfigError> {
+        if l.max_body_bytes == 0 || l.max_body_bytes > 64 * 1024 * 1024 {
+            return err("llm.max_body_bytes must be between 1 and 67108864 (64 MiB)");
+        }
+        let mut seen = HashSet::new();
+        for r in &l.routes {
+            if !route_names.contains(r.route.as_str()) {
+                return err(format!("llm route '{}' is not a [[route]]", r.route));
+            }
+            if !seen.insert(r.route.as_str()) {
+                return err(format!("llm route '{}' is set twice", r.route));
+            }
+            if r.tokens_per_minute == 0 {
+                return err(format!(
+                    "llm route '{}' tokens_per_minute must be at least 1",
+                    r.route
+                ));
+            }
+            if r.max_tokens_per_request == Some(0) {
+                return err(format!(
+                    "llm route '{}' max_tokens_per_request must be at least 1",
+                    r.route
+                ));
+            }
+            for p in &r.providers {
+                if self.upstream(&p.upstream).is_none() {
+                    return err(format!(
+                        "llm route '{}' provider uses unknown upstream '{}'",
+                        r.route, p.upstream
+                    ));
+                }
+                if p.models.iter().any(|m| m.is_empty()) {
+                    return err(format!(
+                        "llm route '{}' provider '{}' has an empty model name",
+                        r.route, p.upstream
+                    ));
+                }
+                if !p.key_env.is_empty()
+                    && !p
+                        .key_env
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return err(format!(
+                        "llm route '{}' provider '{}' key_env must be an environment variable name",
+                        r.route, p.upstream
+                    ));
+                }
+                if !p.key_header.is_empty()
+                    && (http::HeaderName::from_bytes(p.key_header.as_bytes()).is_err()
+                        || p.key_header.contains('_'))
+                {
+                    return err(format!(
+                        "llm route '{}' provider '{}' key_header is not a header name",
+                        r.route, p.upstream
+                    ));
+                }
+            }
         }
         Ok(())
     }

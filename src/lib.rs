@@ -15,6 +15,7 @@ pub mod auth;
 pub mod certs;
 pub mod config;
 pub mod fastcore;
+pub mod llm;
 pub mod metrics;
 pub mod otel;
 pub mod proxy;
