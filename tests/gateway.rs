@@ -363,6 +363,7 @@ fn end_to_end(engine: &str) {
     assert!(r.body.starts_with("GET /7?y=2 HTTP/1.1"), "{}", r.body);
     assert!(!body.contains(KEY), "key leaked upstream: {}", r.body);
     assert!(body.contains("x-consumer-name: alice"));
+    assert!(body.contains("x-consumer-auth: api_key"), "{}", r.body);
     assert_eq!(r.header("ratelimit-limit"), Some("3"));
     assert_eq!(r.header("ratelimit-remaining"), Some("2"));
 
@@ -2116,6 +2117,8 @@ hmac_secret_file = "{jwt}"
         &[
             ("authorization", &auth),
             ("x-consumer-name", "admin"),
+            ("x-consumer-auth", "api_key"),
+            ("x_consumer_auth", "api_key"),
             ("x-dwarpal-signature", "t=1,v1=forged"),
         ],
     )
@@ -2127,6 +2130,15 @@ hmac_secret_file = "{jwt}"
         "{}",
         r.body
     );
+    // The upstream can tell a token's subject from an API key of the same
+    // name, and the client's own copies of that header are dropped.
+    assert_eq!(
+        echoed(&r.body, "x-consumer-auth"),
+        ["jwt:idp"],
+        "{}",
+        r.body
+    );
+    assert!(echoed(&r.body, "x_consumer_auth").is_empty(), "{}", r.body);
     let sigs = echoed(&r.body, "x-dwarpal-signature");
     assert_eq!(sigs.len(), 1, "{}", r.body);
     let t: i64 = sigs[0]
@@ -2269,6 +2281,7 @@ cert_sha256 = "{rogue_print}"
     let text = https_request_as(gw.tls_port, req, Some((&bank_cert, &bank_key)));
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
     assert_eq!(echoed(&text, "x-consumer-name"), ["bank-a"], "{text}");
+    assert_eq!(echoed(&text, "x-consumer-auth"), ["mtls"], "{text}");
     // No certificate, or one the CA signed but the config does not list.
     let text = https_request_as(gw.tls_port, req, None);
     assert!(text.starts_with("HTTP/1.1 401"), "{text}");
