@@ -292,7 +292,7 @@ impl ProxyHttp for Gateway {
 
     async fn upstream_request_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
@@ -319,6 +319,18 @@ impl ProxyHttp for Gateway {
             upstream_request.insert_header(server.consumer_header.clone(), c.as_str())?;
         }
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())?;
+        // HTTP/2 clients may split cookies over several headers; HTTP/1.1
+        // upstreams expect one (RFC 9113, section 8.2.3).
+        if session.is_http2() && upstream_request.headers.get_all("cookie").iter().count() > 1 {
+            let joined = upstream_request
+                .headers
+                .get_all("cookie")
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                .collect::<Vec<_>>()
+                .join("; ");
+            upstream_request.insert_header("cookie", joined)?;
+        }
 
         if let Some(ip) = ctx.client_ip {
             let xff = match upstream_request
@@ -331,7 +343,12 @@ impl ProxyHttp for Gateway {
             };
             upstream_request.insert_header("x-forwarded-for", xff)?;
         }
-        upstream_request.insert_header("x-forwarded-proto", "http")?;
+        let proto = if session.digest().is_some_and(|d| d.ssl_digest.is_some()) {
+            "https"
+        } else {
+            "http"
+        };
+        upstream_request.insert_header("x-forwarded-proto", proto)?;
         Ok(())
     }
 

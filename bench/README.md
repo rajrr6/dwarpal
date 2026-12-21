@@ -22,7 +22,7 @@ generator on CPU 3. Only one gateway runs at a time.
 | Gateway | Image | Config |
 |---|---|---|
 | Dwarpal | built from this repository, core engine | [configs/dwarpal.toml](configs/dwarpal.toml) ([Pingora engine](configs/dwarpal-pingora.toml)) |
-| NGINX | `nginx:1.29.8-alpine` (stock) | [configs/nginx.conf](configs/nginx.conf) |
+| NGINX | `nginx:1.29.8` (stock, the Debian build; see [below](#nginx-image) for Alpine) | [configs/nginx.conf](configs/nginx.conf) |
 | Kong | `kong/kong:3.9.1` (stock, Apache-2.0, DB-less) | [configs/kong.yml](configs/kong.yml) and the environment in [docker-compose.yml](docker-compose.yml) |
 | Upstream | `nginx:1.29.8-alpine` (stock) | [configs/upstream.conf](configs/upstream.conf) |
 
@@ -38,7 +38,53 @@ bench/run.sh dwarpal-pingora          # Dwarpal on the Pingora engine
 bench/run.sh dwarpal-nows             # Pingora engine, work stealing off
 DWARPAL_IMAGE=my-build bench/run.sh dwarpal   # another Dwarpal image
 DURATION=60s CONCURRENCY="64 512" bench/run.sh
+SCHEME=https bench/run.sh dwarpal nginx   # over HTTPS (TLS 1.3, test certificate)
+SCHEME=h2 bench/run.sh dwarpal nginx      # over HTTP/2 (H2_PARALLEL streams per connection, default 1)
+SCHEME=h3 bench/run.sh dwarpal nginx      # over HTTP/3, with bench/h3load (needs cargo)
+NGINX_IMAGE=nginx:1.29.8-alpine bench/run.sh nginx   # another NGINX image
 ```
+
+With `SCHEME=https`, the load generator talks HTTPS to Dwarpal on port 8443
+and NGINX on 8444, both with the ECDSA test certificate in
+[tests/data](../tests/data/); both forward plain HTTP to the upstream.
+
+To repeat the whole benchmark and get the median and spread, so one noisy
+run can't decide the result (the gateway order flips each run):
+
+```sh
+bench/repeat.sh                       # Dwarpal and NGINX, 5 runs
+RUNS=9 bench/repeat.sh dwarpal nginx kong
+```
+
+It writes each run and a `summary.md` to `bench/results/<timestamp>-repeat/`.
+
+### On another machine
+
+For numbers fairer than a shared cloud container, run it on a machine whose
+CPUs nobody else uses: a Linux server or a cloud VM with dedicated vCPUs
+(at least 4), with Docker, `oha`, Python 3 and `taskset`. Then:
+
+```sh
+git clone https://github.com/rajrr6/dwarpal && cd dwarpal
+docker build -t dwarpal:bench .
+bench/repeat.sh
+```
+
+A laptop works too, plugged in and with nothing else running, though its
+CPU speed can drop as it heats up. On more than 4 CPUs, give each part more
+cores, for example `GATEWAY_CPUS=0-3 UPSTREAM_CPUS=4,5 LOADGEN_CPUS=6,7`,
+and set `threads` in [configs/dwarpal.toml](configs/dwarpal.toml) and
+`worker_processes` in [configs/nginx.conf](configs/nginx.conf) to the number
+of gateway CPUs, and `worker_processes` in
+[configs/upstream.conf](configs/upstream.conf) to the number of upstream CPUs.
+
+### On GitHub Actions
+
+The **Benchmark** workflow runs `repeat.sh` on a GitHub-hosted runner when
+started by hand: Actions tab, **Benchmark**, **Run workflow**. The summary
+shows on the run's page and the raw results are attached to it. Those
+runners are shared virtual machines too, so treat the result as a second
+opinion. The workflow appears once this file is on the default branch.
 
 Results land in `bench/results/<timestamp>/`: raw oha JSON per run, memory
 samples, `env.txt` (hardware, versions, image digests, commit) and
@@ -48,7 +94,97 @@ If Docker can't reach Debian's package mirror, build the Dwarpal binary on an
 Ubuntu 24.04 host and pack it with
 `docker build -f bench/Dockerfile.prebuilt -t dwarpal:bench .` first.
 
-## Latest results: round 5, the core engine, 2026-12-21, cloud container, 4 vCPU
+## Latest results: HTTP/3, 2026-12-21, cloud container, 4 vCPU
+
+Three runs of `SCHEME=h3 bench/repeat.sh dwarpal nginx`, 15 seconds each,
+one request at a time per connection, NGINX on its Debian image with
+`listen ... quic`. Both send the request on to the upstream over HTTP/1.1.
+
+| Connections | Dwarpal median (lowest to highest) | NGINX median (lowest to highest) | Dwarpal vs NGINX | Runs Dwarpal was ahead |
+|---:|---:|---:|---:|---:|
+| 16 | 45,647 (43,947 to 54,181) | 45,131 (40,519 to 45,413) | +1.1% | 2 of 3 |
+| 64 | 49,670 (47,672 to 56,216) | 44,066 (39,832 to 47,216) | +12.7% | 3 of 3 |
+| 256 | 46,829 (43,037 to 47,401) | 37,411 (35,455 to 38,856) | +25.2% | 3 of 3 |
+
+Raw data: [results/2026-12-21-cloud-4vcpu-h3-repeat](results/2026-12-21-cloud-4vcpu-h3-repeat/).
+
+The load generator here is [h3load](h3load/src/main.rs), a small client in
+this repository, not `oha`. `oha` sends a GREASE frame (a reserved frame
+type that RFC 9114 allows) on every request stream, and NGINX 1.29.8 reset
+every proxied GET that carried one in our tests, so `oha` could not measure
+NGINX at all. `h3load` sends none. It runs on one CPU like `oha`, and over
+HTTP/3 it is likely the limit at 16 connections, where both gateways score
+about the same. Dwarpal served `oha` without errors.
+
+## HTTP/2, 2026-12-21, cloud container, 4 vCPU
+
+Three runs of `SCHEME=h2 bench/repeat.sh dwarpal nginx`, 15 seconds each,
+one stream at a time per connection, NGINX on its Debian image with
+`http2 on`. Both send the request on to the upstream over HTTP/1.1.
+
+| Connections | Dwarpal median (lowest to highest) | NGINX median (lowest to highest) | Dwarpal vs NGINX | Runs Dwarpal was ahead |
+|---:|---:|---:|---:|---:|
+| 16 | 51,509 (47,766 to 53,964) | 45,748 (44,328 to 50,203) | +12.6% | 3 of 3 |
+| 64 | 61,018 (54,057 to 62,418) | 52,335 (51,854 to 55,144) | +16.6% | 3 of 3 |
+| 256 | 59,573 (49,247 to 61,417) | 53,258 (53,027 to 55,545) | +11.9% | 2 of 3 |
+
+Raw data: [results/2026-12-21-cloud-4vcpu-h2-repeat](results/2026-12-21-cloud-4vcpu-h2-repeat/).
+The load generator itself works harder over HTTP/2, so both gateways score
+lower than over HTTPS with HTTP/1.1. Three runs on a shared machine are a
+first sign, not proof.
+
+## HTTPS and HTTP, 2026-12-21, cloud container, 4 vCPU
+
+Three runs each of `bench/repeat.sh dwarpal nginx` with 15 second runs,
+NGINX on its Debian image, the order flipped each run. Both gateways
+negotiated TLS 1.3 with `TLS_AES_256_GCM_SHA384`.
+
+| Connections | HTTPS: Dwarpal | HTTPS: NGINX | Dwarpal vs NGINX | HTTP: Dwarpal | HTTP: NGINX | Dwarpal vs NGINX |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 62,015 | 57,182 | +8.5% | 67,298 | 73,477 | -8.4% |
+| 64 | 68,695 | 71,333 | -3.7% | 81,782 | 85,774 | -4.7% |
+| 256 | 77,004 | 66,412 | +15.9% | 94,141 | 88,390 | +6.5% |
+
+Medians in requests per second. Raw data, spread and latency:
+[HTTPS](results/2026-12-21-cloud-4vcpu-https-repeat/),
+[HTTP](results/2026-12-21-cloud-4vcpu-http-repeat-nginx-debian/).
+
+Three runs on a shared machine is not enough to call either one faster: in
+every row Dwarpal was ahead in one or two runs of three, and single runs
+swing by 10 to 25%. What it does show is that Dwarpal's HTTPS costs about
+the same as NGINX's. Dedicated hardware is still the test that counts; see
+[On another machine](#on-another-machine).
+
+### NGINX image
+
+The runs before this one used NGINX's Alpine image. On this machine the
+Debian image is much faster: over HTTPS about 46,000 requests per second
+at 256 connections on Alpine against 86,000 on Debian in single runs, and
+over plain HTTP about 58,000 against 73,000 at 16 connections (medians).
+Alpine builds with musl, and its memory allocator is a likely reason. The
+benchmark now uses the Debian image by default, so NGINX is measured at its
+best. The older results below were against Alpine, and their lead for
+Dwarpal at 16 connections does not hold against the Debian image.
+
+## Repeated runs: 2026-12-21, cloud container, 4 vCPU, NGINX on Alpine
+
+Five runs of `bench/repeat.sh dwarpal nginx` (Dwarpal with the core engine,
+upstream TLS and WebSocket support included), the order flipped each run:
+
+| Connections | Dwarpal median (lowest to highest) | NGINX median (lowest to highest) | Dwarpal vs NGINX | Runs Dwarpal was ahead |
+|---:|---:|---:|---:|---:|
+| 16 | 69,400 (61,458 to 72,309) | 57,667 (48,828 to 69,260) | +20.3% | 5 of 5 |
+| 64 | 81,986 (72,599 to 89,461) | 83,355 (79,928 to 95,103) | -1.6% | 0 of 5 |
+| 256 | 86,719 (79,675 to 94,538) | 90,004 (81,949 to 103,719) | -3.6% | 1 of 5 |
+
+Raw data and the full summary: [results/2026-12-21-cloud-4vcpu-repeat](results/2026-12-21-cloud-4vcpu-repeat/).
+
+On this machine Dwarpal is clearly ahead at 16 connections and a little
+behind at 64 and 256, where each run swings by 10 to 20% and both sit near
+the single-CPU upstream's ceiling. Dedicated hardware is still the test that
+counts; see [On another machine](#on-another-machine).
+
+## Round 5, the core engine, 2026-12-21, cloud container, 4 vCPU
 
 Round 5 moved Dwarpal's request path off Pingora onto its own core (the
 `core` engine, now the default; see [docs/DESIGN.md](../docs/DESIGN.md)).
