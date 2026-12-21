@@ -1,0 +1,173 @@
+# Dwarpal design
+
+## Goals
+
+- **Small, readable core.** Every decision (route, auth, limit) is plain Rust
+  with unit tests; the engines (`fastcore`, or Pingora) only move bytes and
+  run the request lifecycle.
+- **Secure by default.** Hashed keys, constant-time compare, credentials never
+  forwarded upstream, identity headers set only by the gateway, nothing
+  sensitive in logs.
+- **One config file**, checked completely at startup.
+- **Room to grow** into AI-aware traffic control and payments-grade security
+  without a rewrite.
+
+Non-goals so far: a database or clustering. Config stays one file.
+
+## Engines
+
+`server.engine` picks how requests are served.
+
+- **`core` (default):** Dwarpal's own proxy core in `src/fastcore.rs`,
+  designed like NGINX. One worker thread per CPU core, each with its own
+  listening socket (`SO_REUSEPORT`, so the kernel spreads connections), its
+  own single-threaded runtime and its own upstream connection pool. HTTP/1.x
+  is parsed with `httparse`; the head and a small body go out in one write.
+  Bodies with `Content-Length` and chunked bodies are streamed both ways;
+  requests with both `Content-Length` and `Transfer-Encoding`, conflicting
+  lengths, a repeated or unknown `Transfer-Encoding`, or more than one `Host`
+  are refused, to block request smuggling. It reads the same live config as
+  the admin API, so changes apply at once. It connects to upstreams over TLS
+  with rustls (the system's trusted certificates, or `SSL_CERT_FILE`), keeping
+  TLS and plain connections in separate pools, and after a `101` answer to an
+  upgrade request it passes bytes both ways untouched (WebSocket). With
+  `[server.tls]` each worker also accepts HTTPS on its own `SO_REUSEPORT`
+  socket (rustls, TLS 1.2 and 1.3, a 10 second handshake limit) and sets
+  `x-forwarded-proto` to `https`. Clients that pick HTTP/2 there (ALPN) get
+  it from the `h2` crate: each stream is written out as an HTTP/1.1 request
+  head and goes through the same checks as HTTP/1 (routing, keys, limits,
+  the smuggling checks), then to the upstream over HTTP/1.1 from the same
+  pool. Split cookies are joined again, and a body with no length goes up
+  chunked. With `http3 = true`, each worker also has its own `SO_REUSEPORT`
+  UDP socket and QUIC endpoint (`quinn`, TLS 1.3), and HTTP/3 requests
+  (`h3`) take the same path as HTTP/2. The kernel sends every packet from
+  one client address to the same socket, so connection migration is off. Pingora's server still runs the admin API, health
+  checks and signal handling.
+- **`pingora`:** the `ProxyHttp` implementation in `src/proxy.rs`, described
+  below. In the benchmarks in `bench/` it
+  served about 40% as many requests per second as the core on the same
+  machine.
+
+## Why Pingora
+
+Pingora is Cloudflare's Rust framework for building proxies, released under
+Apache 2.0. It gives a multi-threaded async server, HTTP/1 and HTTP/2,
+connection pooling, load balancing and health checks, and graceful restarts.
+Dwarpal adds the gateway logic on top. Using it as a library dependency keeps
+Dwarpal's own code original and its license simple.
+
+Some Pingora APIs are still marked as changing between releases, so the
+version is pinned in `Cargo.toml` and `Cargo.lock`.
+
+## Architecture
+
+```
+client ──▶ Pingora HTTP service ──▶ Gateway (ProxyHttp)
+                                     │
+                                     ├─ request_filter
+                                     │    request id → health path → Router
+                                     │    → KeyStore (auth) → RateLimiter
+                                     │    (answers 404/405/401/403/429 itself)
+                                     ├─ upstream_peer
+                                     │    route → upstream → LoadBalancer (round robin)
+                                     ├─ upstream_request_filter
+                                     │    strip prefix, remove key + consumer header,
+                                     │    set consumer, x-request-id, x-forwarded-*
+                                     ├─ response_filter
+                                     │    x-request-id, RateLimit-* headers
+                                     └─ logging
+                                          one JSON access log line
+
+background service: health checker (each upstream on its own interval)
+admin service (own listener): dashboard + /api, behind the admin token
+```
+
+### Live config and reload
+
+Everything built from one config (router, key store, a load balancer per
+upstream) lives in a `Runtime`. The current runtime sits in an `ArcSwap`;
+each request takes one `Arc` when it starts, so a change never alters the
+rules halfway through a request, and in-flight requests finish on the old
+runtime.
+
+A change (from the admin API or a file reload) runs under one lock:
+copy the config, apply the change, validate it fully, refuse it if the
+listen addresses changed, build the new runtime, check the health of new
+upstreams, save the file (temp file, then rename), then swap. Any failure
+leaves the running gateway untouched. Rate-limit buckets and traffic
+counters live outside the runtime, so they survive changes.
+
+Upstreams whose config is unchanged keep their load balancer, with its
+health state, so a change only resolves and checks the upstreams it touches.
+Name lookups run on a blocking thread, and the first check of new upstreams
+runs all at once, waiting at most 5 seconds.
+
+The gateway keeps the SHA-256 of the config file as it last read or wrote
+it. An admin change is refused (409 `config_file_changed`) if the file no
+longer matches, so hand edits are never overwritten; reloading takes them in
+and clears the refusal. A save keeps the file's permissions and writes
+through a symlink.
+
+### Admin
+
+The admin service is a separate Pingora HTTP service on its own address.
+Its address must be loopback unless `allow_remote` is set, since it has no
+TLS yet. Static dashboard files need no token and hold no data. `/api` needs
+the admin token (hashed in config, compared in constant time), checked before
+the request body is read; failed attempts are throttled per client IP with
+the same token buckets as the proxy. Each
+change writes an `admin_audit` JSON line. The dashboard is dependency-free
+JavaScript under a CSP that allows only its own files.
+
+| Module | Job |
+|---|---|
+| `config` | TOML types and validation |
+| `router` | compile routes, match host/method/path, strip prefixes |
+| `auth` | SHA-256 key store with constant-time lookup |
+| `ratelimit` | token buckets in a concurrent map, bounded memory |
+| `fastcore` | the `core` engine: workers, HTTP/1.x parsing, pools |
+| `proxy` | the Pingora `ProxyHttp` implementation |
+| `access_log` | JSON log lines |
+| `runtime` | live config, atomic swap, saving, health checker |
+| `stats` | per-route counters and recent requests |
+| `admin` | admin API, dashboard files, audit log |
+
+### Routing
+
+Routes are sorted once at startup: exact host, then wildcard host, then any
+host; within each group the longest path prefix wins; ties keep config order.
+Prefixes match on whole path segments (`/users` matches `/users/1`, not
+`/usersx`). If a path matches but no route allows the method, the answer is
+405 rather than 404.
+
+### Auth
+
+Config holds `key_sha256`, never a plain key. On each request the presented
+key is hashed and compared to every stored hash with a constant-time compare,
+so timing does not reveal which key, if any, matched. API keys are long random
+secrets, so a fast hash is the right tool; passwords would need a slow one.
+
+### Rate limiting
+
+A token bucket per `(route, consumer)`, or `(route, client IP)` for public
+routes. A consumer's own limit replaces the route's. Buckets live in memory per
+instance; when the map passes 100,000 entries, buckets idle for a minute are
+dropped. Shared state across instances (for example Redis) is planned.
+
+## Roadmap
+
+| Round | Scope |
+|---|---|
+| 1 | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
+| 2 (this) | admin dashboard and API, hot reload, live stats, audit log |
+| next | developer portal; Prometheus metrics, timeouts and retries, HTTP health checks |
+| 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, PII redaction |
+| 4 | Security: mTLS, HMAC request signing, JWT, IP allow lists, audit log |
+| 5 | WebAssembly plugins, shared rate-limit store |
+
+## Licensing and naming rules
+
+- Original code only, Apache 2.0, with `SPDX-License-Identifier` in every file.
+- Dependencies must be under licenses in `deny.toml`; CI checks this.
+- Ideas common to gateways (routing, limits, plugins) are used freely; no code
+  is copied from NGINX or Kong, and neither name or logo is used in branding.

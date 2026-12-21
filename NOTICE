@@ -1,0 +1,18 @@
+Dwarpal
+Copyright 2026 The Dwarpal Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product depends on, but does not include the source of, the following
+third-party software, each under its own license:
+
+- Pingora (https://github.com/cloudflare/pingora)
+  Copyright Cloudflare, Inc. Licensed under the Apache License, Version 2.0.
+
+All other Rust dependencies are fetched by Cargo under permissive licenses
+(MIT, Apache-2.0, BSD, ISC, Zlib, CC0 and similar). `cargo deny check licenses`
+checks this in CI against the allow list in deny.toml.
+
+Pingora is a trademark of Cloudflare, Inc. Dwarpal is an independent project
+and is not affiliated with or endorsed by Cloudflare, F5 (NGINX) or Kong Inc.
+NGINX and Kong are trademarks of their respective owners.

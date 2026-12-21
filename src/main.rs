@@ -1,0 +1,252 @@
+// Copyright 2026 The Dwarpal Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use dwarpal::admin::AdminApp;
+use dwarpal::config::{Config, Engine};
+use dwarpal::runtime::{HealthChecker, Runtime, Shared};
+use dwarpal::{auth, fastcore, proxy};
+use pingora::apps::http_app::HttpServer;
+use pingora::prelude::*;
+use pingora::proxy::http_proxy_service;
+use pingora::services::listening::Service;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+// glibc's allocator is slow under Pingora's many small, short-lived
+// allocations; mimalloc measured clearly faster in bench/.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+use std::sync::Arc;
+
+const USAGE: &str = "\
+dwarpal: a config-driven API gateway
+
+USAGE:
+    dwarpal run --config <file>        Start the gateway
+    dwarpal validate --config <file>   Check a config file and exit
+    dwarpal hash-key                   Read an API key on stdin, print its SHA-256
+    dwarpal new-key                    Make a random key or admin token and its SHA-256
+";
+
+fn config_path(args: &[String]) -> Option<PathBuf> {
+    let i = args.iter().position(|a| a == "--config" || a == "-c")?;
+    args.get(i + 1).map(PathBuf::from)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("run") => {
+            let Some(path) = config_path(&args) else {
+                eprint!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            match Config::from_file(&path) {
+                Ok(cfg) => run(cfg, path),
+                Err(e) => {
+                    eprintln!("dwarpal: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("validate") => {
+            let Some(path) = config_path(&args) else {
+                eprint!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            match Config::from_file(&path) {
+                Ok(cfg) => {
+                    println!(
+                        "config ok: {} upstreams, {} routes, {} api keys",
+                        cfg.upstreams.len(),
+                        cfg.routes.len(),
+                        cfg.api_keys.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("dwarpal: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("hash-key") => {
+            let mut key = String::new();
+            if std::io::stdin().read_to_string(&mut key).is_err() {
+                eprintln!("dwarpal: could not read the key from stdin");
+                return ExitCode::from(1);
+            }
+            let key = key.trim_end_matches(['\r', '\n']);
+            if key.is_empty() {
+                eprintln!("dwarpal: empty key");
+                return ExitCode::from(1);
+            }
+            println!("{}", auth::hash_key_hex(key));
+            ExitCode::SUCCESS
+        }
+        Some("new-key") => match auth::generate_key() {
+            Ok(key) => {
+                println!("key:    {key}");
+                println!("sha256: {}", auth::hash_key_hex(&key));
+                eprintln!("Put the sha256 line in the config. The key is not stored anywhere.");
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("dwarpal: no random source");
+                ExitCode::from(1)
+            }
+        },
+        _ => {
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cfg: Config, path: PathBuf) -> ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
+        // Pingora's own health-check warnings print its whole connection
+        // setup; Dwarpal logs each change as one `upstream_health` line.
+        "warn,pingora_load_balancing=error",
+    ))
+    .init();
+
+    let listen = cfg.server.listen.clone();
+    let threads = cfg.server.threads;
+    let engine = cfg.server.engine;
+    let shutdown_timeout = cfg.server.shutdown_timeout_secs;
+    let grace_period = cfg.server.grace_period_secs;
+    let tls = cfg.server.tls.clone();
+    let admin_listen = cfg.admin.as_ref().map(|a| a.listen.clone());
+
+    let mut server = match Server::new(None) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("dwarpal: cannot create server: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    // Pingora otherwise waits 5 minutes after SIGTERM, longer than Docker
+    // or systemd wait before killing the process.
+    let Some(conf) = Arc::get_mut(&mut server.configuration) else {
+        eprintln!("dwarpal: cannot set the server options");
+        return ExitCode::from(1);
+    };
+    conf.grace_period_seconds = Some(cfg.server.grace_period_secs);
+    conf.graceful_shutdown_timeout_seconds = Some(cfg.server.shutdown_timeout_secs);
+    conf.work_stealing = cfg.server.work_stealing;
+    server.bootstrap();
+
+    let runtime = match Runtime::build(cfg) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("dwarpal: cannot resolve upstream targets: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let shared = Arc::new(Shared::new(runtime, Some(path)));
+
+    match engine {
+        Engine::Pingora => {
+            let mut svc = http_proxy_service(
+                &server.configuration,
+                proxy::Gateway::new(Arc::clone(&shared)),
+            );
+            svc.add_tcp(&listen);
+            if let Some(t) = &tls {
+                match pingora::listeners::tls::TlsSettings::intermediate(&t.cert_file, &t.key_file)
+                {
+                    Ok(mut settings) => {
+                        if t.http2 {
+                            settings.enable_h2();
+                        }
+                        svc.add_tls_with_settings(&t.listen, None, settings);
+                    }
+                    Err(e) => {
+                        eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            if let Some(t) = threads {
+                svc.threads = Some(t);
+            }
+            server.add_service(svc);
+        }
+        Engine::Core => {
+            let addr = listen.parse().expect("validated");
+            let tls = match &tls {
+                Some(t) => {
+                    let loaded = fastcore::server_tls_config(&t.cert_file, &t.key_file, t.http2)
+                        .and_then(|tls| {
+                            let quic = if t.http3 {
+                                Some(fastcore::quic_server_config(&t.cert_file, &t.key_file)?)
+                            } else {
+                                None
+                            };
+                            Ok(fastcore::Https {
+                                addr: t.listen.parse().expect("validated"),
+                                tls,
+                                quic,
+                            })
+                        });
+                    match loaded {
+                        Ok(h) => Some(h),
+                        Err(e) => {
+                            eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                None => None,
+            };
+            if let Err(e) = fastcore::start(Arc::clone(&shared), addr, tls, threads) {
+                eprintln!("dwarpal: cannot listen on {listen}: {e}");
+                return ExitCode::from(1);
+            }
+            server.add_service(background_service(
+                "drain",
+                fastcore::Drain {
+                    grace: std::time::Duration::from_secs(grace_period),
+                    timeout: std::time::Duration::from_secs(shutdown_timeout),
+                },
+            ));
+        }
+    }
+    server.add_service(background_service(
+        "health checks",
+        HealthChecker {
+            shared: Arc::clone(&shared),
+        },
+    ));
+
+    if let Some(admin_listen) = &admin_listen {
+        let mut admin = Service::new(
+            "admin".to_string(),
+            HttpServer::new_app(AdminApp::new(Arc::clone(&shared))),
+        );
+        admin.add_tcp(admin_listen);
+        admin.threads = Some(1);
+        server.add_service(admin);
+        eprintln!("dwarpal admin dashboard on http://{admin_listen}/");
+    }
+
+    let engine_name = match engine {
+        Engine::Core => "core",
+        Engine::Pingora => "pingora",
+    };
+    eprintln!("dwarpal listening on {listen} (engine: {engine_name})");
+    if let Some(t) = &tls {
+        eprintln!(
+            "dwarpal listening for HTTPS on {}{}",
+            t.listen,
+            if t.http3 {
+                " (and HTTP/3 over UDP)"
+            } else {
+                ""
+            }
+        );
+    }
+    server.run_forever()
+}

@@ -1,0 +1,663 @@
+// Copyright 2026 The Dwarpal Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Gateway configuration: parsed from TOML and checked before the server starts.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::Path;
+
+/// The whole gateway configuration file.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub server: ServerConfig,
+    /// Admin API and dashboard. Off when this section is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<AdminConfig>,
+    #[serde(default, rename = "upstream")]
+    pub upstreams: Vec<UpstreamConfig>,
+    #[serde(default, rename = "route")]
+    pub routes: Vec<RouteConfig>,
+    #[serde(default, rename = "api_key")]
+    pub api_keys: Vec<ApiKeyConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Address the gateway listens on, for example `0.0.0.0:8080`.
+    pub listen: String,
+    /// Worker threads for the proxy service. Defaults to the Pingora default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<usize>,
+    /// Path the gateway answers itself, for load balancer liveness checks.
+    #[serde(default = "default_health_path")]
+    pub health_path: String,
+    /// Header that carries the client's API key.
+    #[serde(default = "default_api_key_header")]
+    pub api_key_header: String,
+    /// Header the gateway sets on upstream requests with the authenticated
+    /// consumer's name. Any copy sent by the client is removed first.
+    #[serde(default = "default_consumer_header")]
+    pub consumer_header: String,
+    /// After SIGTERM, seconds to keep accepting new connections so a load
+    /// balancer in front can stop sending traffic. Default 0.
+    #[serde(default)]
+    pub grace_period_secs: u64,
+    /// After the grace period, seconds in-flight requests get to finish
+    /// before the process exits. Default 5.
+    #[serde(default = "default_shutdown_timeout")]
+    pub shutdown_timeout_secs: u64,
+    /// Write one JSON access log line per request to stdout. Default true.
+    /// The dashboard's counters work either way.
+    #[serde(default = "default_true")]
+    pub access_log: bool,
+    /// Let idle worker threads take tasks queued on busy ones. Default true.
+    /// Turning it off gave about 20% more requests per second in our
+    /// benchmark, but load can then sit unevenly on the threads, so measure
+    /// on your own traffic first. Read at start only.
+    #[serde(default = "default_true")]
+    pub work_stealing: bool,
+    /// Which proxy engine serves traffic: `core`, Dwarpal's own (default),
+    /// or `pingora`. Read at start only.
+    #[serde(default)]
+    pub engine: Engine,
+    /// An HTTPS listener, alongside `listen`. Read at start only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<ServerTls>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerTls {
+    /// Address for HTTPS, for example `0.0.0.0:8443`.
+    pub listen: String,
+    /// PEM file with the certificate chain, server certificate first.
+    pub cert_file: String,
+    /// PEM file with the private key (PKCS#8, PKCS#1 or SEC1).
+    pub key_file: String,
+    /// Offer HTTP/2 to clients as well as HTTP/1.1 (default `true`).
+    #[serde(default = "default_true")]
+    pub http2: bool,
+    /// Also serve HTTP/3 over QUIC on the same address, over UDP (default
+    /// `false`). Core engine only.
+    #[serde(default)]
+    pub http3: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    /// One worker per CPU core, NGINX style.
+    #[default]
+    Core,
+    /// Cloudflare's Pingora framework.
+    Pingora,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_shutdown_timeout() -> u64 {
+    5
+}
+
+/// Longest shutdown wait allowed for either setting.
+pub const MAX_SHUTDOWN_SECS: u64 = 3600;
+
+fn default_health_path() -> String {
+    "/__dwarpal/health".to_string()
+}
+fn default_api_key_header() -> String {
+    "x-api-key".to_string()
+}
+fn default_consumer_header() -> String {
+    "x-consumer-name".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamConfig {
+    pub name: String,
+    /// `host:port` targets, load balanced round robin.
+    pub targets: Vec<String>,
+    /// Connect to the targets over TLS.
+    #[serde(default)]
+    pub tls: bool,
+    /// SNI and certificate name to use when `tls` is true.
+    #[serde(default)]
+    pub sni: String,
+    /// Seconds between TCP health checks. 0 turns health checks off.
+    #[serde(default = "default_health_interval")]
+    pub health_check_interval_secs: u64,
+}
+
+fn default_health_interval() -> u64 {
+    5
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    #[default]
+    None,
+    ApiKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConfig {
+    pub name: String,
+    /// Path prefix, matched on whole segments: `/users` matches `/users` and
+    /// `/users/42`, but not `/usersx`.
+    pub path_prefix: String,
+    /// Optional host to match: exact (`api.example.com`) or a leading
+    /// wildcard (`*.example.com`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Allowed methods. Empty means any method.
+    #[serde(default)]
+    pub methods: Vec<String>,
+    pub upstream: String,
+    /// Remove `path_prefix` from the path before forwarding.
+    #[serde(default)]
+    pub strip_prefix: bool,
+    #[serde(default)]
+    pub auth: AuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitConfig {
+    /// Tokens added per second.
+    pub requests_per_second: f64,
+    /// Bucket size: the largest burst allowed after a quiet period.
+    pub burst: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiKeyConfig {
+    /// Consumer name, used in logs, limits and the consumer header.
+    pub name: String,
+    /// Hex SHA-256 of the key. Plain keys are never stored in config.
+    /// Make one with `dwarpal hash-key`.
+    pub key_sha256: String,
+    /// Optional per-consumer limit that replaces the route's limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
+    /// Routes this key may call. Empty means every `api_key` route.
+    #[serde(default)]
+    pub routes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Address for the admin API and dashboard. Keep it on a private
+    /// network or loopback, for example `127.0.0.1:9901`.
+    pub listen: String,
+    /// Hex SHA-256 of the admin token. Make one with `dwarpal new-key`.
+    pub token_sha256: String,
+    /// Allow a listen address other than loopback. The admin listener has
+    /// no TLS yet, so the token would cross the network in clear text: only
+    /// turn this on behind a trusted private network or a TLS proxy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_remote: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A configuration problem, with enough context to fix it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+fn err<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
+    Err(ConfigError(msg.into()))
+}
+
+impl Config {
+    pub fn from_toml(text: &str) -> Result<Config, ConfigError> {
+        let cfg: Config =
+            toml::from_str(text).map_err(|e| ConfigError(format!("invalid config: {e}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Config, ConfigError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ConfigError(format!("cannot read {}: {e}", path.display())))?;
+        Config::from_toml(&text)
+    }
+
+    /// TOML text for this config. Comments in the original file are not kept.
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        toml::to_string_pretty(self).map_err(|e| ConfigError(format!("cannot write config: {e}")))
+    }
+
+    pub fn upstream(&self, name: &str) -> Option<&UpstreamConfig> {
+        self.upstreams.iter().find(|u| u.name == name)
+    }
+
+    /// Check everything that would otherwise fail at request time.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.server.listen.parse::<SocketAddr>().is_err() {
+            return err(format!(
+                "server.listen '{}' is not ip:port",
+                self.server.listen
+            ));
+        }
+        if let Some(a) = &self.admin {
+            match a.listen.parse::<SocketAddr>() {
+                Err(_) => return err(format!("admin.listen '{}' is not ip:port", a.listen)),
+                Ok(addr) if Some(addr) == self.server.listen.parse::<SocketAddr>().ok() => {
+                    return err("admin.listen must differ from server.listen");
+                }
+                Ok(addr) if !addr.ip().is_loopback() && !a.allow_remote => {
+                    return err(format!(
+                        "admin.listen '{}' is not a loopback address; the admin API has no \
+                         TLS yet, so keep it on 127.0.0.1 or ::1, or set \
+                         admin.allow_remote = true to accept the risk",
+                        a.listen
+                    ));
+                }
+                Ok(_) => {}
+            }
+            if !is_sha256_hex(&a.token_sha256) {
+                return err("admin.token_sha256 must be 64 hex characters");
+            }
+        }
+        if let Some(t) = &self.server.tls {
+            match t.listen.parse::<SocketAddr>() {
+                Err(_) => return err(format!("server.tls.listen '{}' is not ip:port", t.listen)),
+                Ok(addr)
+                    if Some(addr) == self.server.listen.parse::<SocketAddr>().ok()
+                        || self
+                            .admin
+                            .as_ref()
+                            .is_some_and(|a| a.listen.parse::<SocketAddr>().ok() == Some(addr)) =>
+                {
+                    return err(
+                        "server.tls.listen must differ from server.listen and admin.listen",
+                    );
+                }
+                Ok(_) => {}
+            }
+            if t.cert_file.is_empty() || t.key_file.is_empty() {
+                return err("server.tls needs cert_file and key_file");
+            }
+            if t.http3 && self.server.engine == Engine::Pingora {
+                return err("server.tls.http3 needs the core engine");
+            }
+        }
+        if self.server.grace_period_secs > MAX_SHUTDOWN_SECS
+            || self.server.shutdown_timeout_secs > MAX_SHUTDOWN_SECS
+        {
+            return err(format!(
+                "server.grace_period_secs and server.shutdown_timeout_secs must be at most {MAX_SHUTDOWN_SECS}"
+            ));
+        }
+        if !self.server.health_path.starts_with('/') {
+            return err("server.health_path must start with '/'");
+        }
+        for h in [&self.server.api_key_header, &self.server.consumer_header] {
+            if h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return err(format!("header name '{h}' is not valid"));
+            }
+        }
+
+        let mut names = HashSet::new();
+        for u in &self.upstreams {
+            if !valid_name(&u.name) {
+                return err(format!(
+                    "upstream name '{}' may use only letters, digits, - _ .",
+                    u.name
+                ));
+            }
+            if !names.insert(u.name.as_str()) {
+                return err(format!("upstream '{}' is defined twice", u.name));
+            }
+            if u.targets.is_empty() {
+                return err(format!("upstream '{}' has no targets", u.name));
+            }
+            for t in &u.targets {
+                if !valid_target(t) {
+                    return err(format!(
+                        "upstream '{}' target '{t}' is not host:port",
+                        u.name
+                    ));
+                }
+            }
+            if u.tls && u.sni.is_empty() {
+                return err(format!("upstream '{}' uses tls, so it needs sni", u.name));
+            }
+        }
+
+        let mut route_names = HashSet::new();
+        let mut needs_keys = false;
+        for r in &self.routes {
+            if !valid_name(&r.name) {
+                return err(format!(
+                    "route name '{}' may use only letters, digits, - _ .",
+                    r.name
+                ));
+            }
+            if !route_names.insert(r.name.as_str()) {
+                return err(format!("route '{}' is defined twice", r.name));
+            }
+            if !r.path_prefix.starts_with('/') {
+                return err(format!(
+                    "route '{}' path_prefix must start with '/'",
+                    r.name
+                ));
+            }
+            if r.path_prefix.starts_with(&self.server.health_path) {
+                return err(format!("route '{}' overlaps server.health_path", r.name));
+            }
+            if self.upstream(&r.upstream).is_none() {
+                return err(format!(
+                    "route '{}' uses unknown upstream '{}'",
+                    r.name, r.upstream
+                ));
+            }
+            if let Some(h) = &r.host
+                && (h.is_empty() || h.contains('/') || (h.contains('*') && !h.starts_with("*.")))
+            {
+                return err(format!("route '{}' host '{h}' is not valid", r.name));
+            }
+            for m in &r.methods {
+                if m.is_empty() || !m.bytes().all(|b| b.is_ascii_uppercase()) {
+                    return err(format!(
+                        "route '{}' method '{m}' must be upper case",
+                        r.name
+                    ));
+                }
+            }
+            if let Some(rl) = &r.rate_limit {
+                check_limit(rl, &format!("route '{}'", r.name))?;
+            }
+            needs_keys |= r.auth == AuthMode::ApiKey;
+        }
+
+        let mut key_names = HashSet::new();
+        let mut hashes = HashSet::new();
+        for k in &self.api_keys {
+            if !valid_name(&k.name) {
+                return err(format!(
+                    "api_key name '{}' may use only letters, digits, - _ .",
+                    k.name
+                ));
+            }
+            if !key_names.insert(k.name.as_str()) {
+                return err(format!("api_key '{}' is defined twice", k.name));
+            }
+            let h = k.key_sha256.to_ascii_lowercase();
+            if !is_sha256_hex(&h) {
+                return err(format!(
+                    "api_key '{}' key_sha256 must be 64 hex characters",
+                    k.name
+                ));
+            }
+            if !hashes.insert(h) {
+                return err(format!("api_key '{}' reuses another key's hash", k.name));
+            }
+            if let Some(rl) = &k.rate_limit {
+                check_limit(rl, &format!("api_key '{}'", k.name))?;
+            }
+            for r in &k.routes {
+                if !route_names.contains(r.as_str()) {
+                    return err(format!("api_key '{}' names unknown route '{r}'", k.name));
+                }
+            }
+        }
+        if needs_keys && self.api_keys.is_empty() {
+            return err("a route uses auth = \"api_key\" but no [[api_key]] is defined");
+        }
+        Ok(())
+    }
+}
+
+fn is_sha256_hex(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Names of routes, upstreams and keys: short and URL-safe, because the
+/// admin API uses them in paths.
+pub fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn check_limit(rl: &RateLimitConfig, what: &str) -> Result<(), ConfigError> {
+    if !(rl.requests_per_second.is_finite() && rl.requests_per_second > 0.0) {
+        return err(format!("{what} requests_per_second must be above 0"));
+    }
+    if rl.burst == 0 {
+        return err(format!("{what} burst must be at least 1"));
+    }
+    Ok(())
+}
+
+fn valid_target(t: &str) -> bool {
+    match t.rsplit_once(':') {
+        Some((host, port)) => !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH: &str = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae";
+
+    fn base() -> String {
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[upstream]]
+name = "users"
+targets = ["127.0.0.1:3000"]
+
+[[route]]
+name = "users"
+path_prefix = "/users"
+upstream = "users"
+auth = "api_key"
+rate_limit = {{ requests_per_second = 5, burst = 10 }}
+
+[[api_key]]
+name = "alice"
+key_sha256 = "{HASH}"
+"#
+        )
+    }
+
+    #[test]
+    fn parses_a_valid_config() {
+        let cfg = Config::from_toml(&base()).unwrap();
+        assert_eq!(cfg.routes[0].auth, AuthMode::ApiKey);
+        assert_eq!(cfg.server.api_key_header, "x-api-key");
+        assert_eq!(cfg.upstreams[0].health_check_interval_secs, 5);
+    }
+
+    #[test]
+    fn checks_the_https_listener() {
+        let with = |tls: &str| {
+            base().replace(
+                "listen = \"127.0.0.1:8080\"\n",
+                &format!("listen = \"127.0.0.1:8080\"\n\n[server.tls]\n{tls}\n"),
+            )
+        };
+        let ok = with("listen = \"127.0.0.1:8443\"\ncert_file = \"c.pem\"\nkey_file = \"k.pem\"");
+        let cfg = Config::from_toml(&ok).unwrap();
+        let tls = cfg.server.tls.unwrap();
+        assert_eq!(tls.listen, "127.0.0.1:8443");
+        assert!(tls.http2, "HTTP/2 is on unless turned off");
+        assert!(!tls.http3, "HTTP/3 is off unless turned on");
+        let h3 = |engine: &str| {
+            with("listen = \"127.0.0.1:8443\"\ncert_file = \"c\"\nkey_file = \"k\"\nhttp3 = true")
+                .replace(
+                    "[server.tls]",
+                    &format!("engine = \"{engine}\"\n\n[server.tls]"),
+                )
+        };
+        assert!(Config::from_toml(&h3("core")).is_ok());
+        let e = Config::from_toml(&h3("pingora")).unwrap_err();
+        assert!(e.0.contains("needs the core engine"), "{e}");
+        for (tls, want) in [
+            (
+                "listen = \"8443\"\ncert_file = \"c\"\nkey_file = \"k\"",
+                "not ip:port",
+            ),
+            (
+                "listen = \"127.0.0.1:8080\"\ncert_file = \"c\"\nkey_file = \"k\"",
+                "must differ",
+            ),
+            (
+                "listen = \"127.0.0.1:8443\"\ncert_file = \"\"\nkey_file = \"k\"",
+                "cert_file and key_file",
+            ),
+        ] {
+            let e = Config::from_toml(&with(tls)).unwrap_err();
+            assert!(e.0.contains(want), "{e}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_upstream() {
+        let text = base().replace("upstream = \"users\"\nauth", "upstream = \"nope\"\nauth");
+        let e = Config::from_toml(&text).unwrap_err();
+        assert!(e.0.contains("unknown upstream"), "{e}");
+    }
+
+    #[test]
+    fn rejects_plain_key_instead_of_hash() {
+        let text = base().replace(HASH, "secret");
+        assert!(Config::from_toml(&text).unwrap_err().0.contains("64 hex"));
+    }
+
+    #[test]
+    fn rejects_api_key_route_without_keys() {
+        let text = base().split("[[api_key]]").next().unwrap().to_string();
+        assert!(
+            Config::from_toml(&text)
+                .unwrap_err()
+                .0
+                .contains("no [[api_key]]")
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let text = base().replace("[server]", "[server]\nlisten_port = 1");
+        assert!(Config::from_toml(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_targets_and_limits() {
+        let t = base().replace("127.0.0.1:3000", "localhost");
+        assert!(Config::from_toml(&t).unwrap_err().0.contains("host:port"));
+        let t = base().replace("burst = 10", "burst = 0");
+        assert!(Config::from_toml(&t).unwrap_err().0.contains("burst"));
+    }
+
+    #[test]
+    fn shutdown_settings_have_short_defaults() {
+        let cfg = Config::from_toml(&base()).unwrap();
+        assert_eq!(cfg.server.grace_period_secs, 0);
+        assert_eq!(cfg.server.shutdown_timeout_secs, 5);
+        assert!(cfg.server.access_log);
+        assert!(cfg.server.work_stealing);
+        let t = base().replace(
+            "[server]\n",
+            "[server]\ngrace_period_secs = 3\nshutdown_timeout_secs = 20\n",
+        );
+        let cfg = Config::from_toml(&t).unwrap();
+        assert_eq!(cfg.server.grace_period_secs, 3);
+        assert_eq!(cfg.server.shutdown_timeout_secs, 20);
+        let t = base().replace("[server]\n", "[server]\ngrace_period_secs = 99999\n");
+        assert!(Config::from_toml(&t).unwrap_err().0.contains("at most"));
+    }
+
+    #[test]
+    fn round_trips_through_toml() {
+        let cfg = Config::from_toml(&base()).unwrap();
+        let again = Config::from_toml(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(cfg, again);
+    }
+
+    #[test]
+    fn admin_section_is_checked() {
+        let ok = format!(
+            "{}\n[admin]\nlisten = \"127.0.0.1:9901\"\ntoken_sha256 = \"{HASH}\"\n",
+            base()
+        );
+        assert!(Config::from_toml(&ok).unwrap().admin.is_some());
+        let remote = ok.replace("127.0.0.1:9901", "0.0.0.0:9901");
+        assert!(
+            Config::from_toml(&remote)
+                .unwrap_err()
+                .0
+                .contains("loopback")
+        );
+        let allowed = remote.replace("[admin]\n", "[admin]\nallow_remote = true\n");
+        let cfg = Config::from_toml(&allowed).unwrap();
+        assert!(cfg.admin.as_ref().unwrap().allow_remote);
+        assert_eq!(Config::from_toml(&cfg.to_toml().unwrap()).unwrap(), cfg);
+        let v6 = ok.replace("127.0.0.1:9901", "[::1]:9901");
+        assert!(Config::from_toml(&v6).is_ok());
+        let same = ok.replace("127.0.0.1:9901", "127.0.0.1:8080");
+        assert!(Config::from_toml(&same).unwrap_err().0.contains("differ"));
+        let bad = ok.replace(
+            &format!("token_sha256 = \"{HASH}\""),
+            "token_sha256 = \"x\"",
+        );
+        assert!(
+            Config::from_toml(&bad)
+                .unwrap_err()
+                .0
+                .contains("admin.token_sha256")
+        );
+    }
+
+    #[test]
+    fn names_must_be_url_safe() {
+        let t = base().replace("name = \"alice\"", "name = \"al ice\"");
+        assert!(
+            Config::from_toml(&t)
+                .unwrap_err()
+                .0
+                .contains("letters, digits")
+        );
+    }
+
+    #[test]
+    fn tls_needs_sni() {
+        let t = base().replace(
+            "targets = [\"127.0.0.1:3000\"]",
+            "targets = [\"127.0.0.1:3000\"]\ntls = true",
+        );
+        assert!(Config::from_toml(&t).unwrap_err().0.contains("sni"));
+    }
+}
