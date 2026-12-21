@@ -91,6 +91,8 @@ fn start_gateway(engine: &str, backend: u16, dead: u16) -> Gateway {
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
     let hash = dwarpal::auth::hash_key_hex(KEY);
     let admin_hash = dwarpal::auth::hash_key_hex(ADMIN_TOKEN);
+    // HTTP/3 is a core engine feature.
+    let http3 = engine == "core";
     let cfg = format!(
         r#"
 [server]
@@ -102,6 +104,7 @@ engine = "{engine}"
 listen = "127.0.0.1:{tls_port}"
 cert_file = "{data}/server.pem"
 key_file = "{data}/server.key"
+http3 = {http3}
 
 [admin]
 listen = "127.0.0.1:{admin}"
@@ -167,11 +170,12 @@ key_sha256 = "{hash}"
         _dir: TempDir(dir),
     };
 
+    // The proxy can answer before the admin listener is up, so wait for
+    // both.
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        if let Ok(r) = request(port, "GET", "/__dwarpal/health", &[])
-            && r.status == 200
-        {
+        let up = |p: u16, path: &str| request(p, "GET", path, &[]).is_ok_and(|r| r.status == 200);
+        if up(port, "/__dwarpal/health") && up(admin, "/") {
             return gw;
         }
         thread::sleep(Duration::from_millis(100));
@@ -1308,4 +1312,184 @@ fn http2(engine: &str) {
         let want = format!("get /public/many/{} http/1.1", i - 6);
         assert!(text(i).contains(&want), "{}", text(i));
     }
+}
+
+/// Sends `requests` at once over one HTTP/3 connection to the HTTPS
+/// listener's UDP port, and returns the replies in the same order.
+#[allow(clippy::type_complexity)]
+fn h3_requests(
+    port: u16,
+    requests: Vec<(
+        &'static str,
+        String,
+        Vec<(&'static str, String)>,
+        Option<Vec<u8>>,
+    )>,
+) -> Vec<H2Reply> {
+    use bytes::Buf;
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in
+            CertificateDer::pem_file_iter(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ca.pem"))
+                .unwrap()
+        {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        let addr = format!("127.0.0.1:{port}").parse().unwrap();
+        // The gateway's UDP socket may need a moment after its TCP one.
+        let mut conn = None;
+        for _ in 0..20 {
+            match endpoint.connect(addr, "localhost").unwrap().await {
+                Ok(c) => {
+                    conn = Some(c);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        let conn = conn.expect("HTTP/3 connection");
+        let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let mut pending = Vec::new();
+        for (method, path, headers, body) in requests {
+            let mut send = send.clone();
+            pending.push(tokio::spawn(async move {
+                let mut req = http::Request::builder()
+                    .method(method)
+                    .uri(format!("https://localhost:{port}{path}"));
+                for (k, v) in &headers {
+                    req = req.header(*k, v.as_str());
+                }
+                let mut stream = send.send_request(req.body(()).unwrap()).await.unwrap();
+                if let Some(body) = body {
+                    let half = body.len() / 2;
+                    stream
+                        .send_data(bytes::Bytes::copy_from_slice(&body[..half]))
+                        .await
+                        .unwrap();
+                    stream
+                        .send_data(bytes::Bytes::copy_from_slice(&body[half..]))
+                        .await
+                        .unwrap();
+                }
+                stream.finish().await.unwrap();
+                let resp = stream.recv_response().await.unwrap();
+                let mut body = Vec::new();
+                while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                    while chunk.has_remaining() {
+                        let c = chunk.chunk();
+                        body.extend_from_slice(c);
+                        let n = c.len();
+                        chunk.advance(n);
+                    }
+                }
+                H2Reply {
+                    status: resp.status().as_u16(),
+                    headers: resp.headers().clone(),
+                    body,
+                }
+            }));
+        }
+        let mut replies = Vec::new();
+        for p in pending {
+            replies.push(
+                tokio::time::timeout(Duration::from_secs(20), p)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        replies
+    })
+}
+
+#[test]
+fn http3_core() {
+    let gw = start_gateway("core", start_echo_backend(), free_port());
+    add_body_route(&gw, Duration::ZERO);
+    let big = 1024 * 1024 + 7;
+    add_route(
+        &gw,
+        "big",
+        &format!(
+            r#"{{"name":"big","targets":["127.0.0.1:{}"],"health_check_interval_secs":0}}"#,
+            start_chunked_backend(big)
+        ),
+    );
+    let get = |path: &str| ("GET", path.to_string(), Vec::new(), None);
+    let mut reqs = vec![
+        get("/public/one"),
+        (
+            "POST",
+            "/body".to_string(),
+            vec![("content-length", "10".to_string())],
+            Some(b"helloworld".to_vec()),
+        ),
+        (
+            "POST",
+            "/body".to_string(),
+            Vec::new(),
+            Some(b"chunkybody".to_vec()),
+        ),
+        get("/nowhere"),
+        get("/big"),
+    ];
+    for i in 0..20 {
+        reqs.push(get(&format!("/public/many/{i}")));
+    }
+    let r = h3_requests(gw.tls_port, reqs);
+    let text = |i: usize| String::from_utf8_lossy(&r[i].body).to_ascii_lowercase();
+    assert_eq!(r[0].status, 200);
+    assert!(text(0).contains("get /public/one http/1.1"), "{}", text(0));
+    assert!(text(0).contains("host: localhost"), "{}", text(0));
+    assert!(text(0).contains("x-forwarded-proto: https"), "{}", text(0));
+    assert!(r[0].headers.contains_key("x-request-id"));
+    assert_eq!(r[1].body, b"helloworld");
+    // Pieces arrive as they came, so check the body, not the chunk sizes.
+    let up = String::from_utf8_lossy(&r[2].body).to_string();
+    assert!(up.ends_with("0\r\n\r\n"), "{up}");
+    let mut decoded = String::new();
+    let mut rest = up.as_str();
+    while let Some((size, after)) = rest.split_once("\r\n") {
+        let n = usize::from_str_radix(size, 16).unwrap();
+        if n == 0 {
+            break;
+        }
+        decoded.push_str(&after[..n]);
+        rest = &after[n + 2..];
+    }
+    assert_eq!(decoded, "chunkybody");
+    assert_eq!(r[3].status, 404);
+    assert_eq!(r[4].body.len(), big);
+    for (i, reply) in r.iter().enumerate().skip(5) {
+        assert_eq!(reply.status, 200);
+        let want = format!("get /public/many/{} http/1.1", i - 5);
+        assert!(text(i).contains(&want), "{}", text(i));
+    }
+
+    // HTTPS responses tell clients where HTTP/3 is.
+    let (_, r) = h2_requests(gw.tls_port, vec![get("/public/alt")]);
+    let alt = r[0].headers.get("alt-svc").unwrap().to_str().unwrap();
+    assert_eq!(alt, format!("h3=\":{}\"; ma=86400", gw.tls_port));
 }

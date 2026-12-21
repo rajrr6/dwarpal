@@ -5,11 +5,13 @@ listen = "0.0.0.0:8081"
 threads = 2
 access_log = false
 
-# HTTPS for bench/run.sh with SCHEME=https, with the test certificate.
+# HTTPS, HTTP/2 and HTTP/3 for bench/run.sh with SCHEME=https, h2 or h3,
+# with the test certificate.
 [server.tls]
 listen = "0.0.0.0:8443"
 cert_file = "/certs/server.pem"
 key_file = "/certs/server.key"
+http3 = true
 
 [[upstream]]
 name = "backend"
