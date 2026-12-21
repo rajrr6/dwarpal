@@ -154,6 +154,37 @@ Security notes:
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9901/api/stats
 ```
 
+## WebAssembly plugins
+
+`[[plugin]]` loads a `.wasm` module that can look at each request and
+response head and change it: set or remove headers, rewrite the path, or
+answer the request itself (a body of up to 64 KiB). The host is in
+`src/plugins.rs`; the engines' hooks into it are being added.
+
+```toml
+[[plugin]]
+name = "security-headers"
+file = "plugins/security-headers.wasm"
+routes = ["orders"]     # default: every route
+fail_open = false       # default: a failing plugin answers 500
+fuel = 10000000         # work allowed per call
+max_memory_mb = 16      # memory allowed per call
+```
+
+- Plugins import nothing, so they cannot reach files, the network or the
+  clock. Each call runs in a fresh instance, so no state carries over
+  between requests.
+- A call that traps, runs out of fuel or memory, or returns an action that
+  is not valid fails closed with 500 unless `fail_open = true`.
+- Plugins may not touch framing or connection headers (`content-length`,
+  `transfer-encoding`, `host`, …), and a path they set must be a plain,
+  canonical path.
+- On a request, plugins run in config order and one that answers stops the
+  rest; on a response they run in reverse order.
+- The ABI is described at the top of `src/plugins.rs`;
+  [`examples/plugins/security-headers.wat`](examples/plugins/security-headers.wat)
+  is a complete plugin.
+
 ## Configuration
 
 Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.toml).
@@ -179,6 +210,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
 | `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |
 | | `server_certificate` | `true` to use `[server.tls]`'s certificate (files or ACME) instead |
+| `[[plugin]]` | `name`, `file`, `routes` | a WebAssembly plugin, run on these routes (default: all) |
+| | `fail_open`, `fuel`, `max_memory_mb` | what to do when it fails (default: answer 500), and its work and memory limits per call (default 10,000,000 and 16 MiB) |
 | `[metrics]` | `listen` | address for `GET /metrics` in Prometheus's text format (optional, no token); must be loopback |
 | | `allow_remote` | allow a non-loopback metrics address, for a private network (default `false`) |
 | `[metrics.tls]` | `cert_file`, `key_file`, `server_certificate` | serve metrics over HTTPS, as for `[admin.tls]`; it adds no token, so a non-loopback address still needs `allow_remote` |

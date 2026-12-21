@@ -10,6 +10,7 @@
 
 use crate::auth::KeyStore;
 use crate::config::{Config, ConfigError};
+use crate::plugins::Plugins;
 use crate::ratelimit::RateLimiter;
 use crate::router::Router;
 use crate::stats::Stats;
@@ -34,6 +35,9 @@ pub struct Runtime {
     pub router: Router,
     pub keys: KeyStore,
     pub balancers: HashMap<String, Arc<LoadBalancer<RoundRobin>>>,
+    /// WebAssembly plugins, compiled from their files when this runtime
+    /// was built.
+    pub plugins: Plugins,
 }
 
 impl fmt::Debug for Runtime {
@@ -74,7 +78,13 @@ impl Runtime {
                 None => {
                     let mut lb = LoadBalancer::<RoundRobin>::try_from_iter(
                         u.targets.iter().map(String::as_str),
-                    )?;
+                    )
+                    .map_err(|e| {
+                        std::io::Error::new(
+                            e.kind(),
+                            format!("cannot resolve upstream '{}' targets: {e}", u.name),
+                        )
+                    })?;
                     if u.health_check_interval_secs > 0 {
                         lb.set_health_check(TcpHealthCheck::new());
                     }
@@ -87,7 +97,9 @@ impl Runtime {
             };
             balancers.insert(u.name.clone(), lb);
         }
+        let plugins = Plugins::load(&cfg.plugins).map_err(std::io::Error::other)?;
         let rt = Runtime {
+            plugins,
             router: Router::new(&cfg.routes),
             keys: KeyStore::new(&cfg.api_keys),
             balancers,
@@ -317,7 +329,7 @@ impl Shared {
             tokio::task::spawn_blocking(move || Runtime::build_reusing(cfg, Some(&old)))
                 .await
                 .map_err(|e| ApplyError::Io(format!("build failed: {e}")))?
-                .map_err(|e| ApplyError::Io(format!("cannot resolve upstream targets: {e}")))?;
+                .map_err(|e| ApplyError::Io(format!("cannot build the new config: {e}")))?;
         // Check new upstreams before going live, so a dead target is skipped
         // from the first request. Unchanged upstreams keep their health.
         check_now(fresh).await;
