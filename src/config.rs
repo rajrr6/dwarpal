@@ -576,7 +576,27 @@ impl Config {
                     r.name
                 ));
             }
-            if r.path_prefix.starts_with(&self.server.health_path) {
+            if let Some(problem) = crate::router::path_problem(&r.path_prefix) {
+                return err(format!(
+                    "route '{}' path_prefix can never match: {problem}",
+                    r.name
+                ));
+            }
+            // Prefixes match whatever the case, so /Api and /api would both
+            // claim the same requests and which one wins would be unclear.
+            if let Some(other) = self.routes.iter().find(|o| {
+                o.path_prefix != r.path_prefix && o.path_prefix.eq_ignore_ascii_case(&r.path_prefix)
+            }) {
+                return err(format!(
+                    "routes '{}' and '{}' have prefixes that differ only by case \
+                     ('{}' and '{}'); prefixes match whatever the case, so use one spelling",
+                    other.name, r.name, other.path_prefix, r.path_prefix
+                ));
+            }
+            if r.path_prefix
+                .get(..self.server.health_path.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&self.server.health_path))
+            {
                 return err(format!("route '{}' overlaps server.health_path", r.name));
             }
             if self.upstream(&r.upstream).is_none() {
@@ -708,6 +728,27 @@ key_sha256 = "{HASH}"
         assert_eq!(cfg.routes[0].auth, AuthMode::ApiKey);
         assert_eq!(cfg.server.api_key_header, "x-api-key");
         assert_eq!(cfg.upstreams[0].health_check_interval_secs, 5);
+    }
+
+    #[test]
+    fn route_prefixes_must_be_canonical_and_unique_by_case() {
+        let with_route = |prefix: &str| {
+            format!(
+                "{}\n[[route]]\nname = \"other\"\npath_prefix = \"{prefix}\"\nupstream = \"users\"\n",
+                base()
+            )
+        };
+        // The same spelling twice is fine: hosts or methods can tell them apart.
+        assert!(Config::from_toml(&with_route("/users")).is_ok());
+        assert!(Config::from_toml(&with_route("/orders")).is_ok());
+        let e = Config::from_toml(&with_route("/Users")).unwrap_err();
+        assert!(e.0.contains("differ only by case"), "{e}");
+        for bad in ["/a/../users", "/a//b", "/a;b", "/%75sers"] {
+            let e = Config::from_toml(&with_route(bad)).unwrap_err();
+            assert!(e.0.contains("can never match"), "{bad}: {e}");
+        }
+        let e = Config::from_toml(&with_route("/__DWARPAL/Health")).unwrap_err();
+        assert!(e.0.contains("overlaps server.health_path"), "{e}");
     }
 
     #[test]
