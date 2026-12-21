@@ -48,32 +48,52 @@ impl Runtime {
     /// Builds a runtime from a validated config. Resolves upstream host
     /// names, so it can fail on DNS.
     pub fn build(cfg: Config) -> std::io::Result<Runtime> {
+        Runtime::build_reusing(cfg, None).map(|(rt, _)| rt)
+    }
+
+    /// Builds a runtime, reusing `previous`'s load balancer for every
+    /// upstream whose config is unchanged: it keeps its health state and
+    /// needs no DNS lookup or new check. Returns the runtime and the load
+    /// balancers that are new and have health checks turned on.
+    ///
+    /// Name lookups block, so call this off the async threads.
+    pub fn build_reusing(
+        cfg: Config,
+        previous: Option<&Runtime>,
+    ) -> std::io::Result<(Runtime, Vec<Arc<LoadBalancer<RoundRobin>>>)> {
         let mut balancers = HashMap::new();
+        let mut fresh = Vec::new();
         for u in &cfg.upstreams {
-            let mut lb =
-                LoadBalancer::<RoundRobin>::try_from_iter(u.targets.iter().map(String::as_str))?;
-            if u.health_check_interval_secs > 0 {
-                lb.set_health_check(TcpHealthCheck::new());
-            }
-            balancers.insert(u.name.clone(), Arc::new(lb));
+            let reused = previous.and_then(|p| {
+                (p.cfg.upstream(&u.name) == Some(u))
+                    .then(|| p.balancers.get(&u.name).cloned())
+                    .flatten()
+            });
+            let lb = match reused {
+                Some(lb) => lb,
+                None => {
+                    let mut lb = LoadBalancer::<RoundRobin>::try_from_iter(
+                        u.targets.iter().map(String::as_str),
+                    )?;
+                    if u.health_check_interval_secs > 0 {
+                        lb.set_health_check(TcpHealthCheck::new());
+                    }
+                    let lb = Arc::new(lb);
+                    if u.health_check_interval_secs > 0 {
+                        fresh.push(Arc::clone(&lb));
+                    }
+                    lb
+                }
+            };
+            balancers.insert(u.name.clone(), lb);
         }
-        Ok(Runtime {
+        let rt = Runtime {
             router: Router::new(&cfg.routes),
             keys: KeyStore::new(&cfg.api_keys),
             balancers,
             cfg,
-        })
-    }
-
-    /// Runs one health check on every upstream that has checks turned on.
-    pub async fn check_health(&self) {
-        for u in &self.cfg.upstreams {
-            if u.health_check_interval_secs > 0
-                && let Some(lb) = self.balancers.get(&u.name)
-            {
-                lb.backends().run_health_check(true).await;
-            }
-        }
+        };
+        Ok((rt, fresh))
     }
 
     /// Target health per upstream, for the dashboard.
@@ -128,14 +148,18 @@ pub enum ApplyError {
     NeedsRestart(String),
     /// Reading, writing or resolving failed.
     Io(String),
+    /// The config file was edited since the gateway last read or wrote it;
+    /// saving would overwrite those edits.
+    FileChanged(String),
 }
 
 impl fmt::Display for ApplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ApplyError::Invalid(m) | ApplyError::NeedsRestart(m) | ApplyError::Io(m) => {
-                f.write_str(m)
-            }
+            ApplyError::Invalid(m)
+            | ApplyError::NeedsRestart(m)
+            | ApplyError::Io(m)
+            | ApplyError::FileChanged(m) => f.write_str(m),
         }
     }
 }
@@ -144,6 +168,29 @@ impl From<ConfigError> for ApplyError {
     fn from(e: ConfigError) -> Self {
         ApplyError::Invalid(e.0)
     }
+}
+
+/// Longest wait for the first health check of new upstreams before a change
+/// goes live anyway; targets not yet checked count as healthy.
+const FIRST_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs one health check on each load balancer, all at once.
+async fn check_now(lbs: Vec<Arc<LoadBalancer<RoundRobin>>>) {
+    if lbs.is_empty() {
+        return;
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for lb in lbs {
+        set.spawn(async move { lb.backends().run_health_check(true).await });
+    }
+    let all = async { while set.join_next().await.is_some() {} };
+    // On a timeout the set is dropped, which cancels the checks still going.
+    let _ = tokio::time::timeout(FIRST_CHECK_TIMEOUT, all).await;
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
 }
 
 /// State shared by the proxy, the admin API and the health checker.
@@ -155,16 +202,25 @@ pub struct Shared {
     pub config_path: Option<PathBuf>,
     /// One config change at a time, so no change is lost.
     write_lock: tokio::sync::Mutex<()>,
+    /// SHA-256 of the config file as the gateway last read or wrote it, so
+    /// an admin change never overwrites edits made to the file by hand.
+    /// `None` when there is no file or it could not be read.
+    file_hash: std::sync::Mutex<Option<[u8; 32]>>,
 }
 
 impl Shared {
     pub fn new(runtime: Runtime, config_path: Option<PathBuf>) -> Shared {
+        let file_hash = config_path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| sha256(&b));
         Shared {
             runtime: ArcSwap::from_pointee(runtime),
             limiter: RateLimiter::new(MAX_BUCKETS),
             stats: Stats::new(),
             config_path,
             write_lock: tokio::sync::Mutex::new(()),
+            file_hash: std::sync::Mutex::new(file_hash),
         }
     }
 
@@ -172,17 +228,45 @@ impl Shared {
         self.runtime.load_full()
     }
 
+    fn known_hash(&self) -> Option<[u8; 32]> {
+        *self.file_hash.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_known_hash(&self, h: Option<[u8; 32]>) {
+        *self.file_hash.lock().unwrap_or_else(|e| e.into_inner()) = h;
+    }
+
     /// Applies `change` to a copy of the current config. The result must
     /// validate, keep the same listen addresses and build; then it is saved
     /// to the config file and swapped in. On any error nothing changes.
+    ///
+    /// If the file was edited since the gateway last read or wrote it, the
+    /// change is refused, so those edits are not lost: reload them first.
     pub async fn apply<F>(&self, change: F) -> Result<Arc<Runtime>, ApplyError>
     where
         F: FnOnce(&mut Config) -> Result<(), ApplyError>,
     {
         let _guard = self.write_lock.lock().await;
+        if let Some(path) = &self.config_path {
+            let on_disk = std::fs::read(path).ok().map(|b| sha256(&b));
+            if on_disk.is_none() || on_disk != self.known_hash() {
+                return Err(ApplyError::FileChanged(format!(
+                    "{} was changed or removed outside the dashboard since it was \
+                     last loaded; reload it first so those edits are not overwritten",
+                    path.display()
+                )));
+            }
+        }
         let mut cfg = self.current().cfg.clone();
         change(&mut cfg)?;
-        self.install(cfg, true).await
+        let rt = self.prepare(cfg).await?;
+        if let Some(path) = &self.config_path {
+            let text = rt.cfg.to_toml()?;
+            write_atomically(path, &text)
+                .map_err(|e| ApplyError::Io(format!("cannot save {}: {e}", path.display())))?;
+            self.set_known_hash(Some(sha256(text.as_bytes())));
+        }
+        Ok(self.go_live(rt))
     }
 
     /// Re-reads the config file and applies it.
@@ -191,11 +275,18 @@ impl Shared {
         let path = self.config_path.as_ref().ok_or_else(|| {
             ApplyError::Io("the gateway was started without a config file".into())
         })?;
-        let cfg = Config::from_file(path).map_err(|e| ApplyError::Invalid(e.0))?;
-        self.install(cfg, false).await
+        let bytes = std::fs::read(path)
+            .map_err(|e| ApplyError::Io(format!("cannot read {}: {e}", path.display())))?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| ApplyError::Invalid(format!("{} is not UTF-8", path.display())))?;
+        let cfg = Config::from_toml(text).map_err(|e| ApplyError::Invalid(e.0))?;
+        let rt = self.prepare(cfg).await?;
+        self.set_known_hash(Some(sha256(&bytes)));
+        Ok(self.go_live(rt))
     }
 
-    async fn install(&self, cfg: Config, persist: bool) -> Result<Arc<Runtime>, ApplyError> {
+    /// Checks and builds a new runtime without making it live.
+    async fn prepare(&self, cfg: Config) -> Result<Runtime, ApplyError> {
         cfg.validate()?;
         let old = self.current();
         if cfg.server.listen != old.cfg.server.listen
@@ -205,29 +296,79 @@ impl Shared {
                 "listen addresses changed; restart the gateway to apply them".into(),
             ));
         }
-        let rt = Runtime::build(cfg)
-            .map_err(|e| ApplyError::Io(format!("cannot resolve upstream targets: {e}")))?;
-        // Check health before going live, so a dead target is skipped from
-        // the first request.
-        rt.check_health().await;
-        if persist && let Some(path) = &self.config_path {
-            write_atomically(path, &rt.cfg.to_toml()?)
-                .map_err(|e| ApplyError::Io(format!("cannot save {}: {e}", path.display())))?;
-        }
+        // Name lookups block, so they run on a blocking thread.
+        let (rt, fresh) =
+            tokio::task::spawn_blocking(move || Runtime::build_reusing(cfg, Some(&old)))
+                .await
+                .map_err(|e| ApplyError::Io(format!("build failed: {e}")))?
+                .map_err(|e| ApplyError::Io(format!("cannot resolve upstream targets: {e}")))?;
+        // Check new upstreams before going live, so a dead target is skipped
+        // from the first request. Unchanged upstreams keep their health.
+        check_now(fresh).await;
+        Ok(rt)
+    }
+
+    fn go_live(&self, rt: Runtime) -> Arc<Runtime> {
         let rt = Arc::new(rt);
         self.runtime.store(Arc::clone(&rt));
-        Ok(rt)
+        rt
     }
 }
 
 /// Writes a sibling temp file, then renames it over the target, so a crash
 /// never leaves a half-written config.
+///
+/// The config holds the admin token hash and key hashes, so the new file
+/// keeps the old file's permissions (owner-only, 0600, for a new file), and
+/// a symlinked config is written through to its real file instead of being
+/// replaced by a plain one. The data and the rename are flushed to disk.
 fn write_atomically(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let path = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let old_perms = std::fs::metadata(&path).ok().map(|m| m.permissions());
+
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    // A stale temp file (or something planted at its name) is never reused.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        if let Some(p) = old_perms {
+            f.set_permissions(p)?;
+        }
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            // Flush the rename itself; not every platform can open a directory.
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Background service that runs each upstream's health check on its own
@@ -330,6 +471,110 @@ upstream = "u"
             .unwrap_err();
         assert!(matches!(e, ApplyError::NeedsRestart(_)));
         assert_eq!(shared.current().cfg.routes[0].upstream, "u");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let real = temp_path("perms");
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = temp_path("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        write_atomically(&link, "new").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let mut tmp = real.as_os_str().to_owned();
+        tmp.push(".tmp");
+        assert!(!PathBuf::from(tmp).exists());
+
+        // A new file is owner-only.
+        let fresh = temp_path("fresh");
+        write_atomically(&fresh, "x").unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        for p in [&real, &link, &fresh] {
+            std::fs::remove_file(p).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn hand_edits_are_never_overwritten() {
+        let path = temp_path("edited");
+        let c = cfg("127.0.0.1:1", "/a");
+        std::fs::write(&path, c.to_toml().unwrap()).unwrap();
+        let shared = Shared::new(Runtime::build(c).unwrap(), Some(path.clone()));
+
+        // Someone edits the file by hand, then an admin change comes in.
+        let edited = cfg("127.0.0.1:1", "/edited").to_toml().unwrap();
+        std::fs::write(&path, &edited).unwrap();
+        let e = shared
+            .apply(|c| {
+                c.routes[0].path_prefix = "/admin".into();
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ApplyError::FileChanged(_)), "{e:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert_eq!(shared.current().cfg.routes[0].path_prefix, "/a");
+
+        // After a reload the edit is live and admin changes work again,
+        // including one after another.
+        shared.reload_from_file().await.unwrap();
+        assert_eq!(shared.current().cfg.routes[0].path_prefix, "/edited");
+        for prefix in ["/admin", "/admin2"] {
+            shared
+                .apply(|c| {
+                    c.routes[0].path_prefix = prefix.into();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let saved = Config::from_file(&path).unwrap();
+        assert_eq!(saved.routes[0].path_prefix, "/admin2");
+
+        // A deleted file is a change too.
+        std::fs::remove_file(&path).unwrap();
+        let e = shared.apply(|_| Ok(())).await.unwrap_err();
+        assert!(matches!(e, ApplyError::FileChanged(_)), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn unchanged_upstreams_keep_their_balancer() {
+        let mut c = cfg("127.0.0.1:1", "/a");
+        let mut second = c.upstreams[0].clone();
+        second.name = "w".into();
+        second.health_check_interval_secs = 5;
+        c.upstreams.push(second);
+        let shared = Shared::new(Runtime::build(c).unwrap(), None);
+        let before = shared.current();
+
+        let after = shared
+            .apply(|c| {
+                c.upstreams[1].targets = vec!["127.0.0.1:10".into()];
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&before.balancers["u"], &after.balancers["u"]));
+        assert!(!Arc::ptr_eq(&before.balancers["w"], &after.balancers["w"]));
+
+        let (_, fresh) = Runtime::build_reusing(after.cfg.clone(), Some(&after)).unwrap();
+        assert!(fresh.is_empty(), "nothing changed, nothing to check");
     }
 
     #[tokio::test]

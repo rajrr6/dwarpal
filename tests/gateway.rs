@@ -402,7 +402,48 @@ fn admin_api_changes_the_gateway_live() {
         .unwrap()
         .replace("path_prefix = \"/v2\"", "path_prefix = \"/v3\"");
     std::fs::write(&gw.config, text).unwrap();
+    // Before the reload, an admin change is refused rather than overwrite
+    // the hand edit.
+    let r = request(a, "DELETE", "/api/routes/v2", &h).unwrap();
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body.contains("config_file_changed"), "{}", r.body);
+    assert!(std::fs::read_to_string(&gw.config).unwrap().contains("/v3"));
     assert_eq!(request(a, "POST", "/api/reload", &h).unwrap().status, 200);
     assert_eq!(request(p, "GET", "/v3/x", &[]).unwrap().status, 200);
     assert_eq!(request(p, "GET", "/v2/x", &[]).unwrap().status, 404);
+    assert_eq!(
+        request(a, "DELETE", "/api/routes/v2", &h).unwrap().status,
+        200
+    );
+
+    // Without a token the API answers before reading a body: a client that
+    // announces a large body and never sends it gets its 401 at once.
+    let mut s = TcpStream::connect(("127.0.0.1", a)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(b"PUT /api/routes/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 900000\r\n\r\n")
+        .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 401"), "{text}");
+}
+
+#[test]
+fn new_key_prints_a_key_and_its_hash() {
+    let out = Command::new(env!("CARGO_BIN_EXE_dwarpal"))
+        .arg("new-key")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let key = field("key:");
+    assert!(key.starts_with("dwp_") && key.len() == 68, "{key}");
+    assert_eq!(field("sha256:"), dwarpal::auth::hash_key_hex(&key));
 }
