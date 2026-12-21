@@ -124,11 +124,22 @@ connection on. The proxy's certificate is loaded once, and
   It starts from the cached certificate, or a self-signed placeholder until
   the first one is issued, and renews once a third of the lifetime is left
   (30 days for Let's Encrypt's 90-day certificates), retrying with backoff
-  from 30 seconds to 30 minutes. Challenges are HTTP-01: both engines
-  answer `/.well-known/acme-challenge/` on the plain listener, which the
-  certificate authority reaches on port 80. `tests/acme/pebble.sh` checks
-  the whole flow against Pebble, Let's Encrypt's test server, in CI, on
-  each engine.
+  from 30 seconds to 30 minutes. Three challenges:
+  - **HTTP-01** (default): both engines answer
+    `/.well-known/acme-challenge/` on the plain listener, which the
+    certificate authority reaches on port 80.
+  - **TLS-ALPN-01** (core engine): the HTTPS listener also offers ALPN
+    `acme-tls/1`; a handshake that asks for it gets a self-signed
+    certificate carrying the key authorization's digest (RFC 8737) and is
+    then closed. Pingora's listener cannot offer that ALPN, so the config
+    refuses it there.
+  - **DNS-01**, the only one that can get wildcards: `src/dns.rs` adds
+    `_acme-challenge` TXT records through Cloudflare's API or the
+    operator's own program, waits `propagation_secs`, and removes them
+    when the order ends, however it ends. `tests/acme/pebble.sh` checks
+  the whole flow against Pebble, Let's Encrypt's test server, in CI, for
+  each challenge (DNS-01 with a wildcard, through Pebble's test DNS
+  server) and each engine.
 
 ### Metrics
 
@@ -197,6 +208,25 @@ Config holds `key_sha256`, never a plain key. On each request the presented
 key is hashed and compared to every stored hash with a constant-time compare,
 so timing does not reveal which key, if any, matched. API keys are long random
 secrets, so a fast hash is the right tool; passwords would need a slow one.
+
+JWTs (`src/jwt.rs`) are checked with `ring`, without a JWT library. The
+issuer is picked by the token's `iss`, and the algorithm must match the
+issuer's key: a JWKS key's own `alg` and type, or HMAC only for an issuer
+configured with a shared secret, and never from a JWKS. That rules out
+`alg: none` and the HMAC-with-a-public-key trick. A `crit` header, a missing
+`exp`, or a `sub` that could not be passed on safely in a header is refused.
+JWKS URLs are fetched by a background thread (every 10 minutes, every 30
+seconds after a failure) and shared across config reloads.
+
+Mutual TLS pins each client by the SHA-256 of its leaf certificate, after
+rustls has checked the chain against `client_auth.ca_file`. The core engine
+takes the fingerprint from the TLS session (and from QUIC's peer identity
+for HTTP/3); the Pingora engine from its TLS digest, which is the same
+SHA-256. A CA alone admits no one: every client must also be listed.
+
+Signed upstream requests (`src/signing.rs`) are an HMAC over the parts of
+the request the gateway decided or wrote: method, target as sent, host,
+request id and consumer. A client's own `x-dwarpal-signature` is dropped.
 
 ### Rate limiting
 

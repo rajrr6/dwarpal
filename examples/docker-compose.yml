@@ -1,0 +1,56 @@
+# Copyright 2026 The Dwarpal Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Dwarpal in front of a sample service, with the admin dashboard, Prometheus
+# and Jaeger. See docs/QUICKSTART.md.
+#
+#   docker compose -f examples/docker-compose.yml up --build
+#
+# Every port is published on 127.0.0.1 only.
+
+services:
+  dwarpal:
+    build: ..
+    image: dwarpal:quickstart
+    ports:
+      - "127.0.0.1:8080:8080"   # gateway
+      - "127.0.0.1:9901:9901"   # admin dashboard
+    volumes:
+      - config:/etc/dwarpal
+    depends_on:
+      config:
+        condition: service_completed_successfully
+      whoami:
+        condition: service_started
+      jaeger:
+        condition: service_started
+
+  # Copies quickstart/gateway.toml into a volume the gateway can write, so
+  # changes made in the dashboard are saved. It copies only once: after
+  # editing quickstart/gateway.toml, start over with `down -v`.
+  config:
+    image: dwarpal:quickstart
+    user: root
+    entrypoint: ["sh", "-c", "test -f /etc/dwarpal/gateway.toml || cp /seed/gateway.toml /etc/dwarpal/; chown -R 10001 /etc/dwarpal"]
+    volumes:
+      - config:/etc/dwarpal
+      - ./quickstart/gateway.toml:/seed/gateway.toml:ro
+
+  # The sample service: answers with the request it got.
+  whoami:
+    image: traefik/whoami:v1.11
+
+  prometheus:
+    image: prom/prometheus:v3.7.3
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./quickstart/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  jaeger:
+    image: jaegertracing/jaeger:2.11.0
+    ports:
+      - "127.0.0.1:16686:16686" # UI
+
+volumes:
+  config:

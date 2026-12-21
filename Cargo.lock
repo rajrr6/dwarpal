@@ -679,6 +679,7 @@ version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "dashmap 6.2.1",
  "env_logger",
@@ -695,6 +696,7 @@ dependencies = [
  "pingora",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-native-certs 0.7.3",
  "serde",

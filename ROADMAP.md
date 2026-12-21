@@ -35,8 +35,12 @@ and to prove each claim with numbers anyone can reproduce.
   of certificate files.
 - **v0.13:** OpenTelemetry tracing: W3C trace context in and
   out, one span per request, OTLP/HTTP export, on both engines.
-- **v0.14 (this round):** HTTPS for the admin and metrics listeners, and
+- **v0.14:** HTTPS for the admin and metrics listeners, and
   automatic certificates and certificate reload on the Pingora engine.
+- **v0.15:** TLS-ALPN-01 and DNS-01 challenges, and wildcard
+  certificates through Cloudflare or any DNS service with a script.
+- **v0.16 (this round):** JWT bearer tokens, mutual TLS with pinned client
+  certificates, and signed requests to upstreams.
 
 ## Where Dwarpal can win
 
@@ -67,11 +71,13 @@ and to prove each claim with numbers anyone can reproduce.
    dedicated hardware with 8 or more cores and a faster upstream, with
    several runs, before any claim of beating NGINX.
 2. OpenTelemetry tracing (in since v0.13, with Prometheus metrics since v0.11).
-3. TLS-ALPN-01 and DNS challenges (for wildcards). TLS for the admin and
-   metrics listeners and certificates on the Pingora engine are in (v0.14).
+3. Certificates: in. TLS for the admin and metrics listeners and
+   certificates on the Pingora engine since v0.14; TLS-ALPN-01, DNS-01
+   and wildcards since v0.15. Next: more DNS providers built in.
 4. WebAssembly plugins.
 5. AI-aware limits and LLM routing.
-6. mTLS, request signing, JWT; fuzzing and security review.
+6. mTLS, request signing and JWT (in since v0.16); fuzzing and security
+   review.
 7. Developer portal.
 
 NGINX is a trademark of F5, Inc. Kong is a trademark of Kong Inc. Dwarpal is

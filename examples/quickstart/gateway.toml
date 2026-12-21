@@ -1,0 +1,51 @@
+# Config for the quick start (docs/QUICKSTART.md), used by
+# examples/docker-compose.yml. The admin token and the API key below are
+# public demo values: change both before you use this anywhere else.
+
+[server]
+listen = "0.0.0.0:8080"
+
+# Admin API and dashboard. Token: demo-admin-token
+# Make your own with `docker compose run --rm dwarpal new-key`.
+# allow_remote is needed because the gateway runs in a container; the
+# compose file publishes this port on 127.0.0.1 only.
+[admin]
+listen = "0.0.0.0:9901"
+token_sha256 = "91c16f0d6cc1bec3c3603972182a07c66ff4fa71618a975e963d6dbe42b6dd37"
+allow_remote = true
+
+# Prometheus scrapes this over the compose network.
+[metrics]
+listen = "0.0.0.0:9464"
+allow_remote = true
+
+# One span per request, sent to Jaeger.
+[tracing]
+endpoint = "http://jaeger:4318/v1/traces"
+service_name = "dwarpal"
+
+[[upstream]]
+name = "whoami"
+targets = ["whoami:80"]
+
+# Open to everyone, limited per client IP.
+[[route]]
+name = "public"
+path_prefix = "/public"
+upstream = "whoami"
+strip_prefix = true
+rate_limit = { requests_per_second = 5, burst = 10 }
+
+# Needs an API key. The key never reaches the service; it gets the
+# consumer's name in x-consumer-name instead.
+[[route]]
+name = "private"
+path_prefix = "/private"
+upstream = "whoami"
+strip_prefix = true
+auth = "api_key"
+
+# Key: demo-key
+[[api_key]]
+name = "demo-app"
+key_sha256 = "c48a01f49fd0f2cc404bc3cbbc80e91457a3d41bb429a695243de4c61794155c"

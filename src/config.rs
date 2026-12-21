@@ -23,6 +23,9 @@ pub struct Config {
     /// OpenTelemetry tracing. Off when this section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracing: Option<TracingConfig>,
+    /// Token limits and provider routing for LLM APIs. Off when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm: Option<LlmConfig>,
     #[serde(default, rename = "upstream")]
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default, rename = "route")]
@@ -32,6 +35,10 @@ pub struct Config {
     pub plugins: Vec<PluginConfig>,
     #[serde(default, rename = "api_key")]
     pub api_keys: Vec<ApiKeyConfig>,
+    #[serde(default, rename = "jwt_issuer", skip_serializing_if = "Vec::is_empty")]
+    pub jwt_issuers: Vec<JwtIssuerConfig>,
+    #[serde(default, rename = "client_cert", skip_serializing_if = "Vec::is_empty")]
+    pub client_certs: Vec<ClientCertConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -102,6 +109,39 @@ pub struct ServerTls {
     /// Get the certificate over ACME instead of from files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acme: Option<AcmeConfig>,
+    /// Ask clients for a certificate (mutual TLS), for routes with
+    /// `auth = "mtls"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_auth: Option<ClientAuthConfig>,
+}
+
+/// Client certificates on the HTTPS listener.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientAuthConfig {
+    /// PEM file of the certificate authorities whose client certificates
+    /// are accepted.
+    pub ca_file: String,
+    /// Refuse the TLS handshake without a client certificate. Off by
+    /// default: the handshake asks for one, and only `mtls` routes need it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
+}
+
+/// A client known by its certificate, for routes with `auth = "mtls"`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCertConfig {
+    /// Consumer name, used in logs, limits and the consumer header.
+    pub name: String,
+    /// Hex SHA-256 of the client's leaf certificate (DER), as
+    /// `openssl x509 -in client.pem -outform der | sha256sum` prints it.
+    pub cert_sha256: String,
+    /// Routes this client may call. Empty means every `mtls` route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
 }
 
 /// The default ACME directory: Let's Encrypt's production service.
@@ -138,6 +178,102 @@ pub struct AcmeConfig {
     /// for a private certificate authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<String>,
+    /// How to prove control of the names: `http-01` (default; the plain
+    /// listener on port 80), `tls-alpn-01` (the HTTPS listener on port
+    /// 443, core engine) or `dns-01` (a TXT record, needed for wildcards).
+    #[serde(default, skip_serializing_if = "AcmeChallenge::is_default")]
+    pub challenge: AcmeChallenge,
+    /// The DNS provider for `dns-01`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+pub enum AcmeChallenge {
+    #[default]
+    #[serde(rename = "http-01")]
+    Http01,
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn01,
+    #[serde(rename = "dns-01")]
+    Dns01,
+}
+
+impl AcmeChallenge {
+    fn is_default(&self) -> bool {
+        *self == AcmeChallenge::Http01
+    }
+}
+
+/// Where `dns-01` puts its TXT records.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsConfig {
+    pub provider: DnsProvider,
+    /// `cloudflare` and `digitalocean`: a file holding an API token with
+    /// DNS edit rights on the zone. A file, so the token stays out of the
+    /// config. (`route53` reads the usual AWS environment variables.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token_file: Option<String>,
+    /// The provider's API base URL, for tests. Empty: the provider's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_url: String,
+    /// `route53`: the hosted zone to use. Empty: the public zone whose
+    /// name is the longest suffix of the record's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_zone_id: Option<String>,
+    /// `command`: a program and its arguments. It is run with `add` or
+    /// `remove`, the record name and its value appended, and must exit 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Seconds to wait after adding the records before the certificate
+    /// authority looks them up (default 30).
+    #[serde(default = "default_propagation_secs")]
+    pub propagation_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsProvider {
+    /// Cloudflare's DNS API.
+    Cloudflare,
+    /// AWS Route 53.
+    Route53,
+    /// DigitalOcean's DNS API.
+    Digitalocean,
+    /// Any DNS service, through a program of your own.
+    Command,
+}
+
+impl DnsProvider {
+    fn as_str(self) -> &'static str {
+        match self {
+            DnsProvider::Cloudflare => "cloudflare",
+            DnsProvider::Route53 => "route53",
+            DnsProvider::Digitalocean => "digitalocean",
+            DnsProvider::Command => "command",
+        }
+    }
+}
+
+pub const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
+pub const ROUTE53_API: &str = "https://route53.amazonaws.com";
+pub const DIGITALOCEAN_API: &str = "https://api.digitalocean.com/v2";
+
+impl DnsConfig {
+    /// `api_url`, or the provider's own API when it is empty.
+    pub fn api_base(&self) -> &str {
+        match (self.api_url.as_str(), self.provider) {
+            ("", DnsProvider::Cloudflare) => CLOUDFLARE_API,
+            ("", DnsProvider::Route53) => ROUTE53_API,
+            ("", DnsProvider::Digitalocean) => DIGITALOCEAN_API,
+            (url, _) => url,
+        }
+    }
+}
+
+fn default_propagation_secs() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -186,6 +322,12 @@ pub struct UpstreamConfig {
     /// Seconds between TCP health checks. 0 turns health checks off.
     #[serde(default = "default_health_interval")]
     pub health_check_interval_secs: u64,
+    /// A file holding a shared secret (32 bytes or more). With it, every
+    /// request to this upstream carries `x-dwarpal-signature`, an
+    /// HMAC-SHA256 over the request line, host, request id and consumer,
+    /// so the service can tell the request came through the gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_secret_file: Option<String>,
 }
 
 fn default_health_interval() -> u64 {
@@ -198,6 +340,49 @@ pub enum AuthMode {
     #[default]
     None,
     ApiKey,
+    /// A bearer token from one of the `[[jwt_issuer]]`s.
+    Jwt,
+    /// A client certificate from one of the `[[client_cert]]`s, over the
+    /// HTTPS listener with `[server.tls.client_auth]`.
+    Mtls,
+}
+
+/// An identity provider whose JWT bearer tokens routes with
+/// `auth = "jwt"` accept.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtIssuerConfig {
+    /// Name used in logs and in a route's `jwt_issuers`.
+    pub name: String,
+    /// The token's `iss` must equal this.
+    pub issuer: String,
+    /// When set, the token's `aud` must hold one of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audience: Vec<String>,
+    /// The provider's JWKS URL, fetched in the background and every 10
+    /// minutes. One of `jwks_url`, `jwks_file` or `hmac_secret_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_url: Option<String>,
+    /// A JWKS document on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_file: Option<String>,
+    /// A shared secret (32 bytes or more) for HS256, HS384 and HS512.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hmac_secret_file: Option<String>,
+    /// Seconds of clock difference allowed on `exp` and `nbf` (default 60).
+    #[serde(default = "default_leeway")]
+    pub leeway_secs: u64,
+    /// Routes this issuer's subjects may call. Empty means every `jwt`
+    /// route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    /// A limit for each subject, replacing the route's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
+}
+
+fn default_leeway() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -220,6 +405,9 @@ pub struct RouteConfig {
     pub strip_prefix: bool,
     #[serde(default)]
     pub auth: AuthMode,
+    /// With `auth = "jwt"`: the issuers accepted here. Empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jwt_issuers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
 }
@@ -266,6 +454,61 @@ pub struct AdminConfig {
     /// address need not be loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ListenerTls>,
+}
+
+/// Token limits and provider routing for routes that front LLM APIs.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmConfig {
+    /// Largest request body read on an LLM route; past it the gateway
+    /// answers 413. Default 1 MiB.
+    #[serde(default = "default_llm_body")]
+    pub max_body_bytes: usize,
+    #[serde(default, rename = "route", skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<LlmRouteConfig>,
+}
+
+fn default_llm_body() -> usize {
+    1024 * 1024
+}
+
+/// LLM limits for one route.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmRouteConfig {
+    /// The `[[route]]` this applies to.
+    pub route: String,
+    /// Tokens each key may use per minute (each client IP on an open
+    /// route), counting prompt and completion.
+    pub tokens_per_minute: u64,
+    /// Refuse a request that asks for more output tokens than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_per_request: Option<u64>,
+    /// Where to send each model. Empty: the route's own upstream.
+    #[serde(default, rename = "provider", skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<LlmProviderConfig>,
+}
+
+/// One LLM provider: which models go to it and how to sign in.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmProviderConfig {
+    /// The `[[upstream]]` to send these models to.
+    pub upstream: String,
+    /// Model names this provider takes, with `*` matching any text
+    /// (`gpt-*`). Empty: any model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Environment variable holding the provider's API key. Keys are never
+    /// written in the config file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_env: String,
+    /// Header the key goes in. Default `authorization`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_header: String,
+    /// Text before the key. Default `Bearer ` for `authorization`, else none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_prefix: Option<String>,
 }
 
 /// A WebAssembly plugin. See `src/plugins.rs` for what it may do.
@@ -418,11 +661,70 @@ fn validate_tracing(t: &TracingConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_acme(a: &AcmeConfig) -> Result<(), ConfigError> {
+fn validate_dns(d: &DnsConfig) -> Result<(), ConfigError> {
+    let p = d.provider.as_str();
+    let token_file = matches!(
+        d.provider,
+        DnsProvider::Cloudflare | DnsProvider::Digitalocean
+    );
+    if token_file && d.api_token_file.as_deref().is_none_or(str::is_empty) {
+        return err(format!(
+            "server.tls.acme.dns: provider \"{p}\" needs api_token_file"
+        ));
+    }
+    if !token_file && d.api_token_file.is_some() {
+        return err(
+            "server.tls.acme.dns.api_token_file is only for providers \"cloudflare\" and \"digitalocean\"",
+        );
+    }
+    if d.hosted_zone_id.is_some() && d.provider != DnsProvider::Route53 {
+        return err("server.tls.acme.dns.hosted_zone_id is only for provider \"route53\"");
+    }
+    if let Some(z) = &d.hosted_zone_id
+        && (z.is_empty() || z.len() > 64 || !z.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return err(
+            "server.tls.acme.dns.hosted_zone_id must be letters and digits, like Z0123456789ABC",
+        );
+    }
+    if d.provider == DnsProvider::Command {
+        if d.command.first().is_none_or(|c| c.is_empty()) {
+            return err("server.tls.acme.dns: provider \"command\" needs command");
+        }
+        if !d.api_url.is_empty() {
+            return err("server.tls.acme.dns.api_url is not for provider \"command\"");
+        }
+    } else {
+        if !d.command.is_empty() {
+            return err("server.tls.acme.dns.command is only for provider \"command\"");
+        }
+        let url = crate::http_client::Url::parse(d.api_base())
+            .map_err(|e| ConfigError(format!("server.tls.acme.dns.api_url: {e}")))?;
+        if !url.tls && !url.is_loopback() {
+            return err("server.tls.acme.dns.api_url must be https://, except on loopback");
+        }
+    }
+    if d.propagation_secs > 600 {
+        return err("server.tls.acme.dns.propagation_secs must be at most 600");
+    }
+    Ok(())
+}
+
+fn validate_acme(a: &AcmeConfig, engine: Engine) -> Result<(), ConfigError> {
     if a.domains.is_empty() {
         return err("server.tls.acme.domains needs at least one name");
     }
     for d in &a.domains {
+        // A wildcard is one leading "*." on a name of at least two labels.
+        let (wildcard, d) = match d.strip_prefix("*.") {
+            Some(rest) => (true, rest),
+            None => (false, d.as_str()),
+        };
+        if wildcard && a.challenge != AcmeChallenge::Dns01 {
+            return err(format!(
+                "server.tls.acme.domains: '*.{d}' is a wildcard, which needs challenge = \"dns-01\""
+            ));
+        }
         let ok = !d.is_empty()
             && d.len() <= 253
             && d.contains('.')
@@ -436,10 +738,23 @@ fn validate_acme(a: &AcmeConfig) -> Result<(), ConfigError> {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             });
         if !ok {
-            return err(format!(
-                "server.tls.acme.domains: '{d}' is not a DNS name (wildcards need DNS challenges, which Dwarpal does not do yet)"
-            ));
+            return err(format!("server.tls.acme.domains: '{d}' is not a DNS name"));
         }
+    }
+    match (a.challenge, &a.dns) {
+        (AcmeChallenge::Dns01, None) => {
+            return err(
+                "server.tls.acme: challenge = \"dns-01\" needs a [server.tls.acme.dns] section",
+            );
+        }
+        (AcmeChallenge::Dns01, Some(dns)) => validate_dns(dns)?,
+        (_, Some(_)) => {
+            return err("server.tls.acme.dns is only for challenge = \"dns-01\"");
+        }
+        (AcmeChallenge::TlsAlpn01, None) if engine == Engine::Pingora => {
+            return err("server.tls.acme: challenge = \"tls-alpn-01\" needs the core engine");
+        }
+        _ => {}
     }
     for c in &a.contact {
         if !c.contains('@') || c.contains(char::is_whitespace) || c.starts_with("mailto:") {
@@ -595,7 +910,7 @@ impl Config {
                 Some(_) if !t.cert_file.is_empty() || !t.key_file.is_empty() => {
                     return err("server.tls takes cert_file and key_file or acme, not both");
                 }
-                Some(a) => validate_acme(a)?,
+                Some(a) => validate_acme(a, self.server.engine)?,
             }
             if t.http3 && self.server.engine == Engine::Pingora {
                 return err("server.tls.http3 needs the core engine");
@@ -641,6 +956,9 @@ impl Config {
             }
             if u.tls && u.sni.is_empty() {
                 return err(format!("upstream '{}' uses tls, so it needs sni", u.name));
+            }
+            if u.sign_secret_file.as_deref().is_some_and(str::is_empty) {
+                return err(format!("upstream '{}' sign_secret_file is empty", u.name));
             }
         }
 
@@ -708,6 +1026,131 @@ impl Config {
                 check_limit(rl, &format!("route '{}'", r.name))?;
             }
             needs_keys |= r.auth == AuthMode::ApiKey;
+            if r.auth == AuthMode::Jwt && self.jwt_issuers.is_empty() {
+                return err(format!(
+                    "route '{}' uses auth = \"jwt\" but no [[jwt_issuer]] is defined",
+                    r.name
+                ));
+            }
+            if !r.jwt_issuers.is_empty() && r.auth != AuthMode::Jwt {
+                return err(format!(
+                    "route '{}' lists jwt_issuers but does not use auth = \"jwt\"",
+                    r.name
+                ));
+            }
+            for i in &r.jwt_issuers {
+                if !self.jwt_issuers.iter().any(|j| &j.name == i) {
+                    return err(format!("route '{}' names unknown jwt_issuer '{i}'", r.name));
+                }
+            }
+        }
+        let mut cert_names = HashSet::new();
+        let mut prints = HashSet::new();
+        for c in &self.client_certs {
+            if !valid_name(&c.name) {
+                return err(format!(
+                    "client_cert name '{}' may use only letters, digits, - _ .",
+                    c.name
+                ));
+            }
+            if !cert_names.insert(c.name.as_str()) {
+                return err(format!("client_cert '{}' is defined twice", c.name));
+            }
+            let h = c.cert_sha256.to_ascii_lowercase().replace(':', "");
+            if !is_sha256_hex(&h) {
+                return err(format!(
+                    "client_cert '{}' cert_sha256 must be 64 hex characters",
+                    c.name
+                ));
+            }
+            if !prints.insert(h) {
+                return err(format!(
+                    "client_cert '{}' reuses another's certificate",
+                    c.name
+                ));
+            }
+            if let Some(rl) = &c.rate_limit {
+                check_limit(rl, &format!("client_cert '{}'", c.name))?;
+            }
+            for r in &c.routes {
+                if !route_names.contains(r.as_str()) {
+                    return err(format!(
+                        "client_cert '{}' names unknown route '{r}'",
+                        c.name
+                    ));
+                }
+            }
+        }
+        if self.routes.iter().any(|r| r.auth == AuthMode::Mtls) {
+            if self
+                .server
+                .tls
+                .as_ref()
+                .is_none_or(|t| t.client_auth.is_none())
+            {
+                return err("a route uses auth = \"mtls\" but [server.tls.client_auth] is not set");
+            }
+            if self.client_certs.is_empty() {
+                return err("a route uses auth = \"mtls\" but no [[client_cert]] is defined");
+            }
+        }
+        if let Some(ca) = self
+            .server
+            .tls
+            .as_ref()
+            .and_then(|t| t.client_auth.as_ref())
+            && ca.ca_file.is_empty()
+        {
+            return err("server.tls.client_auth needs ca_file");
+        }
+        let mut issuer_names = HashSet::new();
+        for j in &self.jwt_issuers {
+            if !valid_name(&j.name) {
+                return err(format!(
+                    "jwt_issuer name '{}' may use only letters, digits, - _ .",
+                    j.name
+                ));
+            }
+            if !issuer_names.insert(j.name.as_str()) {
+                return err(format!("jwt_issuer '{}' is defined twice", j.name));
+            }
+            if j.issuer.is_empty() {
+                return err(format!("jwt_issuer '{}' needs issuer", j.name));
+            }
+            let sources = [&j.jwks_url, &j.jwks_file, &j.hmac_secret_file]
+                .iter()
+                .filter(|s| s.is_some())
+                .count();
+            if sources != 1 {
+                return err(format!(
+                    "jwt_issuer '{}' needs exactly one of jwks_url, jwks_file or hmac_secret_file",
+                    j.name
+                ));
+            }
+            if let Some(url) = &j.jwks_url {
+                let u = crate::http_client::Url::parse(url)
+                    .map_err(|e| ConfigError(format!("jwt_issuer '{}' jwks_url: {e}", j.name)))?;
+                if !u.tls && !u.is_loopback() {
+                    return err(format!(
+                        "jwt_issuer '{}' jwks_url must be https://, except on loopback",
+                        j.name
+                    ));
+                }
+            }
+            if j.leeway_secs > 600 {
+                return err(format!(
+                    "jwt_issuer '{}' leeway_secs must be at most 600",
+                    j.name
+                ));
+            }
+            if let Some(rl) = &j.rate_limit {
+                check_limit(rl, &format!("jwt_issuer '{}'", j.name))?;
+            }
+            for r in &j.routes {
+                if !route_names.contains(r.as_str()) {
+                    return err(format!("jwt_issuer '{}' names unknown route '{r}'", j.name));
+                }
+            }
         }
 
         let mut key_names = HashSet::new();
@@ -774,6 +1217,71 @@ impl Config {
                     "plugin '{}' max_memory_mb must be between 1 and 1024",
                     p.name
                 ));
+            }
+        }
+        if let Some(l) = &self.llm {
+            self.validate_llm(l, &route_names)?;
+        }
+        Ok(())
+    }
+
+    fn validate_llm(&self, l: &LlmConfig, route_names: &HashSet<&str>) -> Result<(), ConfigError> {
+        if l.max_body_bytes == 0 || l.max_body_bytes > 64 * 1024 * 1024 {
+            return err("llm.max_body_bytes must be between 1 and 67108864 (64 MiB)");
+        }
+        let mut seen = HashSet::new();
+        for r in &l.routes {
+            if !route_names.contains(r.route.as_str()) {
+                return err(format!("llm route '{}' is not a [[route]]", r.route));
+            }
+            if !seen.insert(r.route.as_str()) {
+                return err(format!("llm route '{}' is set twice", r.route));
+            }
+            if r.tokens_per_minute == 0 {
+                return err(format!(
+                    "llm route '{}' tokens_per_minute must be at least 1",
+                    r.route
+                ));
+            }
+            if r.max_tokens_per_request == Some(0) {
+                return err(format!(
+                    "llm route '{}' max_tokens_per_request must be at least 1",
+                    r.route
+                ));
+            }
+            for p in &r.providers {
+                if self.upstream(&p.upstream).is_none() {
+                    return err(format!(
+                        "llm route '{}' provider uses unknown upstream '{}'",
+                        r.route, p.upstream
+                    ));
+                }
+                if p.models.iter().any(|m| m.is_empty()) {
+                    return err(format!(
+                        "llm route '{}' provider '{}' has an empty model name",
+                        r.route, p.upstream
+                    ));
+                }
+                if !p.key_env.is_empty()
+                    && !p
+                        .key_env
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return err(format!(
+                        "llm route '{}' provider '{}' key_env must be an environment variable name",
+                        r.route, p.upstream
+                    ));
+                }
+                if !p.key_header.is_empty()
+                    && (http::HeaderName::from_bytes(p.key_header.as_bytes()).is_err()
+                        || p.key_header.contains('_'))
+                {
+                    return err(format!(
+                        "llm route '{}' provider '{}' key_header is not a header name",
+                        r.route, p.upstream
+                    ));
+                }
             }
         }
         Ok(())
@@ -913,6 +1421,164 @@ key_sha256 = "{HASH}"
     }
 
     #[test]
+    fn checks_jwt_mtls_and_signing_settings() {
+        let base = "[server]\nlisten = \"127.0.0.1:8080\"\n";
+        let tls =
+            "[server.tls]\nlisten = \"127.0.0.1:8443\"\ncert_file = \"c\"\nkey_file = \"k\"\n";
+        let up = "[[upstream]]\nname = \"u\"\ntargets = [\"127.0.0.1:9\"]\n";
+        let route = |auth: &str| {
+            format!(
+                "[[route]]\nname = \"r\"\npath_prefix = \"/r\"\nupstream = \"u\"\nauth = \"{auth}\"\n"
+            )
+        };
+        let issuer = "[[jwt_issuer]]\nname = \"idp\"\nissuer = \"https://idp.example\"\njwks_url = \"https://idp.example/jwks\"\n";
+        let cert = format!(
+            "[[client_cert]]\nname = \"bank\"\ncert_sha256 = \"{}\"\n",
+            "ab".repeat(32)
+        );
+        let ca = "[server.tls.client_auth]\nca_file = \"/ca.pem\"\n";
+        let ok = |t: String| assert!(Config::from_toml(&t).is_ok(), "{t}");
+        let bad = |t: String, want: &str| {
+            let e = Config::from_toml(&t).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        };
+        ok(format!("{base}{up}{}{issuer}", route("jwt")));
+        bad(format!("{base}{up}{}", route("jwt")), "no [[jwt_issuer]]");
+        bad(
+            format!(
+                "{base}{up}{}{}",
+                route("jwt"),
+                issuer.replace("https://idp.example/jwks", "http://idp.example/jwks")
+            ),
+            "must be https://",
+        );
+        bad(
+            format!("{base}{up}{}{issuer}jwks_file = \"/j\"\n", route("jwt")),
+            "exactly one of",
+        );
+        bad(
+            format!(
+                "{base}{up}{}jwt_issuers = [\"nope\"]\n{issuer}",
+                route("jwt")
+            ),
+            "unknown jwt_issuer",
+        );
+        ok(format!("{base}{tls}{ca}{up}{}{cert}", route("mtls")));
+        bad(
+            format!("{base}{tls}{up}{}{cert}", route("mtls")),
+            "client_auth",
+        );
+        bad(
+            format!("{base}{tls}{ca}{up}{}", route("mtls")),
+            "no [[client_cert]]",
+        );
+        bad(
+            format!(
+                "{base}{tls}{ca}{up}{}{}",
+                route("mtls"),
+                cert.replace(&"ab".repeat(32), "xyz")
+            ),
+            "64 hex",
+        );
+        ok(format!("{base}{up}sign_secret_file = \"/s\"\n"));
+        bad(
+            format!("{base}{up}sign_secret_file = \"\"\n"),
+            "sign_secret_file is empty",
+        );
+    }
+
+    #[test]
+    fn checks_acme_challenges() {
+        let cfg = |engine: &str, acme: &str| {
+            Config::from_toml(&format!(
+                "[server]\nlisten = \"127.0.0.1:8080\"\nengine = \"{engine}\"\n\n[server.tls]\nlisten = \"127.0.0.1:8443\"\n\n[server.tls.acme]\ncache_dir = \"/x\"\nterms_agreed = true\n{acme}\n"
+            ))
+        };
+        let dns_cf = "[server.tls.acme.dns]\nprovider = \"cloudflare\"\napi_token_file = \"/t\"";
+        let dns_cmd = "[server.tls.acme.dns]\nprovider = \"command\"\ncommand = [\"/hook\"]";
+        // Wildcards with dns-01, on both engines.
+        for engine in ["core", "pingora"] {
+            let ok = format!(
+                "domains = [\"*.example.com\", \"example.com\"]\nchallenge = \"dns-01\"\n{dns_cf}"
+            );
+            assert!(cfg(engine, &ok).is_ok(), "{engine}");
+        }
+        let ok = format!("domains = [\"a.example\"]\nchallenge = \"dns-01\"\n{dns_cmd}");
+        assert!(cfg("core", &ok).is_ok());
+        // Route 53 and DigitalOcean, and a config written back reads the same.
+        let d01 = "domains = [\"*.example.com\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]";
+        for dns in [
+            "provider = \"route53\"",
+            "provider = \"route53\"\nhosted_zone_id = \"Z0123456789ABC\"",
+            "provider = \"digitalocean\"\napi_token_file = \"/t\"",
+        ] {
+            let c = cfg("core", &format!("{d01}\n{dns}")).unwrap();
+            assert_eq!(
+                Config::from_toml(&c.to_toml().unwrap()).unwrap(),
+                c,
+                "{dns}"
+            );
+        }
+        for (acme, want) in [
+            (
+                "provider = \"digitalocean\"",
+                "\"digitalocean\" needs api_token_file",
+            ),
+            (
+                "provider = \"route53\"\napi_token_file = \"/t\"",
+                "only for providers",
+            ),
+            (
+                "provider = \"command\"\ncommand = [\"/h\"]\napi_token_file = \"/t\"",
+                "only for providers",
+            ),
+            (
+                "provider = \"cloudflare\"\napi_token_file = \"/t\"\nhosted_zone_id = \"Z1\"",
+                "only for provider \"route53\"",
+            ),
+            (
+                "provider = \"route53\"\nhosted_zone_id = \"/hostedzone/Z1\"",
+                "letters and digits",
+            ),
+            (
+                "provider = \"route53\"\ncommand = [\"/h\"]",
+                "only for provider \"command\"",
+            ),
+            (
+                "provider = \"command\"\ncommand = [\"/h\"]\napi_url = \"https://x.example\"",
+                "not for provider",
+            ),
+            (
+                "provider = \"route53\"\napi_url = \"http://dns.example\"",
+                "https://",
+            ),
+        ] {
+            let e = cfg("core", &format!("{d01}\n{acme}")).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        }
+        assert!(
+            cfg(
+                "core",
+                "domains = [\"a.example\"]\nchallenge = \"tls-alpn-01\""
+            )
+            .is_ok()
+        );
+        for (engine, acme, want) in [
+            ("pingora", "domains = [\"a.example\"]\nchallenge = \"tls-alpn-01\"".to_string(), "core engine"),
+            ("core", "domains = [\"a.example\"]\nchallenge = \"dns-01\"".to_string(), "needs a [server.tls.acme.dns]"),
+            ("core", format!("domains = [\"a.example\"]\n{dns_cf}"), "only for challenge"),
+            ("core", "domains = [\"*.*.example\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]\nprovider = \"command\"\ncommand = [\"/h\"]".to_string(), "not a DNS name"),
+            ("core", "domains = [\"a.example\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]\nprovider = \"cloudflare\"".to_string(), "api_token_file"),
+            ("core", "domains = [\"a.example\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]\nprovider = \"command\"".to_string(), "needs command"),
+            ("core", "domains = [\"a.example\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]\nprovider = \"cloudflare\"\napi_token_file = \"/t\"\napi_url = \"http://dns.example\"".to_string(), "https://"),
+            ("core", "domains = [\"a.example\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]\nprovider = \"command\"\ncommand = [\"/h\"]\npropagation_secs = 9999".to_string(), "at most 600"),
+        ] {
+            let e = cfg(engine, &acme).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        }
+    }
+
+    #[test]
     fn checks_admin_and_metrics_tls() {
         let hash = "a".repeat(64);
         let cfg = |server_tls: bool, admin: &str, metrics: &str| {
@@ -1003,7 +1669,7 @@ listen = "127.0.0.1:8080"
             ),
             (
                 "domains = [\"*.example.com\"]\ncache_dir = \"/x\"\nterms_agreed = true",
-                "not a DNS name",
+                "needs challenge = \"dns-01\"",
             ),
             (
                 "domains = [\"localhost\"]\ncache_dir = \"/x\"\nterms_agreed = true",

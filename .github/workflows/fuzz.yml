@@ -1,12 +1,17 @@
 name: Fuzz
 
-# Short fuzzing runs of the request parser, the chunked decoder and the
-# upstream request head: on changes to them, weekly, and by hand.
+# Short fuzzing runs of the request parser, the chunked decoder, the
+# upstream request head, the router, config loading and the admin API: on
+# changes to them, weekly, and by hand.
 on:
   pull_request:
     paths:
       - "src/fastcore.rs"
       - "src/proxy.rs"
+      - "src/router.rs"
+      - "src/config.rs"
+      - "src/admin.rs"
+      - "src/runtime.rs"
       - "fuzz/**"
   schedule:
     - cron: "17 3 * * 1"
@@ -26,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [request_head, chunked, upstream_head]
+        target: [request_head, chunked, upstream_head, router, config, admin]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -42,7 +47,7 @@ jobs:
         run: |
           mkdir -p "corpus/$TARGET"
           cargo fuzz run -O "$TARGET" "corpus/$TARGET" "seeds/$TARGET" -- \
-            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048
+            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048 -close_fd_mask=1
       - name: Keep the failing input
         if: failure()
         uses: actions/upload-artifact@v4
