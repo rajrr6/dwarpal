@@ -33,8 +33,10 @@ and to prove each claim with numbers anyone can reproduce.
 - **v0.11:** Prometheus metrics on their own listener.
 - **v0.12:** automatic certificates over ACME and live reload
   of certificate files.
-- **v0.13 (this round):** OpenTelemetry tracing: W3C trace context in and
+- **v0.13:** OpenTelemetry tracing: W3C trace context in and
   out, one span per request, OTLP/HTTP export, on both engines.
+- **v0.14 (this round):** HTTPS for the admin and metrics listeners, and
+  automatic certificates and certificate reload on the Pingora engine.
 
 ## Where Dwarpal can win
 
@@ -65,8 +67,8 @@ and to prove each claim with numbers anyone can reproduce.
    dedicated hardware with 8 or more cores and a faster upstream, with
    several runs, before any claim of beating NGINX.
 2. OpenTelemetry tracing (in since v0.13, with Prometheus metrics since v0.11).
-3. TLS for the admin listener, TLS-ALPN-01 and DNS challenges (for
-   wildcards), and certificates on the Pingora engine.
+3. TLS-ALPN-01 and DNS challenges (for wildcards). TLS for the admin and
+   metrics listeners and certificates on the Pingora engine are in (v0.14).
 4. WebAssembly plugins.
 5. AI-aware limits and LLM routing.
 6. mTLS, request signing, JWT; fuzzing and security review.

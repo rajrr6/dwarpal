@@ -111,8 +111,11 @@ through a symlink.
 ### Certificates
 
 `src/certs.rs` keeps the HTTPS certificate behind a rustls certificate
-resolver that both the TCP and the QUIC listeners ask on every handshake,
-so a new certificate is used from the next connection on.
+resolver that every TLS listener asks on every handshake (the core
+engine's TCP and QUIC listeners, the Pingora engine's, and HTTPS on the
+admin and metrics listeners), so a new certificate is used from the next
+connection on. The proxy's certificate is loaded once, and
+`server_certificate = true` on `[admin.tls]` or `[metrics.tls]` shares it.
 
 - **Files:** checked every 10 seconds; a changed pair that loads replaces
   the old one, and one that fails is logged and ignored.
@@ -121,10 +124,11 @@ so a new certificate is used from the next connection on.
   It starts from the cached certificate, or a self-signed placeholder until
   the first one is issued, and renews once a third of the lifetime is left
   (30 days for Let's Encrypt's 90-day certificates), retrying with backoff
-  from 30 seconds to 30 minutes. Challenges are HTTP-01: the core engine
-  answers `/.well-known/acme-challenge/` on the plain listener, which the
+  from 30 seconds to 30 minutes. Challenges are HTTP-01: both engines
+  answer `/.well-known/acme-challenge/` on the plain listener, which the
   certificate authority reaches on port 80. `tests/acme/pebble.sh` checks
-  the whole flow against Pebble, Let's Encrypt's test server, in CI.
+  the whole flow against Pebble, Let's Encrypt's test server, in CI, on
+  each engine.
 
 ### Metrics
 
@@ -157,8 +161,8 @@ against a real Jaeger in CI. Tracing settings need a restart.
 ### Admin
 
 The admin service is a separate Pingora HTTP service on its own address.
-Its address must be loopback unless `allow_remote` is set, since it has no
-TLS yet. Static dashboard files need no token and hold no data. `/api` needs
+Over plain HTTP its address must be loopback unless `allow_remote` is set;
+with `[admin.tls]` it serves HTTPS and may listen anywhere. Static dashboard files need no token and hold no data. `/api` needs
 the admin token (hashed in config, compared in constant time), checked before
 the request body is read; failed attempts are throttled per client IP with
 the same token buckets as the proxy. Each

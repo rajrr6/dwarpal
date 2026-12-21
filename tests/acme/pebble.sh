@@ -51,6 +51,7 @@ cat > "$WORK/gateway.toml" <<CONF
 [server]
 listen = "127.0.0.1:5002"
 threads = 1
+engine = "${ENGINE:-core}"
 
 [server.tls]
 listen = "127.0.0.1:18443"
