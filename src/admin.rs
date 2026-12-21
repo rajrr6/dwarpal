@@ -102,7 +102,8 @@ struct NewKey {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyUpdate {
-    #[serde(default)]
+    /// Required: an empty list means every `api_key` route, so leaving the
+    /// field out must not widen a key's scope by accident.
     routes: Vec<String>,
     #[serde(default)]
     rate_limit: Option<RateLimitConfig>,
@@ -286,9 +287,20 @@ impl AdminApp {
                     if c.routes.len() == before {
                         return Err(ApplyError::Invalid(format!("no route named '{name}'")));
                     }
-                    // Keys scoped to this route lose the scope entry.
+                    // Keys scoped to this route lose the scope entry. A key
+                    // scoped to this route alone is refused: an empty list
+                    // would let it call every `api_key` route.
                     for k in &mut c.api_keys {
-                        k.routes.retain(|r| r != &name);
+                        if k.routes.iter().any(|r| r == &name) {
+                            k.routes.retain(|r| r != &name);
+                            if k.routes.is_empty() {
+                                return Err(ApplyError::Invalid(format!(
+                                    "key '{}' may call only route '{name}'; \
+                                     change or delete the key first",
+                                    k.name
+                                )));
+                            }
+                        }
                     }
                     Ok(())
                 })
@@ -714,6 +726,136 @@ key_sha256 = "{}"
             .status,
             200
         );
+    }
+
+    fn scoped_app() -> AdminApp {
+        let cfg = Config::from_toml(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:1"
+[admin]
+listen = "127.0.0.1:2"
+token_sha256 = "{}"
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:9"]
+health_check_interval_secs = 0
+[[route]]
+name = "docs"
+path_prefix = "/docs"
+upstream = "u"
+auth = "api_key"
+[[route]]
+name = "orders"
+path_prefix = "/orders"
+upstream = "u"
+auth = "api_key"
+[[route]]
+name = "payments"
+path_prefix = "/payments"
+upstream = "u"
+auth = "api_key"
+[[api_key]]
+name = "docs-only"
+key_sha256 = "{}"
+routes = ["docs"]
+[[api_key]]
+name = "docs-and-orders"
+key_sha256 = "{}"
+routes = ["docs", "orders"]
+"#,
+            auth::hash_key_hex(TOKEN),
+            auth::hash_key_hex("a"),
+            auth::hash_key_hex("b")
+        ))
+        .unwrap();
+        AdminApp::new(Arc::new(Shared::new(Runtime::build(cfg).unwrap(), None)))
+    }
+
+    fn key_routes(a: &AdminApp, name: &str) -> Vec<String> {
+        a.shared
+            .current()
+            .cfg
+            .api_keys
+            .iter()
+            .find(|k| k.name == name)
+            .unwrap()
+            .routes
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn deleting_a_route_never_widens_a_key() {
+        let a = scoped_app();
+        // `docs-only` would be left with no routes, which means all of them.
+        let r = a
+            .handle(req(
+                "DELETE",
+                "/api/routes/docs",
+                "",
+                Some(TOKEN),
+                "1.1.1.1",
+            ))
+            .await;
+        assert_eq!(r.status, 400);
+        assert!(body(&r)["message"].as_str().unwrap().contains("docs-only"));
+        assert_eq!(a.shared.current().cfg.routes.len(), 3, "nothing changed");
+        assert_eq!(key_routes(&a, "docs-only"), ["docs"]);
+
+        // Once that key is gone, the route can go; the other key keeps the
+        // rest of its scope.
+        let d = a
+            .handle(req(
+                "DELETE",
+                "/api/keys/docs-only",
+                "",
+                Some(TOKEN),
+                "1.1.1.1",
+            ))
+            .await;
+        assert_eq!(d.status, 200);
+        let r = a
+            .handle(req(
+                "DELETE",
+                "/api/routes/docs",
+                "",
+                Some(TOKEN),
+                "1.1.1.1",
+            ))
+            .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(key_routes(&a, "docs-and-orders"), ["orders"]);
+        let rt = a.shared.current();
+        let k = rt.keys.authenticate("b").unwrap();
+        assert!(!k.may_call("payments"));
+    }
+
+    #[tokio::test]
+    async fn key_update_must_name_its_routes() {
+        let a = scoped_app();
+        let r = a
+            .handle(req(
+                "PUT",
+                "/api/keys/docs-only",
+                r#"{"rate_limit":{"requests_per_second":1,"burst":1}}"#,
+                Some(TOKEN),
+                "1.1.1.1",
+            ))
+            .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(key_routes(&a, "docs-only"), ["docs"]);
+
+        let r = a
+            .handle(req(
+                "PUT",
+                "/api/keys/docs-only",
+                r#"{"routes":["docs","orders"]}"#,
+                Some(TOKEN),
+                "1.1.1.1",
+            ))
+            .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(key_routes(&a, "docs-only"), ["docs", "orders"]);
     }
 
     #[tokio::test]

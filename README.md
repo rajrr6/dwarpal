@@ -80,7 +80,12 @@ Security notes:
 - API key hashes are never returned by the API.
 - Each change is checked in full before it goes live; a bad change is refused
   and nothing changes. Listen addresses need a restart.
-- Saving rewrites the config file and drops its comments.
+- Deleting a route that some key is limited to alone is refused, since an
+  empty route list would let that key call every `api_key` route. Change or
+  delete the key first.
+- Saving rewrites the config file and drops its comments. The file keeps its
+  permissions (a new one is owner-only) and a symlinked config is written
+  through to its target.
 - Keep the admin listener on loopback or a private network; TLS for it is on
   the roadmap.
 
@@ -95,7 +100,7 @@ Security notes:
 | `PUT /api/routes/{name}` / `DELETE` | create or replace / remove a route |
 | `PUT /api/upstreams/{name}` / `DELETE` | create or replace / remove an upstream |
 | `POST /api/keys` | create a key: `{"name", "routes"?, "rate_limit"?}`; returns the key once |
-| `PUT /api/keys/{name}` / `DELETE` | change a key's routes and limit / remove it |
+| `PUT /api/keys/{name}` / `DELETE` | replace a key's routes and limit: `{"routes", "rate_limit"?}`, `routes` required (`[]` means every `api_key` route) / remove it |
 | `POST /api/reload` | re-read the config file |
 
 ```sh
