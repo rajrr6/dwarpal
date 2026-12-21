@@ -517,6 +517,20 @@ fn eq_ic(a: &[u8], b: &str) -> bool {
     a.eq_ignore_ascii_case(b.as_bytes())
 }
 
+/// Like `eq_ic`, but `_` and `-` count as the same. Many upstreams (CGI,
+/// PHP, Django, Rails) read `x_consumer_name` as `x-consumer-name`, so a
+/// header the gateway sets must not get through under either spelling.
+pub(crate) fn eq_hdr(a: &[u8], b: &str) -> bool {
+    let fold = |c: u8| {
+        if c == b'_' {
+            b'-'
+        } else {
+            c.to_ascii_lowercase()
+        }
+    };
+    a.len() == b.len() && a.iter().zip(b.bytes()).all(|(&x, y)| fold(x) == fold(y))
+}
+
 /// True for headers that describe one hop and are not forwarded.
 fn hop_by_hop(name: &[u8]) -> bool {
     [
@@ -583,6 +597,9 @@ struct Chunked {
     state: ChunkState,
     size: u64,
     size_digits: u8,
+    /// Where the trailer section starts in the bytes of the last `decode`
+    /// call: 0 when it started earlier, `usize::MAX` when not reached yet.
+    trailer_at: usize,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -615,6 +632,10 @@ impl Chunked {
         on_data: &mut dyn FnMut(&[u8]),
     ) -> Result<usize, &'static str> {
         use ChunkState::*;
+        self.trailer_at = match self.state {
+            TrailerStart | TrailerLine | TrailerLf | EndLf | Done => 0,
+            _ => usize::MAX,
+        };
         let mut i = 0;
         while i < data.len() && self.state != Done {
             let b = data[i];
@@ -640,7 +661,12 @@ impl Chunked {
                     if b != b'\n' {
                         return Err("bad chunk size line");
                     }
-                    self.state = if self.size == 0 { TrailerStart } else { Data };
+                    if self.size == 0 {
+                        self.state = TrailerStart;
+                        self.trailer_at = i + 1;
+                    } else {
+                        self.state = Data;
+                    }
                 }
                 Data => {
                     let take = (self.size.min((data.len() - i) as u64)) as usize;
@@ -703,7 +729,9 @@ impl Chunked {
 /// Forwards one body from `src` (with `buf` holding bytes already read) to
 /// `dst`. On return `buf` holds any bytes past the body. With `rechunk`, a
 /// body that ends when `src` closes is sent to `dst` chunked, so the client
-/// connection can stay open.
+/// connection can stay open. With `drop_trailers`, a chunked body's trailer
+/// fields are not passed on: a client must not be able to add header fields
+/// after the gateway has checked and rewritten the head.
 async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     framing: Framing,
     src: &mut R,
@@ -711,6 +739,7 @@ async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     dst: &mut W,
     read_timeout: Duration,
     rechunk: bool,
+    drop_trailers: bool,
 ) -> io::Result<()> {
     match framing {
         Framing::None => Ok(()),
@@ -733,10 +762,19 @@ async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     let n = c
                         .advance(buf)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    dst.write_all(&buf[..n]).await?;
+                    let keep = if drop_trailers {
+                        n.min(c.trailer_at)
+                    } else {
+                        n
+                    };
+                    dst.write_all(&buf[..keep]).await?;
                     buf.advance(n);
                 }
                 if c.done() {
+                    if drop_trailers {
+                        // The last chunk went out; end the empty trailer.
+                        dst.write_all(b"\r\n").await?;
+                    }
                     return Ok(());
                 }
                 read_more(src, buf, read_timeout).await?;
@@ -1152,6 +1190,17 @@ fn prepare<'r>(
             });
         }
     };
+    // HTTP/1.0 has no chunked coding (RFC 9112 6.1): an upstream may read the
+    // body another way, so refuse rather than guess.
+    if head.minor == 0 && framing == Framing::Chunked {
+        return Plan::Answer(Answer::Error {
+            status: 400,
+            error: "bad_request",
+            message: "transfer-encoding is not allowed in HTTP/1.0",
+            extra: Vec::new(),
+            reuse: false,
+        });
+    }
     if (head.minor == 1 && host_count != 1) || host_count > 1 {
         return Plan::Answer(Answer::Error {
             status: 400,
@@ -1179,6 +1228,17 @@ fn prepare<'r>(
     // When the gateway answers itself, the request's body (if any) has not
     // been read, so the connection stays open only without one.
     let can_reuse = keepalive && framing == Framing::None;
+
+    // Route only on a path the upstream cannot read another way.
+    if let Some(message) = router::path_problem(path) {
+        return Plan::Answer(Answer::Error {
+            status: 400,
+            error: "bad_request",
+            message,
+            extra: Vec::new(),
+            reuse: can_reuse,
+        });
+    }
 
     if path == rt.cfg.server.health_path {
         return Plan::Answer(Answer::Health { reuse: can_reuse });
@@ -1320,16 +1380,20 @@ fn prepare<'r>(
     for h in &head.hdrs {
         let name = slice(b, h.name);
         if hop_by_hop(name)
-            || eq_ic(name, api_key_header)
-            || eq_ic(name, consumer_header)
-            || eq_ic(name, "x-request-id")
-            || eq_ic(name, "x-forwarded-proto")
-            || (log.trace.is_some() && (eq_ic(name, "traceparent") || eq_ic(name, "tracestate")))
+            || eq_hdr(name, api_key_header)
+            || eq_hdr(name, consumer_header)
+            || eq_hdr(name, "x-request-id")
+            || eq_hdr(name, "x-forwarded-proto")
+            || (log.trace.is_some() && (eq_hdr(name, "traceparent") || eq_hdr(name, "tracestate")))
         {
             continue;
         }
-        if eq_ic(name, "x-forwarded-for") {
-            prev_xff = Some(slice(b, h.value));
+        if eq_hdr(name, "x-forwarded-for") {
+            // Only the real spelling joins the chain; `x_forwarded_for` is
+            // dropped so it can't pose as the gateway's own.
+            if eq_ic(name, "x-forwarded-for") {
+                prev_xff = Some(slice(b, h.value));
+            }
             continue;
         }
         if eq_ic(name, "content-length") {
@@ -1529,7 +1593,7 @@ async fn exchange<R: AsyncRead + Unpin>(
         ubuf.clear();
         let sent = async {
             conn.write_all(head).await?;
-            copy_body(body, src, buf, &mut conn, CLIENT_IDLE, false).await?;
+            copy_body(body, src, buf, &mut conn, CLIENT_IDLE, false, true).await?;
             read_response_head(&mut conn, ubuf).await
         }
         .await;
@@ -1749,6 +1813,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         client,
         UPSTREAM_READ,
         rechunk,
+        false,
     )
     .await?;
 
