@@ -309,8 +309,122 @@ fn end_to_end() {
     assert_eq!(r.header("retry-after"), Some("5"));
 
     // An upstream that refuses connections gives a 5xx, not a hang.
+    // Like every other gateway error, it is JSON with the request id.
     let r = request(p, "GET", "/dead", &[]).unwrap();
     assert!(r.status == 502 || r.status == 503, "got {}", r.status);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["error"], "upstream_error");
+    assert_eq!(v["request_id"].as_str(), r.header("x-request-id"));
+}
+
+/// Answers once per connection in HTTP/1.0, with no length: the body ends
+/// when the connection closes.
+fn start_http10_backend() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nold backend");
+        }
+    });
+    port
+}
+
+#[test]
+fn clients_always_get_http11_and_json_errors() {
+    let backend = start_echo_backend();
+    let gw = start_gateway(backend, free_port());
+    let (p, a) = (gw.port, gw.admin);
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+
+    let old = start_http10_backend();
+    let up =
+        format!(r#"{{"name":"old","targets":["127.0.0.1:{old}"],"health_check_interval_secs":0}}"#);
+    assert_eq!(
+        request_with_body(a, "PUT", "/api/upstreams/old", &h, &up)
+            .unwrap()
+            .status,
+        200
+    );
+    let route = r#"{"name":"old","path_prefix":"/old","upstream":"old"}"#;
+    assert_eq!(
+        request_with_body(a, "PUT", "/api/routes/old", &h, route)
+            .unwrap()
+            .status,
+        200
+    );
+
+    let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"GET /old HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    // With no length from the backend, the body is sent chunked.
+    let (_, body) = text.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        body.to_ascii_lowercase(),
+        "b\r\nold backend\r\n0\r\n\r\n",
+        "{text}"
+    );
+
+    // An upstream with health checks and no live target: 503, as JSON.
+    let up = format!(
+        r#"{{"name":"gone","targets":["127.0.0.1:{}"],"health_check_interval_secs":1}}"#,
+        free_port()
+    );
+    assert_eq!(
+        request_with_body(a, "PUT", "/api/upstreams/gone", &h, &up)
+            .unwrap()
+            .status,
+        200
+    );
+    let route = r#"{"name":"gone","path_prefix":"/gone","upstream":"gone"}"#;
+    assert_eq!(
+        request_with_body(a, "PUT", "/api/routes/gone", &h, route)
+            .unwrap()
+            .status,
+        200
+    );
+    let r = request(p, "GET", "/gone", &[]).unwrap();
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["error"], "no_healthy_upstream");
+}
+
+#[test]
+fn sigterm_stops_the_gateway_quickly() {
+    let backend = start_echo_backend();
+    let mut gw = start_gateway(backend, free_port());
+    let pid = gw.child.id().to_string();
+    let start = Instant::now();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Defaults: no grace period, then up to 5 seconds for in-flight requests.
+    while start.elapsed() < Duration::from_secs(15) {
+        if let Some(status) = gw.child.try_wait().unwrap() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "took {:?}",
+                start.elapsed()
+            );
+            let _ = status;
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("gateway still running {:?} after SIGTERM", start.elapsed());
 }
 
 #[test]
