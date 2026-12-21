@@ -8,13 +8,13 @@ listen = "0.0.0.0:8080"
 # api_key_header = "x-api-key"
 # consumer_header = "x-consumer-name"
 
-# Admin API and dashboard. Leave this section out to turn them off.
-# Keep the address on loopback or a private network.
-# Make the token hash with:
-#   printf '%s' 'your-long-random-admin-token' | dwarpal hash-key
-[admin]
-listen = "127.0.0.1:9901"
-token_sha256 = "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9"  # sha256("bar"), demo only
+# Admin API and dashboard: off unless this section is present.
+# Make a token with `dwarpal new-key`, keep the key line somewhere safe and
+# put the sha256 line here. The address must be loopback (127.0.0.1 or ::1)
+# unless `allow_remote = true` is set: the admin API has no TLS yet.
+# [admin]
+# listen = "127.0.0.1:9901"
+# token_sha256 = "<sha256 from dwarpal new-key>"
 
 [[upstream]]
 name = "users"

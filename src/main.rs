@@ -20,6 +20,7 @@ USAGE:
     dwarpal run --config <file>        Start the gateway
     dwarpal validate --config <file>   Check a config file and exit
     dwarpal hash-key                   Read an API key on stdin, print its SHA-256
+    dwarpal new-key                    Make a random key or admin token and its SHA-256
 ";
 
 fn config_path(args: &[String]) -> Option<PathBuf> {
@@ -78,6 +79,18 @@ fn main() -> ExitCode {
             println!("{}", auth::hash_key_hex(key));
             ExitCode::SUCCESS
         }
+        Some("new-key") => match auth::generate_key() {
+            Ok(key) => {
+                println!("key:    {key}");
+                println!("sha256: {}", auth::hash_key_hex(&key));
+                eprintln!("Put the sha256 line in the config. The key is not stored anywhere.");
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("dwarpal: no random source");
+                ExitCode::from(1)
+            }
+        },
         _ => {
             eprint!("{USAGE}");
             ExitCode::from(2)

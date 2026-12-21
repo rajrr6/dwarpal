@@ -139,8 +139,17 @@ pub struct AdminConfig {
     /// Address for the admin API and dashboard. Keep it on a private
     /// network or loopback, for example `127.0.0.1:9901`.
     pub listen: String,
-    /// Hex SHA-256 of the admin token. Make one with `dwarpal hash-key`.
+    /// Hex SHA-256 of the admin token. Make one with `dwarpal new-key`.
     pub token_sha256: String,
+    /// Allow a listen address other than loopback. The admin listener has
+    /// no TLS yet, so the token would cross the network in clear text: only
+    /// turn this on behind a trusted private network or a TLS proxy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_remote: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// A configuration problem, with enough context to fix it.
@@ -195,6 +204,14 @@ impl Config {
                 Err(_) => return err(format!("admin.listen '{}' is not ip:port", a.listen)),
                 Ok(addr) if Some(addr) == self.server.listen.parse::<SocketAddr>().ok() => {
                     return err("admin.listen must differ from server.listen");
+                }
+                Ok(addr) if !addr.ip().is_loopback() && !a.allow_remote => {
+                    return err(format!(
+                        "admin.listen '{}' is not a loopback address; the admin API has no \
+                         TLS yet, so keep it on 127.0.0.1 or ::1, or set \
+                         admin.allow_remote = true to accept the risk",
+                        a.listen
+                    ));
                 }
                 Ok(_) => {}
             }
@@ -442,6 +459,19 @@ key_sha256 = "{HASH}"
             base()
         );
         assert!(Config::from_toml(&ok).unwrap().admin.is_some());
+        let remote = ok.replace("127.0.0.1:9901", "0.0.0.0:9901");
+        assert!(
+            Config::from_toml(&remote)
+                .unwrap_err()
+                .0
+                .contains("loopback")
+        );
+        let allowed = remote.replace("[admin]\n", "[admin]\nallow_remote = true\n");
+        let cfg = Config::from_toml(&allowed).unwrap();
+        assert!(cfg.admin.as_ref().unwrap().allow_remote);
+        assert_eq!(Config::from_toml(&cfg.to_toml().unwrap()).unwrap(), cfg);
+        let v6 = ok.replace("127.0.0.1:9901", "[::1]:9901");
+        assert!(Config::from_toml(&v6).is_ok());
         let same = ok.replace("127.0.0.1:9901", "127.0.0.1:8080");
         assert!(Config::from_toml(&same).unwrap_err().0.contains("differ"));
         let bad = ok.replace(

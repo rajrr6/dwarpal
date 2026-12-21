@@ -86,6 +86,7 @@ fn apply_error(e: ApplyError) -> AdminResponse {
         ApplyError::Invalid(m) => error_response(400, "invalid_config", m),
         ApplyError::NeedsRestart(m) => error_response(409, "needs_restart", m),
         ApplyError::Io(m) => error_response(500, "io_error", m),
+        ApplyError::FileChanged(m) => error_response(409, "config_file_changed", m),
     }
 }
 
@@ -137,11 +138,8 @@ fn parse<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, AdminResponse> 
     serde_json::from_slice(body).map_err(|e| error_response(400, "invalid_json", e.to_string()))
 }
 
-/// A new API key: `dwp_` and 64 hex characters (256 random bits).
 fn generate_key() -> Result<String, AdminResponse> {
-    let mut b = [0u8; 32];
-    getrandom::fill(&mut b).map_err(|_| error_response(500, "rng_error", "no random source"))?;
-    Ok(format!("dwp_{}", hex::encode(b)))
+    auth::generate_key().map_err(|_| error_response(500, "rng_error", "no random source"))
 }
 
 fn audit(client_ip: &str, action: &str, target: &str, ok: bool, detail: &str) {
@@ -175,55 +173,67 @@ impl AdminApp {
 
     /// Routes one admin request. Public so tests can call it directly.
     pub async fn handle(&self, req: AdminRequest) -> AdminResponse {
-        match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/") | ("GET", "/index.html") => {
-                return AdminResponse {
-                    status: 200,
-                    content_type: "text/html; charset=utf-8",
-                    body: INDEX_HTML.into(),
-                };
-            }
-            ("GET", "/app.js") => {
-                return AdminResponse {
-                    status: 200,
-                    content_type: "text/javascript; charset=utf-8",
-                    body: APP_JS.into(),
-                };
-            }
-            ("GET", "/app.css") => {
-                return AdminResponse {
-                    status: 200,
-                    content_type: "text/css; charset=utf-8",
-                    body: APP_CSS.into(),
-                };
-            }
-            _ => {}
+        if let Some(page) = static_file(&req.method, &req.path) {
+            return page;
         }
-        if !req.path.starts_with("/api/") {
-            return error_response(404, "not_found", "no such page");
+        if let Some(refused) = self.gate(&req.path, req.authorization.as_deref(), &req.client_ip) {
+            return refused;
         }
+        self.api(req).await
+    }
+}
 
-        let rt = self.shared.current();
-        let throttle_key = format!("admin-login|{}", req.client_ip);
+/// The dashboard's own files, which need no token and hold no data.
+fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
+    let (content_type, body) = match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => ("text/html; charset=utf-8", INDEX_HTML),
+        ("GET", "/app.js") => ("text/javascript; charset=utf-8", APP_JS),
+        ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),
+        _ => return None,
+    };
+    Some(AdminResponse {
+        status: 200,
+        content_type,
+        body: body.into(),
+    })
+}
+
+impl AdminApp {
+    /// Refuses a request that is not for the API or has no valid admin token,
+    /// and throttles failed logins per client IP. Runs before the body is
+    /// read, so an unauthenticated client cannot make the gateway buffer one.
+    fn gate(
+        &self,
+        path: &str,
+        authorization: Option<&str>,
+        client_ip: &str,
+    ) -> Option<AdminResponse> {
+        if !path.starts_with("/api/") {
+            return Some(error_response(404, "not_found", "no such page"));
+        }
+        let throttle_key = format!("admin-login|{client_ip}");
         if !self.shared.limiter.has_token(&throttle_key, &LOGIN_LIMIT) {
-            return error_response(
+            return Some(error_response(
                 429,
                 "too_many_attempts",
                 "too many failed logins; wait and try again",
-            );
+            ));
         }
-        if !self.authorized(&rt, req.authorization.as_deref()) {
+        if !self.authorized(&self.shared.current(), authorization) {
             self.shared.limiter.check(&throttle_key, &LOGIN_LIMIT);
-            audit(
-                &req.client_ip,
-                "login",
-                "",
-                false,
-                "bad or missing admin token",
-            );
-            return error_response(401, "unauthorized", "missing or invalid admin token");
+            audit(client_ip, "login", "", false, "bad or missing admin token");
+            return Some(error_response(
+                401,
+                "unauthorized",
+                "missing or invalid admin token",
+            ));
         }
+        None
+    }
 
+    /// Serves an API call that already passed `gate`.
+    async fn api(&self, req: AdminRequest) -> AdminResponse {
+        let rt = self.shared.current();
         let segments: Vec<&str> = req.path.trim_start_matches("/api/").split('/').collect();
         let method = req.method.as_str();
         let ip = req.client_ip.as_str();
@@ -448,6 +458,24 @@ impl AdminApp {
     }
 }
 
+/// Reads the whole request body, or `None` if it is over `MAX_BODY` or
+/// cannot be read.
+async fn read_body(session: &mut ServerSession) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        match session.read_request_body().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > MAX_BODY {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Some(body),
+            Err(_) => return None,
+        }
+    }
+}
+
 #[async_trait]
 impl ServeHttp for AdminApp {
     async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
@@ -465,41 +493,34 @@ impl ServeHttp for AdminApp {
             .map(|a| a.ip().to_string())
             .unwrap_or_default();
 
-        let mut body = Vec::new();
-        let mut too_big = false;
-        loop {
-            match session.read_request_body().await {
-                Ok(Some(chunk)) => {
-                    if body.len() + chunk.len() > MAX_BODY {
-                        too_big = true;
-                        break;
-                    }
-                    body.extend_from_slice(&chunk);
+        let resp = if let Some(page) = static_file(&method, &path) {
+            page
+        } else if let Some(refused) = self.gate(&path, authorization.as_deref(), &client_ip) {
+            // Refused before the body is read; drop the connection rather
+            // than leave an unread body on it.
+            session.set_keepalive(None);
+            refused
+        } else {
+            match read_body(session).await {
+                Some(body) => {
+                    self.api(AdminRequest {
+                        method,
+                        path,
+                        authorization,
+                        client_ip,
+                        body,
+                    })
+                    .await
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    too_big = true;
-                    break;
+                None => {
+                    session.set_keepalive(None);
+                    error_response(
+                        413,
+                        "body_too_large",
+                        "request body is over 1 MiB or unreadable",
+                    )
                 }
             }
-        }
-
-        let resp = if too_big {
-            session.set_keepalive(None);
-            error_response(
-                413,
-                "body_too_large",
-                "request body is over 1 MiB or unreadable",
-            )
-        } else {
-            self.handle(AdminRequest {
-                method,
-                path,
-                authorization,
-                client_ip,
-                body,
-            })
-            .await
         };
 
         let mut b = Response::builder()
