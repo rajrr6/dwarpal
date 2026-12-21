@@ -347,6 +347,31 @@ impl ProxyHttp for Gateway {
         let server = &ctx.rt.cfg.server;
         upstream_request.remove_header(server.api_key_header.as_str());
         upstream_request.remove_header(server.consumer_header.as_str());
+        // Many upstreams read `x_consumer_name` as `x-consumer-name`, so the
+        // underscore spellings of the headers the gateway sets go too.
+        let spoofs: Vec<_> = upstream_request
+            .headers
+            .keys()
+            .filter(|n| {
+                let n = n.as_str().as_bytes();
+                n.contains(&b'_')
+                    && [
+                        server.api_key_header.as_str(),
+                        server.consumer_header.as_str(),
+                        "x-request-id",
+                        "x-forwarded-for",
+                        "x-forwarded-proto",
+                        "traceparent",
+                        "tracestate",
+                    ]
+                    .iter()
+                    .any(|h| crate::fastcore::eq_hdr(n, h))
+            })
+            .cloned()
+            .collect();
+        for name in spoofs {
+            upstream_request.remove_header(&name);
+        }
         if let Some(c) = &ctx.consumer {
             upstream_request.insert_header(server.consumer_header.clone(), c.as_str())?;
         }
