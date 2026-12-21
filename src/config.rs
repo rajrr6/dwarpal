@@ -135,6 +135,79 @@ pub struct AcmeConfig {
     /// for a private certificate authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<String>,
+    /// How to prove control of the names: `http-01` (default; the plain
+    /// listener on port 80), `tls-alpn-01` (the HTTPS listener on port
+    /// 443, core engine) or `dns-01` (a TXT record, needed for wildcards).
+    #[serde(default, skip_serializing_if = "AcmeChallenge::is_default")]
+    pub challenge: AcmeChallenge,
+    /// The DNS provider for `dns-01`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+pub enum AcmeChallenge {
+    #[default]
+    #[serde(rename = "http-01")]
+    Http01,
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn01,
+    #[serde(rename = "dns-01")]
+    Dns01,
+}
+
+impl AcmeChallenge {
+    fn is_default(&self) -> bool {
+        *self == AcmeChallenge::Http01
+    }
+}
+
+/// Where `dns-01` puts its TXT records.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsConfig {
+    pub provider: DnsProvider,
+    /// `cloudflare`: a file holding an API token with DNS edit rights on
+    /// the zone. A file, so the token stays out of the config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token_file: Option<String>,
+    /// `cloudflare`: the API base URL, for tests.
+    #[serde(
+        default = "default_cloudflare_api",
+        skip_serializing_if = "is_cloudflare_api"
+    )]
+    pub api_url: String,
+    /// `command`: a program and its arguments. It is run with `add` or
+    /// `remove`, the record name and its value appended, and must exit 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Seconds to wait after adding the records before the certificate
+    /// authority looks them up (default 30).
+    #[serde(default = "default_propagation_secs")]
+    pub propagation_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsProvider {
+    /// Cloudflare's DNS API.
+    Cloudflare,
+    /// Any DNS service, through a program of your own.
+    Command,
+}
+
+pub const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
+
+fn default_cloudflare_api() -> String {
+    CLOUDFLARE_API.to_string()
+}
+
+fn is_cloudflare_api(v: &str) -> bool {
+    v == CLOUDFLARE_API
+}
+
+fn default_propagation_secs() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -385,11 +458,53 @@ fn validate_tracing(t: &TracingConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_acme(a: &AcmeConfig) -> Result<(), ConfigError> {
+fn validate_dns(d: &DnsConfig) -> Result<(), ConfigError> {
+    match d.provider {
+        DnsProvider::Cloudflare => {
+            if d.api_token_file.as_deref().is_none_or(str::is_empty) {
+                return err("server.tls.acme.dns: provider \"cloudflare\" needs api_token_file");
+            }
+            if !d.command.is_empty() {
+                return err("server.tls.acme.dns.command is only for provider \"command\"");
+            }
+            let url = crate::http_client::Url::parse(&d.api_url)
+                .map_err(|e| ConfigError(format!("server.tls.acme.dns.api_url: {e}")))?;
+            if !url.tls && !url.is_loopback() {
+                return err("server.tls.acme.dns.api_url must be https://, except on loopback");
+            }
+        }
+        DnsProvider::Command => {
+            if d.command.first().is_none_or(|c| c.is_empty()) {
+                return err("server.tls.acme.dns: provider \"command\" needs command");
+            }
+            if d.api_token_file.is_some() {
+                return err(
+                    "server.tls.acme.dns.api_token_file is only for provider \"cloudflare\"",
+                );
+            }
+        }
+    }
+    if d.propagation_secs > 600 {
+        return err("server.tls.acme.dns.propagation_secs must be at most 600");
+    }
+    Ok(())
+}
+
+fn validate_acme(a: &AcmeConfig, engine: Engine) -> Result<(), ConfigError> {
     if a.domains.is_empty() {
         return err("server.tls.acme.domains needs at least one name");
     }
     for d in &a.domains {
+        // A wildcard is one leading "*." on a name of at least two labels.
+        let (wildcard, d) = match d.strip_prefix("*.") {
+            Some(rest) => (true, rest),
+            None => (false, d.as_str()),
+        };
+        if wildcard && a.challenge != AcmeChallenge::Dns01 {
+            return err(format!(
+                "server.tls.acme.domains: '*.{d}' is a wildcard, which needs challenge = \"dns-01\""
+            ));
+        }
         let ok = !d.is_empty()
             && d.len() <= 253
             && d.contains('.')
@@ -403,10 +518,23 @@ fn validate_acme(a: &AcmeConfig) -> Result<(), ConfigError> {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             });
         if !ok {
-            return err(format!(
-                "server.tls.acme.domains: '{d}' is not a DNS name (wildcards need DNS challenges, which Dwarpal does not do yet)"
-            ));
+            return err(format!("server.tls.acme.domains: '{d}' is not a DNS name"));
         }
+    }
+    match (a.challenge, &a.dns) {
+        (AcmeChallenge::Dns01, None) => {
+            return err(
+                "server.tls.acme: challenge = \"dns-01\" needs a [server.tls.acme.dns] section",
+            );
+        }
+        (AcmeChallenge::Dns01, Some(dns)) => validate_dns(dns)?,
+        (_, Some(_)) => {
+            return err("server.tls.acme.dns is only for challenge = \"dns-01\"");
+        }
+        (AcmeChallenge::TlsAlpn01, None) if engine == Engine::Pingora => {
+            return err("server.tls.acme: challenge = \"tls-alpn-01\" needs the core engine");
+        }
+        _ => {}
     }
     for c in &a.contact {
         if !c.contains('@') || c.contains(char::is_whitespace) || c.starts_with("mailto:") {
@@ -562,7 +690,7 @@ impl Config {
                 Some(_) if !t.cert_file.is_empty() || !t.key_file.is_empty() => {
                     return err("server.tls takes cert_file and key_file or acme, not both");
                 }
-                Some(a) => validate_acme(a)?,
+                Some(a) => validate_acme(a, self.server.engine)?,
             }
             if t.http3 && self.server.engine == Engine::Pingora {
                 return err("server.tls.http3 needs the core engine");
@@ -807,6 +935,46 @@ key_sha256 = "{HASH}"
     }
 
     #[test]
+    fn checks_acme_challenges() {
+        let cfg = |engine: &str, acme: &str| {
+            Config::from_toml(&format!(
+                "[server]\nlisten = \"127.0.0.1:8080\"\nengine = \"{engine}\"\n\n[server.tls]\nlisten = \"127.0.0.1:8443\"\n\n[server.tls.acme]\ncache_dir = \"/x\"\nterms_agreed = true\n{acme}\n"
+            ))
+        };
+        let dns_cf = "[server.tls.acme.dns]\nprovider = \"cloudflare\"\napi_token_file = \"/t\"";
+        let dns_cmd = "[server.tls.acme.dns]\nprovider = \"command\"\ncommand = [\"/hook\"]";
+        // Wildcards with dns-01, on both engines.
+        for engine in ["core", "pingora"] {
+            let ok = format!(
+                "domains = [\"*.example.com\", \"example.com\"]\nchallenge = \"dns-01\"\n{dns_cf}"
+            );
+            assert!(cfg(engine, &ok).is_ok(), "{engine}");
+        }
+        let ok = format!("domains = [\"a.example\"]\nchallenge = \"dns-01\"\n{dns_cmd}");
+        assert!(cfg("core", &ok).is_ok());
+        assert!(
+            cfg(
+                "core",
+                "domains = [\"a.example\"]\nchallenge = \"tls-alpn-01\""
+            )
+            .is_ok()
+        );
+        for (engine, acme, want) in [
+            ("pingora", "domains = [\"a.example\"]\nchallenge = \"tls-alpn-01\"".to_string(), "core engine"),
+            ("core", "domains = [\"a.example\"]\nchallenge = \"dns-01\"".to_string(), "needs a [server.tls.acme.dns]"),
+            ("core", format!("domains = [\"a.example\"]\n{dns_cf}"), "only for challenge"),
+            ("core", "domains = [\"*.*.example\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]\nprovider = \"command\"\ncommand = [\"/h\"]".to_string(), "not a DNS name"),
+            ("core", "domains = [\"a.example\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]\nprovider = \"cloudflare\"".to_string(), "api_token_file"),
+            ("core", "domains = [\"a.example\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]\nprovider = \"command\"".to_string(), "needs command"),
+            ("core", "domains = [\"a.example\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]\nprovider = \"cloudflare\"\napi_token_file = \"/t\"\napi_url = \"http://dns.example\"".to_string(), "https://"),
+            ("core", "domains = [\"a.example\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]\nprovider = \"command\"\ncommand = [\"/h\"]\npropagation_secs = 9999".to_string(), "at most 600"),
+        ] {
+            let e = cfg(engine, &acme).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        }
+    }
+
+    #[test]
     fn checks_admin_and_metrics_tls() {
         let hash = "a".repeat(64);
         let cfg = |server_tls: bool, admin: &str, metrics: &str| {
@@ -897,7 +1065,7 @@ listen = "127.0.0.1:8080"
             ),
             (
                 "domains = [\"*.example.com\"]\ncache_dir = \"/x\"\nterms_agreed = true",
-                "not a DNS name",
+                "needs challenge = \"dns-01\"",
             ),
             (
                 "domains = [\"localhost\"]\ncache_dir = \"/x\"\nterms_agreed = true",

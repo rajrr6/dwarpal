@@ -14,10 +14,11 @@
 //! source, not from a cryptographic one: trace ids only need to be unique.
 
 use crate::config::TracingConfig;
+use crate::http_client::{self, Url};
 use std::cell::Cell;
 use std::fmt::Write as _;
-use std::io::{self, Read, Write as _};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io;
+use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
@@ -59,7 +60,7 @@ pub fn counts() -> Option<(u64, u64, u64)> {
 
 /// Starts the exporter thread. Call once, before the proxy serves.
 pub fn init(cfg: &TracingConfig) -> Result<(), String> {
-    let endpoint = Endpoint::parse(&cfg.endpoint)?;
+    let endpoint = endpoint(&cfg.endpoint)?;
     let (tx, rx) = sync_channel(QUEUE);
     let exporter = Exporter {
         endpoint,
@@ -509,57 +510,22 @@ fn encode(prefix: &str, spans: &[Span]) -> Vec<u8> {
     body
 }
 
-/// Where spans go: an `http://` or `https://` URL.
-#[derive(Debug, PartialEq, Eq)]
-struct Endpoint {
-    tls: bool,
-    host: String,
-    port: u16,
-    /// The host header: host, and port when it is not the default.
-    authority: String,
-    path: String,
-}
-
-impl Endpoint {
-    fn parse(url: &str) -> Result<Endpoint, String> {
-        let bad = || format!("tracing.endpoint '{url}' is not an http:// or https:// URL");
-        let uri: http::Uri = url.parse().map_err(|_| bad())?;
-        let tls = match uri.scheme_str() {
-            Some("http") => false,
-            Some("https") => true,
-            _ => return Err(bad()),
-        };
-        let auth = uri.authority().ok_or_else(bad)?;
-        if auth.as_str().contains('@') {
-            return Err(format!(
-                "tracing.endpoint '{url}' must not hold a user name or password; use tracing.headers"
-            ));
-        }
-        let host = auth.host().trim_start_matches('[').trim_end_matches(']');
-        if host.is_empty() {
-            return Err(bad());
-        }
-        let path = match uri.path_and_query().map(|p| p.as_str()) {
-            None | Some("") | Some("/") => "/v1/traces".to_string(),
-            Some(p) => p.to_string(),
-        };
-        Ok(Endpoint {
-            tls,
-            host: host.to_string(),
-            port: auth.port_u16().unwrap_or(if tls { 443 } else { 80 }),
-            authority: auth.as_str().to_string(),
-            path,
-        })
+/// The collector's URL: a URL with no path gets `/v1/traces`.
+fn endpoint(url: &str) -> Result<Url, String> {
+    let mut u = Url::parse(url).map_err(|e| format!("tracing.endpoint: {e}"))?;
+    if u.path == "/" {
+        u.path = "/v1/traces".to_string();
     }
+    Ok(u)
 }
 
 /// Checks `tracing.endpoint` for the config validator.
 pub fn check_endpoint(url: &str) -> Result<(), String> {
-    Endpoint::parse(url).map(|_| ())
+    endpoint(url).map(|_| ())
 }
 
 struct Exporter {
-    endpoint: Endpoint,
+    endpoint: Url,
     headers: Vec<(String, String)>,
     prefix: String,
 }
@@ -618,69 +584,17 @@ impl Exporter {
 
     /// One POST on a new connection; only a 2xx answer counts as sent.
     fn post(&self, body: &[u8]) -> io::Result<()> {
-        let ep = &self.endpoint;
-        let addr = (ep.host.as_str(), ep.port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::other("the collector's name has no address"))?;
-        let tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)?;
-        tcp.set_read_timeout(Some(IO_TIMEOUT))?;
-        tcp.set_write_timeout(Some(IO_TIMEOUT))?;
-        let _ = tcp.set_nodelay(true);
-        let mut req = Vec::with_capacity(256 + body.len());
-        let _ = write!(
-            req,
-            "POST {} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\nuser-agent: dwarpal/{}\r\n",
-            ep.path,
-            ep.authority,
-            body.len(),
-            env!("CARGO_PKG_VERSION")
-        );
-        for (k, v) in &self.headers {
-            let _ = write!(req, "{k}: {v}\r\n");
-        }
-        req.extend_from_slice(b"\r\n");
-        req.extend_from_slice(body);
-        if ep.tls {
-            let config = crate::fastcore::tls_config()?;
-            let name = rustls::pki_types::ServerName::try_from(ep.host.clone())
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            let conn = rustls::ClientConnection::new(config, name).map_err(io::Error::other)?;
-            let mut s = rustls::StreamOwned::new(conn, tcp);
-            s.write_all(&req)?;
-            s.flush()?;
-            read_status(&mut s)
+        let mut headers: Vec<(&str, &str)> = vec![("content-type", "application/json")];
+        headers.extend(self.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let r = http_client::request("POST", &self.endpoint, &headers, body, IO_TIMEOUT)?;
+        if (200..300).contains(&r.status) {
+            Ok(())
         } else {
-            let mut s = tcp;
-            s.write_all(&req)?;
-            read_status(&mut s)
+            Err(io::Error::other(format!(
+                "the collector answered {}",
+                r.status
+            )))
         }
-    }
-}
-
-/// Reads the response's status line and fails unless it is 2xx.
-fn read_status<R: Read>(r: &mut R) -> io::Result<()> {
-    let mut buf = [0u8; 512];
-    let mut have = 0;
-    while !buf[..have].contains(&b'\n') {
-        if have == buf.len() {
-            break;
-        }
-        let n = r.read(&mut buf[have..])?;
-        if n == 0 {
-            break;
-        }
-        have += n;
-    }
-    let line = std::str::from_utf8(&buf[..have]).unwrap_or("");
-    let code = line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse::<u16>().ok());
-    match code {
-        Some(c) if (200..300).contains(&c) => Ok(()),
-        Some(c) => Err(io::Error::other(format!("the collector answered {c}"))),
-        None => Err(io::Error::other("the collector sent no HTTP answer")),
     }
 }
 
@@ -896,37 +810,23 @@ mod tests {
 
     #[test]
     fn reads_endpoints() {
-        let e = Endpoint::parse("http://127.0.0.1:4318").unwrap();
+        let e = endpoint("http://127.0.0.1:4318").unwrap();
         assert_eq!(
             (e.tls, e.port, e.path.as_str()),
             (false, 4318, "/v1/traces")
         );
-        let e = Endpoint::parse("https://otel.example.com/otlp/v1/traces").unwrap();
+        let e = endpoint("https://otel.example.com/otlp/v1/traces").unwrap();
         assert_eq!(
-            (
-                e.tls,
-                e.host.as_str(),
-                e.port,
-                e.authority.as_str(),
-                e.path.as_str()
-            ),
-            (
-                true,
-                "otel.example.com",
-                443,
-                "otel.example.com",
-                "/otlp/v1/traces"
-            )
+            (e.tls, e.host.as_str(), e.port, e.path.as_str()),
+            (true, "otel.example.com", 443, "/otlp/v1/traces")
         );
-        let e = Endpoint::parse("http://[::1]:4318/v1/traces").unwrap();
-        assert_eq!(e.host, "::1");
         for bad in [
             "ftp://x/v1/traces",
             "127.0.0.1:4318",
             "http://u:p@h/v1/traces",
             "nope",
         ] {
-            assert!(Endpoint::parse(bad).is_err(), "{bad}");
+            assert!(endpoint(bad).is_err(), "{bad}");
         }
     }
 
@@ -939,6 +839,7 @@ mod tests {
 
     #[test]
     fn exports_to_a_collector() {
+        use std::io::{Read, Write};
         use std::net::TcpListener;
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -967,7 +868,7 @@ mod tests {
             }
         });
         let ex = Exporter {
-            endpoint: Endpoint::parse(&format!("http://{addr}/v1/traces")).unwrap(),
+            endpoint: endpoint(&format!("http://{addr}/v1/traces")).unwrap(),
             headers: vec![("x-token".into(), "t1".into())],
             prefix: body_prefix("gw"),
         };

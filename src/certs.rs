@@ -9,7 +9,7 @@
 //! ask [`CertResolver`] for the certificate on every handshake, so a new
 //! one is used from the next connection on, with no restart.
 
-use crate::config::{AcmeConfig, ServerTls};
+use crate::config::{AcmeChallenge, AcmeConfig, ServerTls};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use rustls::pki_types::pem::PemObject;
@@ -21,17 +21,28 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The ALPN protocol of ACME's TLS-ALPN-01 challenge (RFC 8737).
+pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
+
 /// Hands out the current certificate on every TLS handshake.
 #[derive(Debug)]
 pub struct CertResolver {
     current: ArcSwap<CertifiedKey>,
+    /// Answers TLS-ALPN-01 checks, so the listener must offer `acme-tls/1`.
+    alpn_challenges: bool,
 }
 
 impl CertResolver {
     pub fn new(key: CertifiedKey) -> Arc<CertResolver> {
         Arc::new(CertResolver {
             current: ArcSwap::from_pointee(key),
+            alpn_challenges: false,
         })
+    }
+
+    /// True when this resolver answers TLS-ALPN-01 checks.
+    pub fn takes_alpn_challenges(&self) -> bool {
+        self.alpn_challenges
     }
 
     /// Uses `key` from the next handshake on.
@@ -46,9 +57,43 @@ impl CertResolver {
 }
 
 impl ResolvesServerCert for CertResolver {
-    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // A TLS-ALPN-01 check gets the challenge certificate for its name,
+        // or no handshake at all.
+        if hello
+            .alpn()
+            .is_some_and(|mut protocols| protocols.any(|p| p == ACME_TLS_ALPN))
+        {
+            let name = hello.server_name()?.to_ascii_lowercase();
+            return alpn_challenges().get(&name).map(|c| Arc::clone(&c));
+        }
         Some(self.current.load_full())
     }
+}
+
+/// TLS-ALPN-01 challenge certificates waiting to be checked, by domain.
+fn alpn_challenges() -> &'static DashMap<String, Arc<CertifiedKey>> {
+    static MAP: OnceLock<DashMap<String, Arc<CertifiedKey>>> = OnceLock::new();
+    MAP.get_or_init(DashMap::new)
+}
+
+/// The self-signed certificate that answers a TLS-ALPN-01 check: the
+/// domain, and the SHA-256 of the key authorization in the acmeIdentifier
+/// extension.
+fn alpn_challenge_cert(domain: &str, digest: &[u8]) -> io::Result<CertifiedKey> {
+    let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).map_err(invalid)?;
+    params.custom_extensions = vec![rcgen::CustomExtension::new_acme_identifier(digest)];
+    let key = rcgen::KeyPair::generate().map_err(invalid)?;
+    let cert = params.self_signed(&key).map_err(invalid)?;
+    // Not through `certified_key`: its check parses the certificate with
+    // webpki, which refuses the critical acmeIdentifier extension.
+    let der = PrivateKeyDer::try_from(key.serialize_der()).map_err(invalid)?;
+    #[allow(deprecated)]
+    let signer = rustls::crypto::ring::default_provider()
+        .key_provider
+        .load_private_key(der)
+        .map_err(invalid)?;
+    Ok(CertifiedKey::new(vec![cert.der().clone()], signer))
 }
 
 fn invalid(what: impl std::fmt::Display) -> io::Error {
@@ -233,9 +278,12 @@ pub fn from_acme(acme: &AcmeConfig) -> io::Result<Arc<CertResolver>> {
         },
         _ => None,
     };
-    let resolver = CertResolver::new(match cached {
-        Some(k) => k,
-        None => placeholder(&acme.domains)?,
+    let resolver = Arc::new(CertResolver {
+        current: ArcSwap::from_pointee(match cached {
+            Some(k) => k,
+            None => placeholder(&acme.domains)?,
+        }),
+        alpn_challenges: acme.challenge == AcmeChallenge::TlsAlpn01,
     });
     let (acme, r) = (acme.clone(), Arc::clone(&resolver));
     std::thread::Builder::new()
@@ -373,27 +421,96 @@ async fn issue(
         .map(|d| Identifier::Dns(d.clone()))
         .collect();
     let mut order = account.new_order(&NewOrder::new(&ids)).await?;
+    let kind = match acme.challenge {
+        AcmeChallenge::Http01 => ChallengeType::Http01,
+        AcmeChallenge::TlsAlpn01 => ChallengeType::TlsAlpn01,
+        AcmeChallenge::Dns01 => ChallengeType::Dns01,
+    };
+    // What to take down once the order is decided, however it ends.
     let mut tokens = Vec::new();
-    let mut auths = order.authorizations();
-    while let Some(auth) = auths.next().await {
-        let mut auth = auth?;
-        if auth.status == AuthorizationStatus::Valid {
-            continue;
+    let mut alpn_names = Vec::new();
+    let mut records = Vec::new();
+    let prepared: Result<(), Box<dyn std::error::Error>> = async {
+        let mut auths = order.authorizations();
+        while let Some(auth) = auths.next().await {
+            let mut auth = auth?;
+            if auth.status == AuthorizationStatus::Valid {
+                continue;
+            }
+            let mut challenge = auth.challenge(kind.clone()).ok_or_else(|| {
+                format!("the certificate authority offered no {kind:?} challenge")
+            })?;
+            let domain = match challenge.identifier().identifier {
+                Identifier::Dns(d) => d.clone(),
+                other => return Err(format!("cannot answer for {other:?}").into()),
+            };
+            let key_auth = challenge.key_authorization();
+            match acme.challenge {
+                AcmeChallenge::Http01 => {
+                    challenges().insert(challenge.token.clone(), key_auth.as_str().to_string());
+                    tokens.push(challenge.token.clone());
+                }
+                AcmeChallenge::TlsAlpn01 => {
+                    let name = domain.to_ascii_lowercase();
+                    let cert = alpn_challenge_cert(&name, key_auth.digest().as_ref())?;
+                    alpn_challenges().insert(name.clone(), Arc::new(cert));
+                    alpn_names.push(name);
+                }
+                AcmeChallenge::Dns01 => {
+                    let dns = acme.dns.clone().ok_or("dns-01 without a DNS provider")?;
+                    let (name, value) = (crate::dns::challenge_name(&domain), key_auth.dns_value());
+                    let record =
+                        tokio::task::spawn_blocking(move || crate::dns::add(&dns, &name, &value))
+                            .await??;
+                    records.push(record);
+                }
+            }
+            if acme.challenge != AcmeChallenge::Dns01 {
+                challenge.set_ready().await?;
+            }
         }
-        let mut challenge = auth
-            .challenge(ChallengeType::Http01)
-            .ok_or("the certificate authority offered no HTTP-01 challenge")?;
-        let answer = challenge.key_authorization().as_str().to_string();
-        challenges().insert(challenge.token.clone(), answer);
-        tokens.push(challenge.token.clone());
-        challenge.set_ready().await?;
+        if acme.challenge == AcmeChallenge::Dns01 {
+            // Give the records time to reach the DNS servers, then tell
+            // the certificate authority to look.
+            let wait = acme.dns.as_ref().map(|d| d.propagation_secs).unwrap_or(0);
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let mut auths = order.authorizations();
+            while let Some(auth) = auths.next().await {
+                let mut auth = auth?;
+                if auth.status == AuthorizationStatus::Valid {
+                    continue;
+                }
+                if let Some(mut challenge) = auth.challenge(ChallengeType::Dns01) {
+                    challenge.set_ready().await?;
+                }
+            }
+        }
+        Ok(())
     }
-    let retry = RetryPolicy::new().timeout(Duration::from_secs(120));
-    let status = order.poll_ready(&retry).await;
+    .await;
+    let retry = RetryPolicy::new().timeout(Duration::from_secs(180));
+    let status = match prepared {
+        Ok(()) => order.poll_ready(&retry).await.map_err(Into::into),
+        Err(e) => Err(e),
+    };
     for t in &tokens {
         challenges().remove(t);
     }
-    let status = status?;
+    for n in &alpn_names {
+        alpn_challenges().remove(n);
+    }
+    if let Some(dns) = acme.dns.clone() {
+        let records = std::mem::take(&mut records);
+        let _ = tokio::task::spawn_blocking(move || {
+            for r in &records {
+                if let Err(e) = crate::dns::remove(&dns, r) {
+                    log::warn!("could not remove the ACME TXT record {}: {e}", r.name);
+                }
+            }
+        })
+        .await;
+    }
+    let status: OrderStatus = status?;
     if status != OrderStatus::Ready {
         return Err(format!("the order ended as {status:?}").into());
     }

@@ -300,6 +300,7 @@ pub fn server_tls_config(
     // The same crypto provider as for upstream TLS; see `tls_config`.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let alpn_challenges = certs.takes_alpn_challenges();
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
@@ -310,6 +311,12 @@ pub fn server_tls_config(
     } else {
         vec![b"http/1.1".to_vec()]
     };
+    if alpn_challenges {
+        // Last, so a browser never picks it.
+        config
+            .alpn_protocols
+            .push(crate::certs::ACME_TLS_ALPN.to_vec());
+    }
     Ok(Arc::new(config))
 }
 
@@ -415,8 +422,13 @@ fn worker_main(
             if https {
                 let acceptor = acceptor.clone().expect("acceptor with TLS listener");
                 tokio::task::spawn_local(async move {
-                    if let Ok(Ok(tls)) = timeout(TLS_HANDSHAKE, acceptor.accept(stream)).await {
-                        if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                    if let Ok(Ok(mut tls)) = timeout(TLS_HANDSHAKE, acceptor.accept(stream)).await {
+                        let alpn = tls.get_ref().1.alpn_protocol();
+                        if alpn == Some(crate::certs::ACME_TLS_ALPN) {
+                            // The certificate authority's TLS-ALPN-01 check:
+                            // the handshake was the whole answer.
+                            let _ = tls.shutdown().await;
+                        } else if alpn == Some(b"h2") {
                             let _ = serve_h2(tls, peer, shared, worker).await;
                         } else {
                             let _ = serve(tls, peer, true, &shared, &worker).await;
