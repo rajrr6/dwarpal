@@ -293,6 +293,8 @@ is merged:
 | #16 OpenTelemetry tracing | every request traced against tracing off | −17% | −1% | −8% |
 | #17 HTTPS for admin and metrics, certificates on Pingora | this build against main, HTTPS, median of 3 (256 run again: the first had a noisy low) | −1% | 0% | −1% |
 | #19 TLS-ALPN-01, DNS-01 and wildcard certificates | this build against main, HTTPS, median of 3, second run (the first read −15%, −9%, −8% with runs that disagreed; the HTTPS request path did not change) | +7% | −4% | +15% |
+| #18 refuse non-canonical paths, underscore header spellings | this build against main, HTTP, median of 3 | +5% | 0% | −2% |
+| #25 JWT, mutual TLS, signed upstream requests | this build against main, HTTP, median of 3 | +3% | +6% | +2% |
 
 ## Design
 
