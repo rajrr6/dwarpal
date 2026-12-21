@@ -25,7 +25,16 @@ def main(base):
             row["p50"].append(d["latencyPercentiles"]["p50"] * 1000)
             row["p99"].append(d["latencyPercentiles"]["p99"] * 1000)
             row["bad"] += bad
-    order = {"baseline": 0, "dwarpal-base": 1, "dwarpal": 2, "dwarpal-tracing": 3, "nginx": 4, "kong": 5}
+    order = {
+        "baseline": 0,
+        "dwarpal-base": 1,
+        "dwarpal": 2,
+        "dwarpal-tracing": 3,
+        "dwarpal-base-keyed": 4,
+        "dwarpal-keyed": 5,
+        "nginx": 6,
+        "kong": 7,
+    }
     print(f"{len(runs)} runs. Requests per second as median (lowest to highest); latency medians.")
     print()
     print("| Connections | Target | Requests/s median | Lowest | Highest | p50 ms | p99 ms | Non-200 |")
@@ -51,6 +60,7 @@ def main(base):
                 print(f"| {c} | {pct:+.1f}% | {ahead} of {min(len(d), len(n))} |")
     compare(data, concs, "dwarpal", "dwarpal-base", "This build vs the older build")
     compare(data, concs, "dwarpal-tracing", "dwarpal", "Tracing on (every request) vs off")
+    compare(data, concs, "dwarpal-keyed", "dwarpal-base-keyed", "Behind an API key: this build vs the older build")
     env = runs[0] / "env.txt" if runs else None
     if env and env.exists():
         print()

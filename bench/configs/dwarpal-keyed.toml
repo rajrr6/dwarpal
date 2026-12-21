@@ -1,0 +1,23 @@
+# Dwarpal, core engine: the same route as dwarpal.toml, but it needs an
+# API key, so every request goes through key checks and the per-consumer
+# counters. bench/run.sh sends the key when KEY_HEADER is set.
+[server]
+listen = "0.0.0.0:8087"
+threads = 2
+access_log = false
+
+[[upstream]]
+name = "backend"
+targets = ["127.0.0.1:9000"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "api"
+path_prefix = "/api"
+upstream = "backend"
+auth = "api_key"
+
+# The key is bench-key-not-a-secret, written here only for benchmarks.
+[[api_key]]
+name = "bench"
+key_sha256 = "7157efe1c5ee2629c8624813004f4121dd011c59eefe2f8b0c698a850c69329c"

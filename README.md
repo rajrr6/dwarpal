@@ -452,6 +452,33 @@ is merged:
 | #23 WebAssembly plugin host | not run: the module is not on the request path yet | | | |
 | #24 developer portal | this build against main, HTTP, median of 5 (a first run read +3%, −2%, −4%). The benchmark route has no API key, so the new per-consumer counters never run there; the spread matches the machine's noise that night. A run on a keyed route is still to do | −5% | −5% | −1% |
 | #30 plugins in both engines | this build against main, HTTP, median of 5, no plugins configured (a first run read −6%, +19%, +10%). The only new work per request is a check of an empty plugin list; NGINX's own runs spread by up to 20% that night | −6% | +5% | +9% |
+| #32 consumer source header, LLM budgets by sign-in mode, security review | this build against main, HTTP, median of 5 (a first run of 3 read −4%, 0%, +2%) | −2% | +4% | +1% |
+
+### Main at 7ff2099, every protocol (Dec 22)
+
+The whole roadmap merged, against stock NGINX (`nginx:1.29.8`) and Kong
+(`kong/kong:3.9.1`, DB-less), median of 3 runs on the same shared 4-vCPU
+machine. Figures are Dwarpal's requests per second against NGINX's: above
+0% means Dwarpal was faster. Kong was run over plain HTTP only.
+
+| Protocol | 16 | 64 | 256 | Runs Dwarpal was ahead (16 / 64 / 256) |
+|---|---:|---:|---:|---|
+| HTTP/1.1 | +6% | +1% | +8% | 1 / 2 / 2 of 3 |
+| HTTPS (HTTP/1.1 over TLS) | +5% | +4% | −7% | 2 / 2 / 0 of 3 |
+| HTTP/2 | −2% | +18% | −1% | 2 / 2 / 1 of 3 |
+| HTTP/3 | +9% | +29% | +16% | 3 / 3 / 3 of 3 |
+
+Over plain HTTP, Kong served 34,664, 34,790 and 37,001 requests per second at
+16, 64 and 256 connections, against Dwarpal's 72,838, 80,553 and 87,884.
+
+Behind an API key, the build with the portal's per-consumer counters read
+−3%, +2% and −7% against the build before it (median of 3, wide spread).
+The counters add a map lookup and a few shared atomic adds per keyed
+request, so part of that may be real; keeping them per worker thread is a
+follow-up.
+
+These runs are on a shared cloud machine, where a few percent either way is
+noise. A claim of beating NGINX waits for dedicated hardware.
 
 ## Design
 
