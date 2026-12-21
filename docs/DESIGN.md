@@ -108,6 +108,24 @@ longer matches, so hand edits are never overwritten; reloading takes them in
 and clears the refusal. A save keeps the file's permissions and writes
 through a symlink.
 
+### Certificates
+
+`src/certs.rs` keeps the HTTPS certificate behind a rustls certificate
+resolver that both the TCP and the QUIC listeners ask on every handshake,
+so a new certificate is used from the next connection on.
+
+- **Files:** checked every 10 seconds; a changed pair that loads replaces
+  the old one, and one that fails is logged and ignored.
+- **ACME:** a background thread with its own runtime (`instant-acme`)
+  keeps an account and the certificate in `cache_dir`, written owner-only.
+  It starts from the cached certificate, or a self-signed placeholder until
+  the first one is issued, and renews once a third of the lifetime is left
+  (30 days for Let's Encrypt's 90-day certificates), retrying with backoff
+  from 30 seconds to 30 minutes. Challenges are HTTP-01: the core engine
+  answers `/.well-known/acme-challenge/` on the plain listener, which the
+  certificate authority reaches on port 80. `tests/acme/pebble.sh` checks
+  the whole flow against Pebble, Let's Encrypt's test server, in CI.
+
 ### Metrics
 
 `[metrics]` opens a listener that answers `GET /metrics` in Prometheus's
