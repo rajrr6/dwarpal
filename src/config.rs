@@ -1,0 +1,378 @@
+// Copyright 2026 The Dwarpal Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Gateway configuration: parsed from TOML and checked before the server starts.
+
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::Path;
+
+/// The whole gateway configuration file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub server: ServerConfig,
+    #[serde(default, rename = "upstream")]
+    pub upstreams: Vec<UpstreamConfig>,
+    #[serde(default, rename = "route")]
+    pub routes: Vec<RouteConfig>,
+    #[serde(default, rename = "api_key")]
+    pub api_keys: Vec<ApiKeyConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Address the gateway listens on, for example `0.0.0.0:8080`.
+    pub listen: String,
+    /// Worker threads for the proxy service. Defaults to the Pingora default.
+    #[serde(default)]
+    pub threads: Option<usize>,
+    /// Path the gateway answers itself, for load balancer liveness checks.
+    #[serde(default = "default_health_path")]
+    pub health_path: String,
+    /// Header that carries the client's API key.
+    #[serde(default = "default_api_key_header")]
+    pub api_key_header: String,
+    /// Header the gateway sets on upstream requests with the authenticated
+    /// consumer's name. Any copy sent by the client is removed first.
+    #[serde(default = "default_consumer_header")]
+    pub consumer_header: String,
+}
+
+fn default_health_path() -> String {
+    "/__dwarpal/health".to_string()
+}
+fn default_api_key_header() -> String {
+    "x-api-key".to_string()
+}
+fn default_consumer_header() -> String {
+    "x-consumer-name".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamConfig {
+    pub name: String,
+    /// `host:port` targets, load balanced round robin.
+    pub targets: Vec<String>,
+    /// Connect to the targets over TLS.
+    #[serde(default)]
+    pub tls: bool,
+    /// SNI and certificate name to use when `tls` is true.
+    #[serde(default)]
+    pub sni: String,
+    /// Seconds between TCP health checks. 0 turns health checks off.
+    #[serde(default = "default_health_interval")]
+    pub health_check_interval_secs: u64,
+}
+
+fn default_health_interval() -> u64 {
+    5
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    #[default]
+    None,
+    ApiKey,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConfig {
+    pub name: String,
+    /// Path prefix, matched on whole segments: `/users` matches `/users` and
+    /// `/users/42`, but not `/usersx`.
+    pub path_prefix: String,
+    /// Optional host to match: exact (`api.example.com`) or a leading
+    /// wildcard (`*.example.com`).
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Allowed methods. Empty means any method.
+    #[serde(default)]
+    pub methods: Vec<String>,
+    pub upstream: String,
+    /// Remove `path_prefix` from the path before forwarding.
+    #[serde(default)]
+    pub strip_prefix: bool,
+    #[serde(default)]
+    pub auth: AuthMode,
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitConfig {
+    /// Tokens added per second.
+    pub requests_per_second: f64,
+    /// Bucket size: the largest burst allowed after a quiet period.
+    pub burst: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiKeyConfig {
+    /// Consumer name, used in logs, limits and the consumer header.
+    pub name: String,
+    /// Hex SHA-256 of the key. Plain keys are never stored in config.
+    /// Make one with `dwarpal hash-key`.
+    pub key_sha256: String,
+    /// Optional per-consumer limit that replaces the route's limit.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
+    /// Routes this key may call. Empty means every `api_key` route.
+    #[serde(default)]
+    pub routes: Vec<String>,
+}
+
+/// A configuration problem, with enough context to fix it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+fn err<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
+    Err(ConfigError(msg.into()))
+}
+
+impl Config {
+    pub fn from_toml(text: &str) -> Result<Config, ConfigError> {
+        let cfg: Config =
+            toml::from_str(text).map_err(|e| ConfigError(format!("invalid config: {e}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Config, ConfigError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ConfigError(format!("cannot read {}: {e}", path.display())))?;
+        Config::from_toml(&text)
+    }
+
+    pub fn upstream(&self, name: &str) -> Option<&UpstreamConfig> {
+        self.upstreams.iter().find(|u| u.name == name)
+    }
+
+    /// Check everything that would otherwise fail at request time.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.server.listen.parse::<SocketAddr>().is_err() {
+            return err(format!(
+                "server.listen '{}' is not ip:port",
+                self.server.listen
+            ));
+        }
+        if !self.server.health_path.starts_with('/') {
+            return err("server.health_path must start with '/'");
+        }
+        for h in [&self.server.api_key_header, &self.server.consumer_header] {
+            if h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return err(format!("header name '{h}' is not valid"));
+            }
+        }
+
+        let mut names = HashSet::new();
+        for u in &self.upstreams {
+            if !names.insert(u.name.as_str()) {
+                return err(format!("upstream '{}' is defined twice", u.name));
+            }
+            if u.targets.is_empty() {
+                return err(format!("upstream '{}' has no targets", u.name));
+            }
+            for t in &u.targets {
+                if !valid_target(t) {
+                    return err(format!(
+                        "upstream '{}' target '{t}' is not host:port",
+                        u.name
+                    ));
+                }
+            }
+            if u.tls && u.sni.is_empty() {
+                return err(format!("upstream '{}' uses tls, so it needs sni", u.name));
+            }
+        }
+
+        let mut route_names = HashSet::new();
+        let mut needs_keys = false;
+        for r in &self.routes {
+            if !route_names.insert(r.name.as_str()) {
+                return err(format!("route '{}' is defined twice", r.name));
+            }
+            if !r.path_prefix.starts_with('/') {
+                return err(format!(
+                    "route '{}' path_prefix must start with '/'",
+                    r.name
+                ));
+            }
+            if r.path_prefix.starts_with(&self.server.health_path) {
+                return err(format!("route '{}' overlaps server.health_path", r.name));
+            }
+            if self.upstream(&r.upstream).is_none() {
+                return err(format!(
+                    "route '{}' uses unknown upstream '{}'",
+                    r.name, r.upstream
+                ));
+            }
+            if let Some(h) = &r.host
+                && (h.is_empty() || h.contains('/') || (h.contains('*') && !h.starts_with("*.")))
+            {
+                return err(format!("route '{}' host '{h}' is not valid", r.name));
+            }
+            for m in &r.methods {
+                if m.is_empty() || !m.bytes().all(|b| b.is_ascii_uppercase()) {
+                    return err(format!(
+                        "route '{}' method '{m}' must be upper case",
+                        r.name
+                    ));
+                }
+            }
+            if let Some(rl) = &r.rate_limit {
+                check_limit(rl, &format!("route '{}'", r.name))?;
+            }
+            needs_keys |= r.auth == AuthMode::ApiKey;
+        }
+
+        let mut key_names = HashSet::new();
+        let mut hashes = HashSet::new();
+        for k in &self.api_keys {
+            if !key_names.insert(k.name.as_str()) {
+                return err(format!("api_key '{}' is defined twice", k.name));
+            }
+            let h = k.key_sha256.to_ascii_lowercase();
+            if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return err(format!(
+                    "api_key '{}' key_sha256 must be 64 hex characters",
+                    k.name
+                ));
+            }
+            if !hashes.insert(h) {
+                return err(format!("api_key '{}' reuses another key's hash", k.name));
+            }
+            if let Some(rl) = &k.rate_limit {
+                check_limit(rl, &format!("api_key '{}'", k.name))?;
+            }
+            for r in &k.routes {
+                if !route_names.contains(r.as_str()) {
+                    return err(format!("api_key '{}' names unknown route '{r}'", k.name));
+                }
+            }
+        }
+        if needs_keys && self.api_keys.is_empty() {
+            return err("a route uses auth = \"api_key\" but no [[api_key]] is defined");
+        }
+        Ok(())
+    }
+}
+
+fn check_limit(rl: &RateLimitConfig, what: &str) -> Result<(), ConfigError> {
+    if !(rl.requests_per_second.is_finite() && rl.requests_per_second > 0.0) {
+        return err(format!("{what} requests_per_second must be above 0"));
+    }
+    if rl.burst == 0 {
+        return err(format!("{what} burst must be at least 1"));
+    }
+    Ok(())
+}
+
+fn valid_target(t: &str) -> bool {
+    match t.rsplit_once(':') {
+        Some((host, port)) => !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH: &str = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae";
+
+    fn base() -> String {
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[upstream]]
+name = "users"
+targets = ["127.0.0.1:3000"]
+
+[[route]]
+name = "users"
+path_prefix = "/users"
+upstream = "users"
+auth = "api_key"
+rate_limit = {{ requests_per_second = 5, burst = 10 }}
+
+[[api_key]]
+name = "alice"
+key_sha256 = "{HASH}"
+"#
+        )
+    }
+
+    #[test]
+    fn parses_a_valid_config() {
+        let cfg = Config::from_toml(&base()).unwrap();
+        assert_eq!(cfg.routes[0].auth, AuthMode::ApiKey);
+        assert_eq!(cfg.server.api_key_header, "x-api-key");
+        assert_eq!(cfg.upstreams[0].health_check_interval_secs, 5);
+    }
+
+    #[test]
+    fn rejects_unknown_upstream() {
+        let text = base().replace("upstream = \"users\"\nauth", "upstream = \"nope\"\nauth");
+        let e = Config::from_toml(&text).unwrap_err();
+        assert!(e.0.contains("unknown upstream"), "{e}");
+    }
+
+    #[test]
+    fn rejects_plain_key_instead_of_hash() {
+        let text = base().replace(HASH, "secret");
+        assert!(Config::from_toml(&text).unwrap_err().0.contains("64 hex"));
+    }
+
+    #[test]
+    fn rejects_api_key_route_without_keys() {
+        let text = base().split("[[api_key]]").next().unwrap().to_string();
+        assert!(
+            Config::from_toml(&text)
+                .unwrap_err()
+                .0
+                .contains("no [[api_key]]")
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let text = base().replace("[server]", "[server]\nlisten_port = 1");
+        assert!(Config::from_toml(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_targets_and_limits() {
+        let t = base().replace("127.0.0.1:3000", "localhost");
+        assert!(Config::from_toml(&t).unwrap_err().0.contains("host:port"));
+        let t = base().replace("burst = 10", "burst = 0");
+        assert!(Config::from_toml(&t).unwrap_err().0.contains("burst"));
+    }
+
+    #[test]
+    fn tls_needs_sni() {
+        let t = base().replace(
+            "targets = [\"127.0.0.1:3000\"]",
+            "targets = [\"127.0.0.1:3000\"]\ntls = true",
+        );
+        assert!(Config::from_toml(&t).unwrap_err().0.contains("sni"));
+    }
+}

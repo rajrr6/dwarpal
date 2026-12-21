@@ -1,0 +1,29 @@
+[package]
+name = "dwarpal"
+version = "0.1.0"
+edition = "2024"
+description = "A config-driven API gateway built on the Pingora framework"
+license = "Apache-2.0"
+repository = "https://github.com/rajrr6/dwarpal"
+readme = "README.md"
+keywords = ["api-gateway", "proxy", "rate-limit", "pingora"]
+categories = ["network-programming", "web-programming::http-server"]
+
+[dependencies]
+async-trait = "0.1.92"
+bytes = "1.12.2"
+dashmap = "6.2.1"
+env_logger = "0.11.13"
+hex = "0.4.3"
+log = "0.4.35"
+pingora = { version = "0.9.1", features = ["lb", "rustls"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+toml = "1.2.3"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
