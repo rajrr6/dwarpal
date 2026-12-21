@@ -58,17 +58,30 @@ runtime.
 
 A change (from the admin API or a file reload) runs under one lock:
 copy the config, apply the change, validate it fully, refuse it if the
-listen addresses changed, build the new runtime (resolving targets), run
-one health check, save the file (temp file, then rename), then swap. Any
-failure leaves the running gateway untouched. Rate-limit buckets and
-traffic counters live outside the runtime, so they survive changes.
+listen addresses changed, build the new runtime, check the health of new
+upstreams, save the file (temp file, then rename), then swap. Any failure
+leaves the running gateway untouched. Rate-limit buckets and traffic
+counters live outside the runtime, so they survive changes.
+
+Upstreams whose config is unchanged keep their load balancer, with its
+health state, so a change only resolves and checks the upstreams it touches.
+Name lookups run on a blocking thread, and the first check of new upstreams
+runs all at once, waiting at most 5 seconds.
+
+The gateway keeps the SHA-256 of the config file as it last read or wrote
+it. An admin change is refused (409 `config_file_changed`) if the file no
+longer matches, so hand edits are never overwritten; reloading takes them in
+and clears the refusal. A save keeps the file's permissions and writes
+through a symlink.
 
 ### Admin
 
 The admin service is a separate Pingora HTTP service on its own address.
-Static dashboard files need no token and hold no data. `/api` needs the
-admin token (hashed in config, compared in constant time); failed attempts
-are throttled per client IP with the same token buckets as the proxy. Each
+Its address must be loopback unless `allow_remote` is set, since it has no
+TLS yet. Static dashboard files need no token and hold no data. `/api` needs
+the admin token (hashed in config, compared in constant time), checked before
+the request body is read; failed attempts are throttled per client IP with
+the same token buckets as the proxy. Each
 change writes an `admin_audit` JSON line. The dashboard is dependency-free
 JavaScript under a CSP that allows only its own files.
 

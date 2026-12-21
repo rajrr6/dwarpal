@@ -43,8 +43,14 @@ cargo build --release
 ./target/release/dwarpal run --config examples/gateway.toml
 ```
 
-Make a key hash for the config (the key is read from stdin, so it stays out of
-your shell history):
+Make a random key and its hash for the config:
+
+```sh
+./target/release/dwarpal new-key
+```
+
+Or hash a key you already have (it is read from stdin, so it stays out of your
+shell history):
 
 ```sh
 printf '%s' 'your-long-random-key' | ./target/release/dwarpal hash-key
@@ -59,8 +65,9 @@ curl -H 'Host: api.example.com' -H 'x-api-key: your-long-random-key' \
 
 ## Admin dashboard
 
-Add an `[admin]` section to the config (see the example) and open
-`http://127.0.0.1:9901/` in a browser. Sign in with the admin token.
+Make a token with `dwarpal new-key`, add an `[admin]` section to the config
+with its `sha256` line (see the commented-out section in the example), and open
+`http://127.0.0.1:9901/` in a browser. Sign in with the token.
 
 | Tab | What it does |
 |---|---|
@@ -83,11 +90,15 @@ Security notes:
 - Deleting a route that some key is limited to alone is refused, since an
   empty route list would let that key call every `api_key` route. Change or
   delete the key first.
+- If the config file was edited by hand since the gateway last loaded it,
+  admin changes are refused until you reload it, so those edits are never
+  overwritten.
 - Saving rewrites the config file and drops its comments. The file keeps its
   permissions (a new one is owner-only) and a symlinked config is written
   through to its target.
-- Keep the admin listener on loopback or a private network; TLS for it is on
-  the roadmap.
+- The admin listener has no TLS yet, so its address must be loopback
+  (`127.0.0.1` or `::1`). To listen elsewhere, behind a trusted private network
+  or a TLS proxy, set `allow_remote = true` in `[admin]`.
 
 ### Admin API
 
@@ -118,7 +129,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `health_path` | path the gateway answers itself (default `/__dwarpal/health`) |
 | | `api_key_header` | header that carries the key (default `x-api-key`) |
 | | `consumer_header` | header set for the upstream (default `x-consumer-name`) |
-| `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional) |
+| `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback |
+| | `allow_remote` | allow a non-loopback admin address (default `false`) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | TCP check interval, `0` turns it off (default `5`) |
