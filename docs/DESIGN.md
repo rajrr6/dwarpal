@@ -27,11 +27,14 @@ Non-goals so far: a database or clustering. Config stays one file.
   requests with both `Content-Length` and `Transfer-Encoding`, conflicting
   lengths, a repeated or unknown `Transfer-Encoding`, or more than one `Host`
   are refused, to block request smuggling. It reads the same live config as
-  the admin API, so changes apply at once. Not yet: TLS to upstreams, HTTP/2
-  and WebSocket upgrades. Pingora's server still runs the admin API, health
+  the admin API, so changes apply at once. It connects to upstreams over TLS
+  with rustls (the system's trusted certificates, or `SSL_CERT_FILE`), keeping
+  TLS and plain connections in separate pools, and after a `101` answer to an
+  upgrade request it passes bytes both ways untouched (WebSocket). Not yet:
+  HTTP/2. Pingora's server still runs the admin API, health
   checks and signal handling.
 - **`pingora`:** the `ProxyHttp` implementation in `src/proxy.rs`, described
-  below. It supports TLS to upstreams. In the benchmarks in `bench/` it
+  below. In the benchmarks in `bench/` it
   served about 40% as many requests per second as the core on the same
   machine.
 

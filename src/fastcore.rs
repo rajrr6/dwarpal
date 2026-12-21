@@ -11,9 +11,10 @@
 //!
 //! It speaks HTTP/1.0 and 1.1 over plain TCP with keep-alive and pipelining,
 //! `Content-Length` and chunked bodies in both directions, and rejects the
-//! header combinations used for request smuggling. Not yet: TLS to
-//! upstreams, HTTP/2 and upgrades (WebSocket); use `engine = "pingora"` for
-//! those.
+//! header combinations used for request smuggling. It connects to
+//! upstreams over plain TCP or TLS (rustls, with the system's trusted
+//! certificates) and passes WebSocket and other upgrades through. Not yet:
+//! HTTP/2.
 
 use crate::access_log::{self, AccessLog};
 use crate::config::AuthMode;
@@ -26,13 +27,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
 
 /// Largest request or response head accepted.
 const MAX_HEAD: usize = 64 * 1024;
@@ -47,9 +51,114 @@ const CLIENT_IDLE: Duration = Duration::from_secs(60);
 const UPSTREAM_CONNECT: Duration = Duration::from_secs(5);
 const UPSTREAM_READ: Duration = Duration::from_secs(60);
 
-/// What one worker owns: idle upstream connections, by target.
+/// What one worker owns: idle upstream connections, by target. Plain and
+/// TLS connections are kept apart, and TLS ones by server name too.
 struct Worker {
-    pools: RefCell<HashMap<SocketAddr, Vec<TcpStream>>>,
+    plain: RefCell<HashMap<SocketAddr, Vec<Up>>>,
+    tls: RefCell<HashMap<(SocketAddr, String), Vec<Up>>>,
+}
+
+impl Worker {
+    fn take(&self, addr: SocketAddr, sni: Option<&str>) -> Option<Up> {
+        match sni {
+            None => self.plain.borrow_mut().get_mut(&addr).and_then(Vec::pop),
+            Some(name) => self
+                .tls
+                .borrow_mut()
+                .get_mut(&(addr, name.to_string()))
+                .and_then(Vec::pop),
+        }
+    }
+
+    fn give_back(&self, addr: SocketAddr, sni: Option<&str>, conn: Up) {
+        let mut plain = self.plain.borrow_mut();
+        let mut tls = self.tls.borrow_mut();
+        let pool = match sni {
+            None => plain.entry(addr).or_default(),
+            Some(name) => tls.entry((addr, name.to_string())).or_default(),
+        };
+        if pool.len() < POOL_PER_TARGET {
+            pool.push(conn);
+        }
+    }
+}
+
+/// A connection to an upstream, plain or TLS.
+enum Up {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for Up {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Up::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Up::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Up {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Up::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Up::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Up::Plain(s) => Pin::new(s).poll_flush(cx),
+            Up::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Up::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Up::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// TLS settings for upstream connections: the system's trusted
+/// certificates (or `SSL_CERT_FILE`), HTTP/1.1 offered by ALPN.
+fn tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            let found = rustls_native_certs::load_native_certs()
+                .map_err(|e| format!("cannot load trusted certificates: {e}"))?;
+            for cert in found {
+                let _ = roots.add(cert);
+            }
+            if roots.is_empty() {
+                return Err("no trusted certificates found".to_string());
+            }
+            // The same crypto provider Pingora's rustls build uses. rustls
+            // marks it deprecated because it lacks post-quantum key exchange;
+            // that needs aws-lc-rs, a larger C dependency.
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Ok(Arc::new(config))
+        })
+        .clone()
+        .map_err(io::Error::other)
 }
 
 /// Set when the process starts shutting down: workers stop accepting and
@@ -151,7 +260,8 @@ fn worker_main(shared: Arc<Shared>, listener: std::net::TcpListener) {
         .expect("worker runtime");
     let local = tokio::task::LocalSet::new();
     let worker = Rc::new(Worker {
-        pools: RefCell::new(HashMap::new()),
+        plain: RefCell::new(HashMap::new()),
+        tls: RefCell::new(HashMap::new()),
     });
     local.block_on(&rt, async move {
         let listener = TcpListener::from_std(listener).expect("listener");
@@ -427,11 +537,11 @@ impl Chunked {
 /// `dst`. On return `buf` holds any bytes past the body. With `rechunk`, a
 /// body that ends when `src` closes is sent to `dst` chunked, so the client
 /// connection can stay open.
-async fn copy_body(
+async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     framing: Framing,
-    src: &mut TcpStream,
+    src: &mut R,
     buf: &mut BytesMut,
-    dst: &mut TcpStream,
+    dst: &mut W,
     read_timeout: Duration,
     rechunk: bool,
 ) -> io::Result<()> {
@@ -491,7 +601,11 @@ async fn copy_body(
     }
 }
 
-async fn read_more(src: &mut TcpStream, buf: &mut BytesMut, t: Duration) -> io::Result<()> {
+async fn read_more<R: AsyncRead + Unpin>(
+    src: &mut R,
+    buf: &mut BytesMut,
+    t: Duration,
+) -> io::Result<()> {
     if buf.capacity() - buf.len() < 4096 {
         buf.reserve(16 * 1024);
     }
@@ -772,6 +886,7 @@ async fn handle(
     let mut host: &[u8] = b"";
     let mut host_count = 0;
     let mut upgrade = false;
+    let mut upgrade_to: Option<(usize, usize)> = None;
     for h in &head.hdrs {
         let name = slice(b, h.name);
         let value = slice(b, h.value);
@@ -784,6 +899,8 @@ async fn handle(
             if has_token(value, "upgrade") {
                 upgrade = true;
             }
+        } else if eq_ic(name, "upgrade") {
+            upgrade_to = Some(h.value);
         } else if eq_ic(name, "host") {
             host = value;
             host_count += 1;
@@ -818,19 +935,8 @@ async fn handle(
         .await?;
         return Ok(Next::Close);
     }
-    if upgrade {
-        respond_error(
-            client,
-            log,
-            501,
-            "not_implemented",
-            "the core engine does not support upgrades yet",
-            &[],
-            false,
-        )
-        .await?;
-        return Ok(Next::Close);
-    }
+    // An upgrade (WebSocket and the like) needs both headers.
+    let upgrade_to = if upgrade { upgrade_to } else { None };
     if !target_str.starts_with('/') || std::str::from_utf8(method).is_err() {
         respond_error(
             client,
@@ -991,6 +1097,11 @@ async fn handle(
     }
 
     // Pick a healthy target.
+    let sni: Option<&str> = rt
+        .cfg
+        .upstream(&route.upstream)
+        .filter(|u| u.tls)
+        .map(|u| u.sni.as_str());
     let Some(target_addr) = rt
         .balancers
         .get(&route.upstream)
@@ -1051,6 +1162,11 @@ async fn handle(
     if let Some(name) = &log.consumer {
         let _ = write!(out, "{consumer_header}: {name}\r\n");
     }
+    if let Some(to) = upgrade_to {
+        out.extend_from_slice(b"connection: upgrade\r\nupgrade: ");
+        out.extend_from_slice(slice(b, to));
+        out.extend_from_slice(b"\r\n");
+    }
     let _ = write!(out, "x-request-id: {}\r\n", log.request_id);
     match prev_xff {
         Some(p) if !p.is_empty() => {
@@ -1081,14 +1197,10 @@ async fn handle(
     let mut attempt = 0;
     let (mut upstream, resp) = loop {
         attempt += 1;
-        let pooled_conn = worker
-            .pools
-            .borrow_mut()
-            .get_mut(&target_addr)
-            .and_then(Vec::pop);
+        let pooled_conn = worker.take(target_addr, sni);
         let (mut conn, pooled) = match pooled_conn {
             Some(s) => (s, true),
-            None => match connect(target_addr).await {
+            None => match connect(target_addr, sni).await {
                 Ok(s) => (s, false),
                 Err(e) => {
                     log.error = Some(e.to_string());
@@ -1179,7 +1291,51 @@ async fn handle(
             keepalive = false;
         }
     }
+    if upgrade_to.is_some() {
+        // Whatever the answer, this connection was offered a protocol
+        // switch: neither side is reused afterwards.
+        keepalive = false;
+        up_keepalive = false;
+    }
     log.status = resp.status;
+
+    if resp.status == 101 && upgrade_to.is_some() {
+        // Switched: send the 101 on, then pass bytes both ways until one
+        // side closes.
+        let out = &mut c.out;
+        out.clear();
+        out.extend_from_slice(b"HTTP/1.1 101 ");
+        out.extend_from_slice(slice(ub, resp.reason));
+        out.extend_from_slice(b"\r\n");
+        for h in &resp.hdrs {
+            let name = slice(ub, h.name);
+            if (hop_by_hop(name) && !eq_ic(name, "upgrade")) || eq_ic(name, "x-request-id") {
+                continue;
+            }
+            out.extend_from_slice(name);
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(slice(ub, h.value));
+            out.extend_from_slice(b"\r\n");
+        }
+        let _ = write!(
+            out,
+            "connection: upgrade\r\nx-request-id: {}\r\n\r\n",
+            log.request_id
+        );
+        c.ubuf.advance(resp.len);
+        client.write_all(&c.out).await?;
+        if !c.ubuf.is_empty() {
+            client.write_all(&c.ubuf).await?;
+            c.ubuf.clear();
+        }
+        if !c.buf.is_empty() {
+            upstream.write_all(&c.buf).await?;
+            c.buf.clear();
+        }
+        log.outcome = "upgraded";
+        tokio::io::copy_bidirectional(client, &mut upstream).await?;
+        return Ok(Next::Close);
+    }
 
     let out = &mut c.out;
     out.clear();
@@ -1234,11 +1390,7 @@ async fn handle(
 
     // Return the upstream connection only when it is clean.
     if up_keepalive && c.ubuf.is_empty() {
-        let mut pools = worker.pools.borrow_mut();
-        let pool = pools.entry(target_addr).or_default();
-        if pool.len() < POOL_PER_TARGET {
-            pool.push(upstream);
-        }
+        worker.give_back(target_addr, sni, upstream);
     }
     Ok(if keepalive {
         Next::KeepAlive
@@ -1247,12 +1399,21 @@ async fn handle(
     })
 }
 
-async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
-    let s = timeout(UPSTREAM_CONNECT, TcpStream::connect(addr))
+async fn connect(addr: SocketAddr, sni: Option<&str>) -> io::Result<Up> {
+    let tcp = timeout(UPSTREAM_CONNECT, TcpStream::connect(addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
-    let _ = s.set_nodelay(true);
-    Ok(s)
+    let _ = tcp.set_nodelay(true);
+    let Some(name) = sni else {
+        return Ok(Up::Plain(tcp));
+    };
+    let server_name = rustls::pki_types::ServerName::try_from(name.to_string())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let connector = tokio_rustls::TlsConnector::from(tls_config()?);
+    let tls = timeout(UPSTREAM_CONNECT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
+    Ok(Up::Tls(Box::new(tls)))
 }
 
 fn has_header(buf: &[u8], hdrs: &[Hdr], name: &str) -> bool {
@@ -1269,7 +1430,10 @@ struct RespHead {
 
 /// Reads the next final response head, skipping `100 Continue` and other
 /// informational responses.
-async fn read_response_head(conn: &mut TcpStream, ubuf: &mut BytesMut) -> io::Result<RespHead> {
+async fn read_response_head<S: AsyncRead + Unpin>(
+    conn: &mut S,
+    ubuf: &mut BytesMut,
+) -> io::Result<RespHead> {
     loop {
         if !ubuf.is_empty() {
             let mut raw = [httparse::EMPTY_HEADER; MAX_HEADERS];

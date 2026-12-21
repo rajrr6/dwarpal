@@ -602,12 +602,15 @@ dependencies = [
  "log",
  "mimalloc",
  "pingora",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
  "socket2",
  "subtle",
  "tokio",
+ "tokio-rustls",
  "toml",
 ]
 

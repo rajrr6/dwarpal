@@ -139,6 +139,11 @@ key_sha256 = "{hash}"
     let child = Command::new(env!("CARGO_BIN_EXE_dwarpal"))
         .args(["run", "--config"])
         .arg(&path)
+        // Trust only the test CA, for the TLS upstream tests.
+        .env(
+            "SSL_CERT_FILE",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ca.pem"),
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -779,4 +784,211 @@ fn core_finishes_requests_in_progress_on_sigterm() {
         thread::sleep(Duration::from_millis(100));
     }
     panic!("gateway still running after SIGTERM");
+}
+
+/// Adds an upstream and a route to it with the admin API.
+fn add_route(gw: &Gateway, name: &str, upstream_json: &str) {
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    let r = request_with_body(
+        gw.admin,
+        "PUT",
+        &format!("/api/upstreams/{name}"),
+        &h,
+        upstream_json,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let route = format!(r#"{{"name":"{name}","path_prefix":"/{name}","upstream":"{name}"}}"#);
+    let r = request_with_body(gw.admin, "PUT", &format!("/api/routes/{name}"), &h, &route).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// An HTTPS backend with the test certificate for `localhost`. Answers each
+/// request with "tls ok".
+fn start_tls_backend() -> u16 {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(format!("{dir}server.pem"))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+    let key = PrivateKeyDer::from_pem_file(format!("{dir}server.key")).unwrap();
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = std::sync::Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let config = std::sync::Arc::clone(&config);
+            thread::spawn(move || {
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut s = rustls::StreamOwned::new(conn, tcp);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    buf.drain(..end);
+                    if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ntls ok")
+                        .and_then(|_| s.flush())
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn tls_upstream_core() {
+    tls_upstream("core");
+}
+
+#[test]
+fn tls_upstream_pingora() {
+    tls_upstream("pingora");
+}
+
+fn tls_upstream(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    let backend = start_tls_backend();
+    add_route(
+        &gw,
+        "secure",
+        &format!(
+            r#"{{"name":"secure","targets":["127.0.0.1:{backend}"],"tls":true,"sni":"localhost","health_check_interval_secs":0}}"#
+        ),
+    );
+    // Twice: the second request reuses the pooled TLS connection.
+    for _ in 0..2 {
+        let r = request(gw.port, "GET", "/secure/x", &[]).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.body, "tls ok");
+    }
+    // A name the certificate doesn't cover is refused, not trusted.
+    add_route(
+        &gw,
+        "wrongname",
+        &format!(
+            r#"{{"name":"wrongname","targets":["127.0.0.1:{backend}"],"tls":true,"sni":"example.com","health_check_interval_secs":0}}"#
+        ),
+    );
+    let r = request(gw.port, "GET", "/wrongname/x", &[]).unwrap();
+    assert!(
+        r.status == 502 || r.status == 503,
+        "{} {}",
+        r.status,
+        r.body
+    );
+}
+
+/// Answers an upgrade request with 101, then echoes every byte back.
+fn start_websocket_backend() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                if !head.contains("upgrade: websocket") {
+                    let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                );
+                let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let _ = s.write_all(&buf[end..]);
+                loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            if s.write_all(&chunk[..n]).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn websocket_upgrade_core() {
+    websocket_upgrade("core");
+}
+
+#[test]
+fn websocket_upgrade_pingora() {
+    websocket_upgrade("pingora");
+}
+
+fn websocket_upgrade(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    let backend = start_websocket_backend();
+    add_route(
+        &gw,
+        "ws",
+        &format!(
+            r#"{{"name":"ws","targets":["127.0.0.1:{backend}"],"health_check_interval_secs":0}}"#
+        ),
+    );
+    let mut s = TcpStream::connect(("127.0.0.1", gw.port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(
+        b"GET /ws/chat HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = s.read(&mut chunk).unwrap();
+        assert!(n > 0, "closed before the 101");
+        got.extend_from_slice(&chunk[..n]);
+    }
+    let text = String::from_utf8_lossy(&got).to_string();
+    assert!(text.starts_with("HTTP/1.1 101"), "{text}");
+    assert!(
+        text.to_ascii_lowercase().contains("upgrade: websocket"),
+        "{text}"
+    );
+    let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let mut echoed = got[end..].to_vec();
+    // After the switch, bytes go both ways untouched.
+    s.write_all(b"hello over the socket").unwrap();
+    while echoed.len() < 21 {
+        let n = s.read(&mut chunk).unwrap();
+        assert!(n > 0, "closed before the echo");
+        echoed.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(&echoed[..], b"hello over the socket");
 }

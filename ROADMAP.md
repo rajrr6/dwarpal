@@ -14,10 +14,12 @@ and to prove each claim with numbers anyone can reproduce.
 - **v0.4:** leaner request path, 7 to 30% more requests per
   second on the same machine, level with Kong; optional `work_stealing`
   switch (about 20% more again, with less even load).
-- **v0.5 (this round):** Dwarpal's own proxy core, now the default engine:
+- **v0.5:** Dwarpal's own proxy core, now the default engine:
   one worker per CPU core like NGINX, 2.3 to 2.7 times the Pingora engine and
   between 6% behind and 11% ahead of NGINX on the benchmark machine. Pingora stays
-  as the `pingora` engine for upstream TLS.
+  as the `pingora` engine.
+- **v0.6 (this round):** TLS to upstreams and WebSocket upgrades in the core
+  engine, so it covers everything the Pingora engine did.
 
 ## Where Dwarpal can win
 
@@ -42,12 +44,12 @@ and to prove each claim with numbers anyone can reproduce.
 ## Order of work
 
 1. Benchmarks, then fix whatever they show is slow. The core engine (v0.5)
-   closed most of the gap to NGINX. Next: upstream TLS, HTTP/2 and
-   WebSockets in the core, fuzzing its HTTP parser, and a benchmark on
+   closed most of the gap to NGINX. Next: fuzzing its HTTP parser, and a benchmark on
    dedicated hardware with 8 or more cores and a faster upstream, with
    several runs, before any claim of beating NGINX.
 2. Prometheus metrics and OpenTelemetry tracing.
-3. TLS on all listeners, automatic certificates, live certificate reload.
+3. TLS on all listeners, then HTTP/2 for clients, automatic certificates and
+   live certificate reload.
 4. WebAssembly plugins.
 5. AI-aware limits and LLM routing.
 6. mTLS, request signing, JWT; fuzzing and security review.
