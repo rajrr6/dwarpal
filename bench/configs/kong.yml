@@ -1,0 +1,9 @@
+# Kong open source, DB-less: one service and one route, no plugins.
+_format_version: "3.0"
+services:
+  - name: backend
+    url: http://127.0.0.1:9000
+    routes:
+      - name: api
+        paths: ["/api"]
+        strip_path: false

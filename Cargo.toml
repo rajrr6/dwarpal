@@ -19,6 +19,7 @@ getrandom = "0.4.4"
 hex = "0.4.3"
 http = "1"
 log = "0.4.35"
+mimalloc = "0.1.52"
 pingora = { version = "0.9.1", features = ["lb", "rustls"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

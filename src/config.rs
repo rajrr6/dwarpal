@@ -51,6 +51,14 @@ pub struct ServerConfig {
     /// before the process exits. Default 5.
     #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
+    /// Write one JSON access log line per request to stdout. Default true.
+    /// The dashboard's counters work either way.
+    #[serde(default = "default_true")]
+    pub access_log: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_shutdown_timeout() -> u64 {
@@ -472,6 +480,7 @@ key_sha256 = "{HASH}"
         let cfg = Config::from_toml(&base()).unwrap();
         assert_eq!(cfg.server.grace_period_secs, 0);
         assert_eq!(cfg.server.shutdown_timeout_secs, 5);
+        assert!(cfg.server.access_log);
         let t = base().replace(
             "[server]\n",
             "[server]\ngrace_period_secs = 3\nshutdown_timeout_secs = 20\n",

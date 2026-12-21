@@ -31,3 +31,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  docker:
+    name: docker image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t dwarpal:ci .
+      - run: docker run --rm -v "$PWD/examples/gateway.toml:/etc/dwarpal/gateway.toml:ro" dwarpal:ci validate --config /etc/dwarpal/gateway.toml

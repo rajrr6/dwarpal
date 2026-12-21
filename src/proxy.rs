@@ -387,20 +387,22 @@ impl ProxyHttp for Gateway {
         };
         let ts = access_log::now_rfc3339();
         let duration_ms = ctx.start.elapsed().as_secs_f64() * 1000.0;
-        access_log::write(&AccessLog {
-            ts: ts.clone(),
-            request_id: &ctx.request_id,
-            client_ip: client_ip(session),
-            method: req.method.as_str(),
-            path: req.uri.path(),
-            route: route.map(|r| r.name.as_str()),
-            upstream: route.map(|r| r.upstream.as_str()),
-            consumer: ctx.consumer.as_deref(),
-            status,
-            duration_ms,
-            outcome,
-            error: e.map(|e| e.to_string()),
-        });
+        if ctx.rt.cfg.server.access_log {
+            access_log::write(&AccessLog {
+                ts: ts.clone(),
+                request_id: &ctx.request_id,
+                client_ip: client_ip(session),
+                method: req.method.as_str(),
+                path: req.uri.path(),
+                route: route.map(|r| r.name.as_str()),
+                upstream: route.map(|r| r.upstream.as_str()),
+                consumer: ctx.consumer.as_deref(),
+                status,
+                duration_ms,
+                outcome,
+                error: e.map(|e| e.to_string()),
+            });
+        }
         if outcome != "health" {
             self.shared.stats.record(RecentRequest {
                 ts,

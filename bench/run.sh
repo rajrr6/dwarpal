@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Copyright 2026 The Dwarpal Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Repeatable gateway benchmark: Dwarpal, NGINX and Kong in front of the same
+# upstream, one at a time, on the same machine.
+#
+#   bench/run.sh                    # all gateways
+#   bench/run.sh dwarpal nginx      # some of them
+#
+# Needs: docker with compose, oha (cargo install oha), python3, taskset.
+# Settings (environment): CONCURRENCY, DURATION, WARMUP, GATEWAY_CPUS,
+# UPSTREAM_CPUS, LOADGEN_CPUS, OUT.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+GATEWAYS=${*:-dwarpal nginx kong}
+CONCURRENCY=${CONCURRENCY:-16 64 256}
+DURATION=${DURATION:-20s}
+WARMUP=${WARMUP:-5s}
+export GATEWAY_CPUS=${GATEWAY_CPUS:-0,1}
+export UPSTREAM_CPUS=${UPSTREAM_CPUS:-2}
+LOADGEN_CPUS=${LOADGEN_CPUS:-3}
+OUT=${OUT:-results/$(date -u +%Y%m%dT%H%M%SZ)}
+
+declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083)
+
+for tool in docker oha python3 taskset curl; do
+    command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 1; }
+done
+mkdir -p "$OUT"
+
+wait_for() {
+    for _ in $(seq 1 120); do
+        if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/api/")" = 200 ]; then return 0; fi
+        sleep 0.5
+    done
+    echo "port $1 never answered 200" >&2
+    return 1
+}
+
+# Peak memory of one container while a run is going: sampled once a second.
+sample_mem() {
+    local id=$1 file=$2
+    while true; do
+        docker stats --no-stream --format '{{.MemUsage}}' "$id" 2>/dev/null | cut -d/ -f1 >> "$file" || true
+        sleep 1
+    done
+}
+
+run_load() {
+    local name=$1 port=$2 container=${3:-}
+    taskset -c "$LOADGEN_CPUS" oha -z "$WARMUP" -c 64 --no-tui --output-format quiet "http://127.0.0.1:$port/api/" || true
+    for c in $CONCURRENCY; do
+        local mem="$OUT/$name-c$c.mem" sampler=""
+        if [ -n "$container" ]; then
+            sample_mem "$container" "$mem" & sampler=$!
+        fi
+        echo "  $name, $c connections, $DURATION"
+        taskset -c "$LOADGEN_CPUS" oha -z "$DURATION" -c "$c" --no-tui --output-format json \
+            "http://127.0.0.1:$port/api/" > "$OUT/$name-c$c.json"
+        if [ -n "$sampler" ]; then kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null || true; fi
+    done
+}
+
+# Record the environment, so anyone can compare like with like.
+{
+    echo "date_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
+    echo "cpus: $(nproc)"
+    echo "memory: $(free -h | awk '/Mem:/ {print $2}')"
+    echo "kernel: $(uname -r)"
+    echo "docker: $(docker version --format '{{.Server.Version}}')"
+    echo "oha: $(oha --version)"
+    echo "dwarpal_commit: $(git -C .. rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    echo "gateway_cpus: $GATEWAY_CPUS"
+    echo "upstream_cpus: $UPSTREAM_CPUS"
+    echo "loadgen_cpus: $LOADGEN_CPUS"
+    echo "duration: $DURATION"
+    echo "concurrency: $CONCURRENCY"
+} > "$OUT/env.txt"
+
+docker compose down --remove-orphans >/dev/null 2>&1 || true
+docker compose up -d upstream
+wait_for 9000
+echo "baseline (load generator straight to the upstream)"
+run_load baseline 9000
+
+for gw in $GATEWAYS; do
+    echo "$gw"
+    docker compose --profile "$gw" up -d "$gw"
+    wait_for "${PORT[$gw]}"
+    id=$(docker compose --profile "$gw" ps -q "$gw")
+    echo "image_$gw: $(docker inspect --format '{{.Config.Image}} {{.Image}}' "$id")" >> "$OUT/env.txt"
+    sleep 2
+    docker stats --no-stream --format '{{.MemUsage}}' "$id" | cut -d/ -f1 > "$OUT/$gw-idle.mem"
+    run_load "$gw" "${PORT[$gw]}" "$id"
+    docker compose --profile "$gw" rm -sf "$gw" >/dev/null
+done
+
+docker compose down --remove-orphans >/dev/null
+python3 report.py "$OUT" | tee "$OUT/results.md"

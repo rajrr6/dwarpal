@@ -167,17 +167,9 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and roadmap.
 
 ## Roadmap
 
-1. **Hardening:** TLS on the proxy and admin listeners, Prometheus metrics,
-   active HTTP health checks, retries and timeouts per route.
-2. **Developer portal:** API consumers sign up, get their own keys, read API
-   docs and see their usage.
-3. **AI-aware gateway:** token-based rate limits for LLM APIs, routing and
-   fallback between LLM providers, per-consumer spend budgets, prompt/response
-   redaction of personal data.
-4. **Payments-grade security:** mTLS to clients and upstreams, HMAC request
-   signing and verification, JWT auth, IP allow lists, audit logs.
-5. **Plugins:** a WebAssembly plugin interface so custom logic runs sandboxed.
-6. **Scale-out:** shared rate-limit state across instances.
+See [ROADMAP.md](ROADMAP.md): where Dwarpal aims to beat NGINX and Kong, and
+how each claim gets proved. Benchmark scripts and results are in
+[bench/](bench/README.md).
 
 ## Development
 

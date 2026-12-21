@@ -11,6 +11,11 @@ use pingora::services::listening::Service;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+// glibc's allocator is slow under Pingora's many small, short-lived
+// allocations; mimalloc measured clearly faster in bench/.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::sync::Arc;
 
 const USAGE: &str = "\

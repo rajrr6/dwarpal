@@ -1,0 +1,52 @@
+# Benchmark stack. Every service uses host networking, so no Docker proxy
+# sits in the request path, and is pinned to its own CPUs:
+#   gateway under test: GATEWAY_CPUS (default 0,1)
+#   upstream:           UPSTREAM_CPUS (default 2)
+#   load generator runs on the host, pinned by run.sh (default CPU 3)
+# Run one gateway at a time: run.sh does this for you.
+
+services:
+  upstream:
+    image: nginx:1.29.8-alpine
+    network_mode: host
+    cpuset: "${UPSTREAM_CPUS:-2}"
+    volumes:
+      - ./configs/upstream.conf:/etc/nginx/nginx.conf:ro
+
+  dwarpal:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: dwarpal:bench
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    command: ["run", "--config", "/etc/dwarpal/gateway.toml"]
+    volumes:
+      - ./configs/dwarpal.toml:/etc/dwarpal/gateway.toml:ro
+    profiles: ["dwarpal"]
+
+  nginx:
+    image: nginx:1.29.8-alpine
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    volumes:
+      - ./configs/nginx.conf:/etc/nginx/nginx.conf:ro
+    profiles: ["nginx"]
+
+  kong:
+    image: kong/kong:3.9.1
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/kong.yml
+      KONG_PROXY_LISTEN: "0.0.0.0:8083 reuseport"
+      KONG_ADMIN_LISTEN: "off"
+      KONG_STATUS_LISTEN: "off"
+      KONG_NGINX_WORKER_PROCESSES: "2"
+      KONG_PROXY_ACCESS_LOG: "off"
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_LOG_LEVEL: warn
+    volumes:
+      - ./configs/kong.yml:/kong/kong.yml:ro
+    profiles: ["kong"]
