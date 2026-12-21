@@ -99,7 +99,12 @@ fn main() -> ExitCode {
 }
 
 fn run(cfg: Config, path: PathBuf) -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
+        // Pingora's own health-check warnings print its whole connection
+        // setup; Dwarpal logs each change as one `upstream_health` line.
+        "warn,pingora_load_balancing=error",
+    ))
+    .init();
 
     let listen = cfg.server.listen.clone();
     let threads = cfg.server.threads;
@@ -112,6 +117,14 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Pingora otherwise waits 5 minutes after SIGTERM, longer than Docker
+    // or systemd wait before killing the process.
+    let Some(conf) = Arc::get_mut(&mut server.configuration) else {
+        eprintln!("dwarpal: cannot set the shutdown timeouts");
+        return ExitCode::from(1);
+    };
+    conf.grace_period_seconds = Some(cfg.server.grace_period_secs);
+    conf.graceful_shutdown_timeout_seconds = Some(cfg.server.shutdown_timeout_secs);
     server.bootstrap();
 
     let runtime = match Runtime::build(cfg) {
