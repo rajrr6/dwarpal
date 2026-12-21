@@ -1,0 +1,14 @@
+# Copyright 2026 The Dwarpal Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Packs a binary you already built on an Ubuntu 24.04 host
+# (cargo build --release), for machines where the full Docker build can't
+# reach Debian's package mirror. Build from the repository root:
+#   docker build -f bench/Dockerfile.prebuilt -t dwarpal:bench .
+FROM ubuntu:24.04
+RUN useradd --system --uid 10001 dwarpal
+COPY target/release/dwarpal /usr/local/bin/dwarpal
+COPY LICENSE NOTICE /usr/share/doc/dwarpal/
+USER dwarpal
+ENTRYPOINT ["dwarpal"]
+CMD ["run", "--config", "/etc/dwarpal/gateway.toml"]

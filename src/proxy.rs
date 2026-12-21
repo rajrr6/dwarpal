@@ -4,72 +4,43 @@
 //! Wires routing, auth and rate limits into Pingora's request lifecycle.
 
 use crate::access_log::{self, AccessLog};
-use crate::auth::KeyStore;
-use crate::config::{AuthMode, Config, RouteConfig};
-use crate::ratelimit::{Decision, RateLimiter};
-use crate::router::{self, RouteMatch, Router};
+use crate::config::{AuthMode, RouteConfig};
+use crate::ratelimit::Decision;
+use crate::router::{self, RouteMatch};
+use crate::runtime::{Runtime, Shared};
+use crate::stats::Event;
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::http::{RequestHeader, ResponseHeader};
-use pingora::lb::LoadBalancer;
-use pingora::lb::health_check::TcpHealthCheck;
-use pingora::lb::selection::RoundRobin;
 use pingora::prelude::*;
-use pingora::proxy::{ProxyHttp, Session};
-use pingora::services::background::GenBackgroundService;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-/// Most distinct rate-limit buckets kept in memory before idle ones are dropped.
-const MAX_BUCKETS: usize = 100_000;
+use pingora::proxy::{FailToProxy, ProxyHttp, Session};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 pub struct Gateway {
-    cfg: Arc<Config>,
-    router: Router,
-    keys: KeyStore,
-    limiter: RateLimiter,
-    balancers: HashMap<String, Arc<LoadBalancer<RoundRobin>>>,
+    shared: Arc<Shared>,
+}
+
+impl Gateway {
+    pub fn new(shared: Arc<Shared>) -> Gateway {
+        Gateway { shared }
+    }
 }
 
 /// Per-request state shared across the Pingora filters.
 pub struct Ctx {
+    /// The config this request runs under, fixed when it starts.
+    rt: Arc<Runtime>,
     start: Instant,
     request_id: String,
     route: Option<usize>,
     consumer: Option<String>,
     rate: Option<Decision>,
+    client_ip: Option<IpAddr>,
     /// Why the gateway answered itself, or "proxied".
     outcome: &'static str,
-}
-
-/// Builds the gateway and the health-check services that must run beside it.
-pub fn build(
-    cfg: Config,
-) -> std::io::Result<(Gateway, Vec<GenBackgroundService<LoadBalancer<RoundRobin>>>)> {
-    let mut balancers = HashMap::new();
-    let mut services = Vec::new();
-    for u in &cfg.upstreams {
-        let mut lb =
-            LoadBalancer::<RoundRobin>::try_from_iter(u.targets.iter().map(String::as_str))?;
-        if u.health_check_interval_secs > 0 {
-            lb.set_health_check(TcpHealthCheck::new());
-            lb.health_check_frequency = Some(Duration::from_secs(u.health_check_interval_secs));
-            let svc = background_service(&format!("health check {}", u.name), lb);
-            balancers.insert(u.name.clone(), svc.task());
-            services.push(svc);
-        } else {
-            balancers.insert(u.name.clone(), Arc::new(lb));
-        }
-    }
-    let gw = Gateway {
-        router: Router::new(&cfg.routes),
-        keys: KeyStore::new(&cfg.api_keys),
-        limiter: RateLimiter::new(MAX_BUCKETS),
-        balancers,
-        cfg: Arc::new(cfg),
-    };
-    Ok((gw, services))
 }
 
 /// Accepts a client's request id only if it is short and plain, so it is
@@ -81,27 +52,42 @@ fn valid_request_id(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn request_host(req: &RequestHeader) -> String {
+fn request_host(req: &RequestHeader) -> &str {
     req.headers
         .get("host")
         .and_then(|h| h.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri.authority().map(|a| a.to_string()))
-        .unwrap_or_default()
+        .or_else(|| req.uri.authority().map(|a| a.as_str()))
+        .unwrap_or("")
 }
 
-fn client_ip(session: &Session) -> Option<String> {
+fn client_ip(session: &Session) -> Option<IpAddr> {
     session
         .client_addr()
         .and_then(|a| a.as_inet())
-        .map(|a| a.ip().to_string())
+        .map(|a| a.ip())
+}
+
+/// A request id unique to this process: a random prefix chosen at start
+/// and a counter. Cheaper than a random UUID per request.
+fn new_request_id() -> String {
+    static PREFIX: OnceLock<String> = OnceLock::new();
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let prefix = PREFIX.get_or_init(|| {
+        let mut b = [0u8; 6];
+        let _ = getrandom::fill(&mut b);
+        hex::encode(b)
+    });
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{n:010x}")
+}
+
+impl Ctx {
+    fn route(&self) -> Option<&RouteConfig> {
+        self.route.map(|i| &self.rt.cfg.routes[i])
+    }
 }
 
 impl Gateway {
-    fn route(&self, ctx: &Ctx) -> Option<&RouteConfig> {
-        ctx.route.map(|i| &self.cfg.routes[i])
-    }
-
     async fn respond_json(
         &self,
         session: &mut Session,
@@ -135,11 +121,13 @@ impl ProxyHttp for Gateway {
 
     fn new_ctx(&self) -> Ctx {
         Ctx {
+            rt: self.shared.current(),
             start: Instant::now(),
             request_id: String::new(),
             route: None,
             consumer: None,
             rate: None,
+            client_ip: None,
             outcome: "proxied",
         }
     }
@@ -147,6 +135,8 @@ impl ProxyHttp for Gateway {
     /// Runs before any upstream work. Returning `Ok(true)` means the gateway
     /// already answered the client.
     async fn request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+        ctx.client_ip = client_ip(session);
+        let rt = Arc::clone(&ctx.rt);
         let req = session.req_header();
         ctx.request_id = req
             .headers
@@ -154,13 +144,12 @@ impl ProxyHttp for Gateway {
             .and_then(|v| v.to_str().ok())
             .filter(|v| valid_request_id(v))
             .map(str::to_string)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            .unwrap_or_else(new_request_id);
 
-        let path = req.uri.path().to_string();
-        let method = req.method.as_str().to_string();
-        let host = request_host(req);
-
-        if path == self.cfg.server.health_path {
+        let path = req.uri.path();
+        let is_health = path == rt.cfg.server.health_path;
+        let found = rt.router.find(request_host(req), req.method.as_str(), path);
+        if is_health {
             ctx.outcome = "health";
             let body = Bytes::from_static(b"{\"status\":\"ok\"}");
             let mut h = ResponseHeader::build(200, Some(3))?;
@@ -172,7 +161,7 @@ impl ProxyHttp for Gateway {
             return Ok(true);
         }
 
-        let index = match self.router.find(&host, &method, &path) {
+        let index = match found {
             RouteMatch::Found(i) => i,
             RouteMatch::MethodNotAllowed => {
                 return self
@@ -200,17 +189,17 @@ impl ProxyHttp for Gateway {
             }
         };
         ctx.route = Some(index);
-        let route = &self.cfg.routes[index];
+        let route = &rt.cfg.routes[index];
 
         let mut consumer_limit = None;
         if route.auth == AuthMode::ApiKey {
             let presented = session
                 .req_header()
                 .headers
-                .get(self.cfg.server.api_key_header.as_str())
+                .get(rt.cfg.server.api_key_header.as_str())
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            match self.keys.authenticate(presented) {
+            match rt.keys.authenticate(presented) {
                 None => {
                     return self
                         .respond_json(
@@ -246,9 +235,15 @@ impl ProxyHttp for Gateway {
         if let Some(limit) = consumer_limit.or(route.rate_limit) {
             let who = match &ctx.consumer {
                 Some(c) => format!("key:{c}"),
-                None => format!("ip:{}", client_ip(session).unwrap_or_default()),
+                None => match ctx.client_ip {
+                    Some(ip) => format!("ip:{ip}"),
+                    None => "ip:".to_string(),
+                },
             };
-            let d = self.limiter.check(&format!("{}|{who}", route.name), &limit);
+            let d = self
+                .shared
+                .limiter
+                .check(&format!("{}|{who}", route.name), &limit);
             ctx.rate = Some(d);
             if !d.allowed {
                 let extra = [
@@ -272,14 +267,18 @@ impl ProxyHttp for Gateway {
     }
 
     async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
-        let route = self
-            .route(ctx)
+        let rt = Arc::clone(&ctx.rt);
+        let route = ctx
+            .route()
             .ok_or_else(|| Error::explain(InternalError, "no route in context"))?;
-        let upstream = self
+        let upstream = rt
             .cfg
             .upstream(&route.upstream)
             .ok_or_else(|| Error::explain(InternalError, "route upstream missing"))?;
-        let lb = &self.balancers[&upstream.name];
+        let lb = rt
+            .balancers
+            .get(&upstream.name)
+            .ok_or_else(|| Error::explain(InternalError, "upstream balancer missing"))?;
         let backend = lb.select(b"", 256).ok_or_else(|| {
             ctx.outcome = "no_healthy_upstream";
             Error::explain(HTTPStatus(503), "no healthy upstream target")
@@ -297,7 +296,7 @@ impl ProxyHttp for Gateway {
         upstream_request: &mut RequestHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
-        if let Some(route) = self.route(ctx)
+        if let Some(route) = ctx.route()
             && route.strip_prefix
         {
             let pq = upstream_request
@@ -313,25 +312,43 @@ impl ProxyHttp for Gateway {
         }
         // Never pass the client's key on, and never trust a client-sent
         // consumer header: the gateway alone sets it.
-        upstream_request.remove_header(self.cfg.server.api_key_header.as_str());
-        upstream_request.remove_header(self.cfg.server.consumer_header.as_str());
+        let server = &ctx.rt.cfg.server;
+        upstream_request.remove_header(server.api_key_header.as_str());
+        upstream_request.remove_header(server.consumer_header.as_str());
         if let Some(c) = &ctx.consumer {
-            upstream_request.insert_header(self.cfg.server.consumer_header.clone(), c.as_str())?;
+            upstream_request.insert_header(server.consumer_header.clone(), c.as_str())?;
         }
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())?;
+        // HTTP/2 clients may split cookies over several headers; HTTP/1.1
+        // upstreams expect one (RFC 9113, section 8.2.3).
+        if session.is_http2() && upstream_request.headers.get_all("cookie").iter().count() > 1 {
+            let joined = upstream_request
+                .headers
+                .get_all("cookie")
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                .collect::<Vec<_>>()
+                .join("; ");
+            upstream_request.insert_header("cookie", joined)?;
+        }
 
-        if let Some(ip) = client_ip(session) {
+        if let Some(ip) = ctx.client_ip {
             let xff = match upstream_request
                 .headers
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok())
             {
                 Some(prev) if !prev.is_empty() => format!("{prev}, {ip}"),
-                _ => ip,
+                _ => ip.to_string(),
             };
             upstream_request.insert_header("x-forwarded-for", xff)?;
         }
-        upstream_request.insert_header("x-forwarded-proto", "http")?;
+        let proto = if session.digest().is_some_and(|d| d.ssl_digest.is_some()) {
+            "https"
+        } else {
+            "http"
+        };
+        upstream_request.insert_header("x-forwarded-proto", proto)?;
         Ok(())
     }
 
@@ -341,6 +358,12 @@ impl ProxyHttp for Gateway {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        // The gateway speaks HTTP/1.1 to clients whatever an upstream speaks:
+        // an HTTP/1.0 backend's version is not passed on. Body framing is
+        // unchanged (a body without a length still ends at connection close).
+        if upstream_response.version == pingora::http::Version::HTTP_10 {
+            upstream_response.set_version(pingora::http::Version::HTTP_11);
+        }
         upstream_response.insert_header("x-request-id", ctx.request_id.as_str())?;
         if let Some(d) = ctx.rate {
             upstream_response.insert_header("ratelimit-limit", d.limit.to_string())?;
@@ -349,32 +372,87 @@ impl ProxyHttp for Gateway {
         Ok(())
     }
 
+    /// Answers a failed proxy attempt with the same JSON error body as every
+    /// other gateway error, instead of Pingora's empty default page.
+    async fn fail_to_proxy(&self, session: &mut Session, e: &Error, ctx: &mut Ctx) -> FailToProxy {
+        let code = match e.etype() {
+            HTTPStatus(code) => *code,
+            _ => match e.esource() {
+                ErrorSource::Upstream => 502,
+                ErrorSource::Downstream => match e.etype() {
+                    // The client is gone; there is no one to answer.
+                    WriteError | ReadError | ConnectionClosed => 0,
+                    _ => 400,
+                },
+                ErrorSource::Internal | ErrorSource::Unset => 500,
+            },
+        };
+        // Once a response has started, it can only be cut off, not replaced.
+        if code > 0 && session.response_written().is_none() {
+            let (outcome, message) = match code {
+                503 if ctx.outcome == "no_healthy_upstream" => {
+                    ("no_healthy_upstream", "no healthy upstream target")
+                }
+                400 => ("bad_request", "the request could not be read"),
+                500 => ("internal_error", "the gateway failed to handle the request"),
+                _ => ("upstream_error", "the upstream service failed to answer"),
+            };
+            if let Err(we) = self
+                .respond_json(session, ctx, code, outcome, message, &[])
+                .await
+            {
+                log::warn!("could not send the error response: {we}");
+            }
+        }
+        FailToProxy {
+            error_code: code,
+            can_reuse_downstream: false,
+        }
+    }
+
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
         let status = session
             .response_written()
             .map(|r| r.status.as_u16())
             .unwrap_or(0);
         let req = session.req_header();
-        let route = self.route(ctx);
+        let route = ctx.route();
         let outcome = if e.is_some() && ctx.outcome == "proxied" {
             "upstream_error"
         } else {
             ctx.outcome
         };
-        access_log::write(&AccessLog {
-            ts: access_log::now_rfc3339(),
-            request_id: &ctx.request_id,
-            client_ip: client_ip(session),
-            method: req.method.as_str(),
-            path: req.uri.path(),
-            route: route.map(|r| r.name.as_str()),
-            upstream: route.map(|r| r.upstream.as_str()),
-            consumer: ctx.consumer.as_deref(),
-            status,
-            duration_ms: ctx.start.elapsed().as_secs_f64() * 1000.0,
-            outcome,
-            error: e.map(|e| e.to_string()),
-        });
+        let ts_ms = access_log::now_ms();
+        let duration_ms = ctx.start.elapsed().as_secs_f64() * 1000.0;
+        if ctx.rt.cfg.server.access_log {
+            access_log::write(&AccessLog {
+                ts: access_log::format_unix_millis(ts_ms as i64),
+                request_id: &ctx.request_id,
+                client_ip: ctx.client_ip.map(|ip| ip.to_string()),
+                method: req.method.as_str(),
+                path: req.uri.path(),
+                route: route.map(|r| r.name.as_str()),
+                upstream: route.map(|r| r.upstream.as_str()),
+                consumer: ctx.consumer.as_deref(),
+                status,
+                duration_ms,
+                outcome,
+                error: e.map(|e| e.to_string()),
+            });
+        }
+        if outcome != "health" {
+            self.shared.stats.record(Event {
+                ts_ms,
+                request_id: &ctx.request_id,
+                method: req.method.as_str(),
+                path: req.uri.path(),
+                route: route.map(|r| r.name.as_str()),
+                consumer: ctx.consumer.as_deref(),
+                status,
+                duration_ms,
+                outcome,
+            });
+        }
     }
 }
 

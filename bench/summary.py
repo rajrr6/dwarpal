@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# Copyright 2026 The Dwarpal Authors
+# SPDX-License-Identifier: Apache-2.0
+"""Median and spread across the runs that bench/repeat.sh made."""
+
+import json
+import re
+import statistics
+import sys
+from pathlib import Path
+
+
+def main(base):
+    base = Path(base)
+    runs = sorted(p for p in base.glob("run*") if p.is_dir())
+    data = {}
+    for run in runs:
+        for f in run.glob("*-c*.json"):
+            name, conc = re.match(r"(.+)-c(\d+)\.json", f.name).groups()
+            d = json.loads(f.read_text())
+            codes = d.get("statusCodeDistribution", {})
+            bad = sum(codes.values()) - codes.get("200", 0)
+            row = data.setdefault((int(conc), name), {"rps": [], "p50": [], "p99": [], "bad": 0})
+            row["rps"].append(d["summary"]["requestsPerSec"])
+            row["p50"].append(d["latencyPercentiles"]["p50"] * 1000)
+            row["p99"].append(d["latencyPercentiles"]["p99"] * 1000)
+            row["bad"] += bad
+    order = {"baseline": 0, "dwarpal": 1, "nginx": 2, "kong": 3}
+    print(f"{len(runs)} runs. Requests per second as median (lowest to highest); latency medians.")
+    print()
+    print("| Connections | Target | Requests/s median | Lowest | Highest | p50 ms | p99 ms | Non-200 |")
+    print("|---:|---|---:|---:|---:|---:|---:|---:|")
+    for (c, name) in sorted(data, key=lambda k: (k[0], order.get(k[1], 9), k[1])):
+        r = data[(c, name)]
+        print(
+            f"| {c} | {name} | {statistics.median(r['rps']):,.0f} | {min(r['rps']):,.0f} | "
+            f"{max(r['rps']):,.0f} | {statistics.median(r['p50']):.3f} | "
+            f"{statistics.median(r['p99']):.3f} | {r['bad']} |"
+        )
+    concs = sorted({c for c, _ in data})
+    if any((c, "dwarpal") in data and (c, "nginx") in data for c in concs):
+        print()
+        print("| Connections | Dwarpal vs NGINX (medians) | Runs Dwarpal was ahead |")
+        print("|---:|---:|---:|")
+        for c in concs:
+            if (c, "dwarpal") in data and (c, "nginx") in data:
+                d, n = data[(c, "dwarpal")]["rps"], data[(c, "nginx")]["rps"]
+                pct = (statistics.median(d) / statistics.median(n) - 1) * 100
+                # Runs pair up by order: run 1 with run 1, and so on.
+                ahead = sum(1 for a, b in zip(d, n) if a > b)
+                print(f"| {c} | {pct:+.1f}% | {ahead} of {min(len(d), len(n))} |")
+    env = runs[0] / "env.txt" if runs else None
+    if env and env.exists():
+        print()
+        print("```")
+        print(env.read_text().strip())
+        print("```")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else ".")

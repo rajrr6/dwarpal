@@ -3,8 +3,8 @@
 ## Goals
 
 - **Small, readable core.** Every decision (route, auth, limit) is plain Rust
-  with unit tests; Pingora is used only for networking and the request
-  lifecycle.
+  with unit tests; the engines (`fastcore`, or Pingora) only move bytes and
+  run the request lifecycle.
 - **Secure by default.** Hashed keys, constant-time compare, credentials never
   forwarded upstream, identity headers set only by the gateway, nothing
   sensitive in logs.
@@ -12,7 +12,41 @@
 - **Room to grow** into AI-aware traffic control and payments-grade security
   without a rewrite.
 
-Non-goals for v0.1: a database, an admin API, a UI, or clustering.
+Non-goals so far: a database or clustering. Config stays one file.
+
+## Engines
+
+`server.engine` picks how requests are served.
+
+- **`core` (default):** Dwarpal's own proxy core in `src/fastcore.rs`,
+  designed like NGINX. One worker thread per CPU core, each with its own
+  listening socket (`SO_REUSEPORT`, so the kernel spreads connections), its
+  own single-threaded runtime and its own upstream connection pool. HTTP/1.x
+  is parsed with `httparse`; the head and a small body go out in one write.
+  Bodies with `Content-Length` and chunked bodies are streamed both ways;
+  requests with both `Content-Length` and `Transfer-Encoding`, conflicting
+  lengths, a repeated or unknown `Transfer-Encoding`, or more than one `Host`
+  are refused, to block request smuggling. It reads the same live config as
+  the admin API, so changes apply at once. It connects to upstreams over TLS
+  with rustls (the system's trusted certificates, or `SSL_CERT_FILE`), keeping
+  TLS and plain connections in separate pools, and after a `101` answer to an
+  upgrade request it passes bytes both ways untouched (WebSocket). With
+  `[server.tls]` each worker also accepts HTTPS on its own `SO_REUSEPORT`
+  socket (rustls, TLS 1.2 and 1.3, a 10 second handshake limit) and sets
+  `x-forwarded-proto` to `https`. Clients that pick HTTP/2 there (ALPN) get
+  it from the `h2` crate: each stream is written out as an HTTP/1.1 request
+  head and goes through the same checks as HTTP/1 (routing, keys, limits,
+  the smuggling checks), then to the upstream over HTTP/1.1 from the same
+  pool. Split cookies are joined again, and a body with no length goes up
+  chunked. With `http3 = true`, each worker also has its own `SO_REUSEPORT`
+  UDP socket and QUIC endpoint (`quinn`, TLS 1.3), and HTTP/3 requests
+  (`h3`) take the same path as HTTP/2. The kernel sends every packet from
+  one client address to the same socket, so connection migration is off. Pingora's server still runs the admin API, health
+  checks and signal handling.
+- **`pingora`:** the `ProxyHttp` implementation in `src/proxy.rs`, described
+  below. In the benchmarks in `bench/` it
+  served about 40% as many requests per second as the core on the same
+  machine.
 
 ## Why Pingora
 
@@ -44,8 +78,46 @@ client ──▶ Pingora HTTP service ──▶ Gateway (ProxyHttp)
                                      └─ logging
                                           one JSON access log line
 
-background services: one TCP health check per upstream
+background service: health checker (each upstream on its own interval)
+admin service (own listener): dashboard + /api, behind the admin token
 ```
+
+### Live config and reload
+
+Everything built from one config (router, key store, a load balancer per
+upstream) lives in a `Runtime`. The current runtime sits in an `ArcSwap`;
+each request takes one `Arc` when it starts, so a change never alters the
+rules halfway through a request, and in-flight requests finish on the old
+runtime.
+
+A change (from the admin API or a file reload) runs under one lock:
+copy the config, apply the change, validate it fully, refuse it if the
+listen addresses changed, build the new runtime, check the health of new
+upstreams, save the file (temp file, then rename), then swap. Any failure
+leaves the running gateway untouched. Rate-limit buckets and traffic
+counters live outside the runtime, so they survive changes.
+
+Upstreams whose config is unchanged keep their load balancer, with its
+health state, so a change only resolves and checks the upstreams it touches.
+Name lookups run on a blocking thread, and the first check of new upstreams
+runs all at once, waiting at most 5 seconds.
+
+The gateway keeps the SHA-256 of the config file as it last read or wrote
+it. An admin change is refused (409 `config_file_changed`) if the file no
+longer matches, so hand edits are never overwritten; reloading takes them in
+and clears the refusal. A save keeps the file's permissions and writes
+through a symlink.
+
+### Admin
+
+The admin service is a separate Pingora HTTP service on its own address.
+Its address must be loopback unless `allow_remote` is set, since it has no
+TLS yet. Static dashboard files need no token and hold no data. `/api` needs
+the admin token (hashed in config, compared in constant time), checked before
+the request body is read; failed attempts are throttled per client IP with
+the same token buckets as the proxy. Each
+change writes an `admin_audit` JSON line. The dashboard is dependency-free
+JavaScript under a CSP that allows only its own files.
 
 | Module | Job |
 |---|---|
@@ -53,8 +125,12 @@ background services: one TCP health check per upstream
 | `router` | compile routes, match host/method/path, strip prefixes |
 | `auth` | SHA-256 key store with constant-time lookup |
 | `ratelimit` | token buckets in a concurrent map, bounded memory |
+| `fastcore` | the `core` engine: workers, HTTP/1.x parsing, pools |
 | `proxy` | the Pingora `ProxyHttp` implementation |
 | `access_log` | JSON log lines |
+| `runtime` | live config, atomic swap, saving, health checker |
+| `stats` | per-route counters and recent requests |
+| `admin` | admin API, dashboard files, audit log |
 
 ### Routing
 
@@ -82,8 +158,9 @@ dropped. Shared state across instances (for example Redis) is planned.
 
 | Round | Scope |
 |---|---|
-| 1 (this) | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
-| 2 | TLS listener, hot reload, Prometheus metrics, timeouts and retries, HTTP health checks |
+| 1 | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
+| 2 (this) | admin dashboard and API, hot reload, live stats, audit log |
+| next | developer portal; Prometheus metrics, timeouts and retries, HTTP health checks |
 | 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, PII redaction |
 | 4 | Security: mTLS, HMAC request signing, JWT, IP allow lists, audit log |
 | 5 | WebAssembly plugins, shared rate-limit store |

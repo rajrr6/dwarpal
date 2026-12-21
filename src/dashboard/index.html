@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dwarpal admin</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Dwarpal <span class="muted">admin</span></h1>
+  <nav id="tabs" hidden>
+    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="routes">Routes</button>
+    <button data-tab="upstreams">Upstreams</button>
+    <button data-tab="keys">API keys</button>
+    <button data-tab="settings">Settings</button>
+    <button id="logout" class="link">Sign out</button>
+  </nav>
+</header>
+
+<main>
+  <section id="login">
+    <h2>Sign in</h2>
+    <p class="muted">Enter the admin token. It stays in this browser tab only.</p>
+    <form id="login-form">
+      <input id="token" type="password" autocomplete="current-password" placeholder="Admin token" required>
+      <button type="submit">Sign in</button>
+    </form>
+    <p id="login-error" class="error"></p>
+  </section>
+
+  <section id="overview" class="tab" hidden>
+    <div class="cards">
+      <div class="card"><div class="label">Requests</div><div id="c-total" class="value">0</div></div>
+      <div class="card"><div class="label">Requests / s</div><div id="c-rps" class="value">0</div></div>
+      <div class="card"><div class="label">Error rate (5xx)</div><div id="c-err" class="value">0%</div></div>
+      <div class="card"><div class="label">Rate limited</div><div id="c-rl" class="value">0</div></div>
+      <div class="card"><div class="label">Auth failures</div><div id="c-auth" class="value">0</div></div>
+      <div class="card"><div class="label">Uptime</div><div id="c-up" class="value">0s</div></div>
+    </div>
+    <h3>By route</h3>
+    <table id="t-routes"><thead><tr>
+      <th>Route</th><th>Requests</th><th>2xx</th><th>4xx</th><th>5xx</th><th>Rate limited</th><th>Auth failed</th><th>Upstream errors</th><th>Avg ms</th>
+    </tr></thead><tbody></tbody></table>
+    <h3>Upstream health</h3>
+    <table id="t-health"><thead><tr><th>Upstream</th><th>Target</th><th>Health</th></tr></thead><tbody></tbody></table>
+    <h3>Live traffic <label class="muted small"><input id="pause" type="checkbox"> pause</label></h3>
+    <table id="t-recent"><thead><tr>
+      <th>Time</th><th>Method</th><th>Path</th><th>Route</th><th>Consumer</th><th>Status</th><th>ms</th><th>Outcome</th>
+    </tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="routes" class="tab" hidden>
+    <h2>Routes</h2>
+    <table id="t-route-list"><thead><tr>
+      <th>Name</th><th>Host</th><th>Path prefix</th><th>Methods</th><th>Upstream</th><th>Auth</th><th>Rate limit</th><th></th>
+    </tr></thead><tbody></tbody></table>
+    <h3 id="route-form-title">Add or edit a route</h3>
+    <form id="route-form" class="grid">
+      <label>Name<input name="name" required pattern="[A-Za-z0-9._\-]{1,64}"></label>
+      <label>Path prefix<input name="path_prefix" required placeholder="/api/orders"></label>
+      <label>Host (optional)<input name="host" placeholder="api.example.com or *.example.com"></label>
+      <label>Methods (comma separated, empty = any)<input name="methods" placeholder="GET, POST"></label>
+      <label>Upstream<select name="upstream" required></select></label>
+      <label>Auth<select name="auth"><option value="none">none</option><option value="api_key">api_key</option></select></label>
+      <label>Requests per second (empty = no limit)<input name="rps" type="number" step="any" min="0"></label>
+      <label>Burst<input name="burst" type="number" min="1"></label>
+      <label class="check"><input name="strip_prefix" type="checkbox"> Strip prefix before forwarding</label>
+      <div class="actions"><button type="submit">Save route</button><button type="reset" class="secondary">Clear</button></div>
+    </form>
+  </section>
+
+  <section id="upstreams" class="tab" hidden>
+    <h2>Upstreams</h2>
+    <table id="t-up-list"><thead><tr>
+      <th>Name</th><th>Targets</th><th>TLS</th><th>Health check every</th><th></th>
+    </tr></thead><tbody></tbody></table>
+    <h3>Add or edit an upstream</h3>
+    <form id="up-form" class="grid">
+      <label>Name<input name="name" required pattern="[A-Za-z0-9._\-]{1,64}"></label>
+      <label>Targets (host:port, comma separated)<input name="targets" required placeholder="10.0.0.5:8080, 10.0.0.6:8080"></label>
+      <label>Health check interval, seconds (0 = off)<input name="interval" type="number" min="0" value="5"></label>
+      <label>SNI (when TLS is on)<input name="sni"></label>
+      <label class="check"><input name="tls" type="checkbox"> Connect over TLS</label>
+      <div class="actions"><button type="submit">Save upstream</button><button type="reset" class="secondary">Clear</button></div>
+    </form>
+  </section>
+
+  <section id="keys" class="tab" hidden>
+    <h2>API keys</h2>
+    <p class="muted">Keys are stored as SHA-256 hashes. A new key is shown once, when you create it.</p>
+    <table id="t-key-list"><thead><tr><th>Name</th><th>Routes</th><th>Rate limit</th><th></th></tr></thead><tbody></tbody></table>
+    <h3>Create a key</h3>
+    <form id="key-form" class="grid">
+      <label>Name<input name="name" required pattern="[A-Za-z0-9._\-]{1,64}"></label>
+      <label>Routes (comma separated, empty = all key routes)<input name="routes"></label>
+      <label>Requests per second (empty = route's limit)<input name="rps" type="number" step="any" min="0"></label>
+      <label>Burst<input name="burst" type="number" min="1"></label>
+      <div class="actions"><button type="submit">Create key</button></div>
+    </form>
+    <div id="new-key" class="notice" hidden>
+      <strong>New key for <span id="new-key-name"></span>:</strong>
+      <code id="new-key-value"></code>
+      <p>Copy it now. It won't be shown again.</p>
+    </div>
+  </section>
+
+  <section id="settings" class="tab" hidden>
+    <h2>Settings</h2>
+    <dl id="status"></dl>
+    <p class="muted">Changes made here are saved to the config file. Edits to the file itself take effect when you reload.</p>
+    <button id="reload">Reload config from file</button>
+  </section>
+
+  <p id="toast" class="toast" hidden></p>
+</main>
+</body>
+</html>

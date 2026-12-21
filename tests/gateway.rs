@@ -7,10 +7,13 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const KEY: &str = "test-key-123";
+const ADMIN_TOKEN: &str = "admin-token-123";
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -61,6 +64,9 @@ fn serve_echo(mut s: TcpStream) {
 struct Gateway {
     child: Child,
     port: u16,
+    tls_port: u16,
+    admin: u16,
+    config: std::path::PathBuf,
     _dir: TempDir,
 }
 
@@ -78,14 +84,31 @@ impl Drop for TempDir {
     }
 }
 
-fn start_gateway(backend: u16, dead: u16) -> Gateway {
+fn start_gateway(engine: &str, backend: u16, dead: u16) -> Gateway {
     let port = free_port();
+    let admin = free_port();
+    let tls_port = free_port();
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
     let hash = dwarpal::auth::hash_key_hex(KEY);
+    let admin_hash = dwarpal::auth::hash_key_hex(ADMIN_TOKEN);
+    // HTTP/3 is a core engine feature.
+    let http3 = engine == "core";
     let cfg = format!(
         r#"
 [server]
 listen = "127.0.0.1:{port}"
 threads = 2
+engine = "{engine}"
+
+[server.tls]
+listen = "127.0.0.1:{tls_port}"
+cert_file = "{data}/server.pem"
+key_file = "{data}/server.key"
+http3 = {http3}
+
+[admin]
+listen = "127.0.0.1:{admin}"
+token_sha256 = "{admin_hash}"
 
 [[upstream]]
 name = "echo"
@@ -129,6 +152,11 @@ key_sha256 = "{hash}"
     let child = Command::new(env!("CARGO_BIN_EXE_dwarpal"))
         .args(["run", "--config"])
         .arg(&path)
+        // Trust only the test CA, for the TLS upstream tests.
+        .env(
+            "SSL_CERT_FILE",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ca.pem"),
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -136,14 +164,18 @@ key_sha256 = "{hash}"
     let gw = Gateway {
         child,
         port,
+        tls_port,
+        admin,
+        config: path,
         _dir: TempDir(dir),
     };
 
+    // The proxy can answer before the admin listener is up, so wait for
+    // both.
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        if let Ok(r) = request(port, "GET", "/__dwarpal/health", &[])
-            && r.status == 200
-        {
+        let up = |p: u16, path: &str| request(p, "GET", path, &[]).is_ok_and(|r| r.status == 200);
+        if up(port, "/__dwarpal/health") && up(admin, "/") {
             return gw;
         }
         thread::sleep(Duration::from_millis(100));
@@ -172,13 +204,23 @@ fn request(
     path: &str,
     headers: &[(&str, &str)],
 ) -> std::io::Result<Response> {
+    request_with_body(port, method, path, headers, "")
+}
+
+fn request_with_body(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> std::io::Result<Response> {
     let mut s = TcpStream::connect(("127.0.0.1", port))?;
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
-    req.push_str("\r\n");
+    req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
     s.write_all(req.as_bytes())?;
     let mut raw = Vec::new();
     s.read_to_end(&mut raw)?;
@@ -204,10 +246,19 @@ fn request(
 }
 
 #[test]
-fn end_to_end() {
+fn end_to_end_core() {
+    end_to_end("core");
+}
+
+#[test]
+fn end_to_end_pingora() {
+    end_to_end("pingora");
+}
+
+fn end_to_end(engine: &str) {
     let backend = start_echo_backend();
     let dead = free_port();
-    let gw = start_gateway(backend, dead);
+    let gw = start_gateway(engine, backend, dead);
     let p = gw.port;
 
     // Health endpoint answered by the gateway itself.
@@ -288,6 +339,1157 @@ fn end_to_end() {
     assert_eq!(r.header("retry-after"), Some("5"));
 
     // An upstream that refuses connections gives a 5xx, not a hang.
+    // Like every other gateway error, it is JSON with the request id.
     let r = request(p, "GET", "/dead", &[]).unwrap();
     assert!(r.status == 502 || r.status == 503, "got {}", r.status);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["error"], "upstream_error");
+    assert_eq!(v["request_id"].as_str(), r.header("x-request-id"));
+}
+
+/// Answers once per connection in HTTP/1.0, with no length: the body ends
+/// when the connection closes.
+fn start_http10_backend() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nold backend");
+        }
+    });
+    port
+}
+
+#[test]
+fn clients_always_get_http11_and_json_errors_core() {
+    clients_always_get_http11_and_json_errors("core");
+}
+
+#[test]
+fn clients_always_get_http11_and_json_errors_pingora() {
+    clients_always_get_http11_and_json_errors("pingora");
+}
+
+fn clients_always_get_http11_and_json_errors(engine: &str) {
+    let backend = start_echo_backend();
+    let gw = start_gateway(engine, backend, free_port());
+    let (p, a) = (gw.port, gw.admin);
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+
+    let old = start_http10_backend();
+    let up =
+        format!(r#"{{"name":"old","targets":["127.0.0.1:{old}"],"health_check_interval_secs":0}}"#);
+    assert_eq!(
+        request_with_body(a, "PUT", "/api/upstreams/old", &h, &up)
+            .unwrap()
+            .status,
+        200
+    );
+    let route = r#"{"name":"old","path_prefix":"/old","upstream":"old"}"#;
+    assert_eq!(
+        request_with_body(a, "PUT", "/api/routes/old", &h, route)
+            .unwrap()
+            .status,
+        200
+    );
+
+    let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"GET /old HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    // With no length from the backend, the body is sent chunked.
+    let (_, body) = text.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        body.to_ascii_lowercase(),
+        "b\r\nold backend\r\n0\r\n\r\n",
+        "{text}"
+    );
+
+    // An upstream with health checks and no live target: 503, as JSON.
+    let up = format!(
+        r#"{{"name":"gone","targets":["127.0.0.1:{}"],"health_check_interval_secs":1}}"#,
+        free_port()
+    );
+    assert_eq!(
+        request_with_body(a, "PUT", "/api/upstreams/gone", &h, &up)
+            .unwrap()
+            .status,
+        200
+    );
+    let route = r#"{"name":"gone","path_prefix":"/gone","upstream":"gone"}"#;
+    assert_eq!(
+        request_with_body(a, "PUT", "/api/routes/gone", &h, route)
+            .unwrap()
+            .status,
+        200
+    );
+    let r = request(p, "GET", "/gone", &[]).unwrap();
+    assert_eq!(r.status, 503, "{}", r.body);
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["error"], "no_healthy_upstream");
+}
+
+#[test]
+fn sigterm_stops_the_gateway_quickly_core() {
+    sigterm_stops_the_gateway_quickly("core");
+}
+
+#[test]
+fn sigterm_stops_the_gateway_quickly_pingora() {
+    sigterm_stops_the_gateway_quickly("pingora");
+}
+
+fn sigterm_stops_the_gateway_quickly(engine: &str) {
+    let backend = start_echo_backend();
+    let mut gw = start_gateway(engine, backend, free_port());
+    let pid = gw.child.id().to_string();
+    let start = Instant::now();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Defaults: no grace period, then up to 5 seconds for in-flight requests.
+    while start.elapsed() < Duration::from_secs(15) {
+        if let Some(status) = gw.child.try_wait().unwrap() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "took {:?}",
+                start.elapsed()
+            );
+            let _ = status;
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("gateway still running {:?} after SIGTERM", start.elapsed());
+}
+
+#[test]
+fn admin_api_changes_the_gateway_live_core() {
+    admin_api_changes_the_gateway_live("core");
+}
+
+#[test]
+fn admin_api_changes_the_gateway_live_pingora() {
+    admin_api_changes_the_gateway_live("pingora");
+}
+
+fn admin_api_changes_the_gateway_live(engine: &str) {
+    let backend = start_echo_backend();
+    let dead = free_port();
+    let gw = start_gateway(engine, backend, dead);
+    let (p, a) = (gw.port, gw.admin);
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+
+    // Dashboard page is served with a strict content security policy.
+    let r = request(a, "GET", "/", &[]).unwrap();
+    assert_eq!(r.status, 200);
+    assert!(
+        r.header("content-security-policy")
+            .unwrap()
+            .contains("default-src 'none'")
+    );
+    assert!(r.body.contains("Dwarpal"));
+
+    // The API needs the admin token.
+    assert_eq!(request(a, "GET", "/api/config", &[]).unwrap().status, 401);
+    assert_eq!(request(a, "GET", "/api/config", &h).unwrap().status, 200);
+
+    // A new route goes live without a restart.
+    assert_eq!(request(p, "GET", "/v2/items", &[]).unwrap().status, 404);
+    let route = r#"{"name":"v2","path_prefix":"/v2","upstream":"echo","strip_prefix":true}"#;
+    let r = request_with_body(
+        a,
+        "PUT",
+        "/api/routes/v2",
+        &[h[0], ("content-type", "application/json")],
+        route,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = request(p, "GET", "/v2/items", &[]).unwrap();
+    assert_eq!(r.status, 200);
+    assert!(r.body.starts_with("GET /items HTTP/1.1"), "{}", r.body);
+
+    // It was saved to the config file.
+    let saved = dwarpal::config::Config::from_file(&gw.config).unwrap();
+    assert!(saved.routes.iter().any(|r| r.name == "v2"));
+
+    // A key made in the admin API works at once, and stops when deleted.
+    let r = request_with_body(
+        a,
+        "POST",
+        "/api/keys",
+        &h,
+        r#"{"name":"bob","routes":["orders"]}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    let key = v["key"].as_str().unwrap().to_string();
+    assert_eq!(
+        request(p, "GET", "/orders/1", &[("x-api-key", &key)])
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(
+        request(a, "DELETE", "/api/keys/bob", &h).unwrap().status,
+        200
+    );
+    assert_eq!(
+        request(p, "GET", "/orders/1", &[("x-api-key", &key)])
+            .unwrap()
+            .status,
+        401
+    );
+
+    // Stats saw the traffic.
+    let r = request(a, "GET", "/api/stats", &h).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert!(v["total_requests"].as_u64().unwrap() >= 4);
+    assert!(
+        v["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["route"] == "v2")
+    );
+
+    // Edit the file by hand and reload it.
+    let text = std::fs::read_to_string(&gw.config)
+        .unwrap()
+        .replace("path_prefix = \"/v2\"", "path_prefix = \"/v3\"");
+    std::fs::write(&gw.config, text).unwrap();
+    // Before the reload, an admin change is refused rather than overwrite
+    // the hand edit.
+    let r = request(a, "DELETE", "/api/routes/v2", &h).unwrap();
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body.contains("config_file_changed"), "{}", r.body);
+    assert!(std::fs::read_to_string(&gw.config).unwrap().contains("/v3"));
+    assert_eq!(request(a, "POST", "/api/reload", &h).unwrap().status, 200);
+    assert_eq!(request(p, "GET", "/v3/x", &[]).unwrap().status, 200);
+    assert_eq!(request(p, "GET", "/v2/x", &[]).unwrap().status, 404);
+    assert_eq!(
+        request(a, "DELETE", "/api/routes/v2", &h).unwrap().status,
+        200
+    );
+
+    // Without a token the API answers before reading a body: a client that
+    // announces a large body and never sends it gets its 401 at once.
+    let mut s = TcpStream::connect(("127.0.0.1", a)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(b"PUT /api/routes/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 900000\r\n\r\n")
+        .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 401"), "{text}");
+}
+
+#[test]
+fn new_key_prints_a_key_and_its_hash() {
+    let out = Command::new(env!("CARGO_BIN_EXE_dwarpal"))
+        .arg("new-key")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let key = field("key:");
+    assert!(key.starts_with("dwp_") && key.len() == 68, "{key}");
+    assert_eq!(field("sha256:"), dwarpal::auth::hash_key_hex(&key));
+}
+
+/// Answers each request with the raw bytes of its body, after waiting
+/// `delay`. The counter goes up as each request arrives in full.
+fn start_body_backend(delay: Duration) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let counter = Arc::clone(&counter);
+            thread::spawn(move || serve_body(stream, delay, &counter));
+        }
+    });
+    (port, seen)
+}
+
+fn serve_body(mut s: TcpStream, delay: Duration, seen: &AtomicUsize) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+        buf.drain(..end);
+        let body: Vec<u8> = if head.contains("transfer-encoding: chunked") {
+            while !buf.windows(5).any(|w| w == b"0\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let end = buf.windows(5).position(|w| w == b"0\r\n\r\n").unwrap() + 5;
+            buf.drain(..end).collect()
+        } else {
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            while buf.len() < len {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            buf.drain(..len).collect()
+        };
+        seen.fetch_add(1, Ordering::SeqCst);
+        thread::sleep(delay);
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        if s.write_all(resp.as_bytes())
+            .and_then(|_| s.write_all(&body))
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Sends raw bytes and returns everything the gateway sends back.
+fn raw(port: u16, bytes: &[u8]) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(bytes).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Points a new route `/body` at a body-echo backend through the admin API,
+/// and returns the backend's count of requests received.
+fn add_body_route(gw: &Gateway, delay: Duration) -> Arc<AtomicUsize> {
+    let (backend, seen) = start_body_backend(delay);
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    let up = format!(
+        r#"{{"name":"body","targets":["127.0.0.1:{backend}"],"health_check_interval_secs":0}}"#
+    );
+    assert_eq!(
+        request_with_body(gw.admin, "PUT", "/api/upstreams/body", &h, &up)
+            .unwrap()
+            .status,
+        200
+    );
+    let route = r#"{"name":"body","path_prefix":"/body","upstream":"body"}"#;
+    assert_eq!(
+        request_with_body(gw.admin, "PUT", "/api/routes/body", &h, route)
+            .unwrap()
+            .status,
+        200
+    );
+    seen
+}
+
+#[test]
+fn core_rejects_request_smuggling_shapes() {
+    let backend = start_echo_backend();
+    let gw = start_gateway("core", backend, free_port());
+    let cases: [&[u8]; 4] = [
+        b"POST /public HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"POST /public HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde",
+        b"POST /public HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
+        b"GET /public HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    ];
+    for c in cases {
+        let text = raw(gw.port, c);
+        assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+        assert!(
+            text.to_ascii_lowercase().contains("connection: close"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn core_forwards_bodies_and_pipelined_requests() {
+    let gw = start_gateway("core", start_echo_backend(), free_port());
+    add_body_route(&gw, Duration::ZERO);
+
+    // A length-delimited body.
+    let text = raw(
+        gw.port,
+        b"POST /body HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.ends_with("\r\n\r\nhello"), "{text}");
+
+    // A chunked body is forwarded as it came.
+    let chunked = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+    let mut req = b"POST /body HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    req.extend_from_slice(chunked);
+    let text = raw(gw.port, &req);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(
+        text.ends_with(std::str::from_utf8(chunked).unwrap()),
+        "{text}"
+    );
+
+    // Two pipelined requests on one connection get two answers, in order.
+    let text = raw(
+        gw.port,
+        b"POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\none\
+          POST /body HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 3\r\n\r\ntwo",
+    );
+    assert_eq!(text.matches("HTTP/1.1 200").count(), 2, "{text}");
+    let one = text.find("\r\n\r\none").unwrap();
+    let two = text.find("\r\n\r\ntwo").unwrap();
+    assert!(one < two, "{text}");
+}
+
+#[test]
+fn core_finishes_requests_in_progress_on_sigterm() {
+    let mut gw = start_gateway("core", start_echo_backend(), free_port());
+    let seen = add_body_route(&gw, Duration::from_millis(1500));
+    let port = gw.port;
+    let slow = thread::spawn(move || {
+        raw(
+            port,
+            b"POST /body HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 4\r\n\r\nslow",
+        )
+    });
+    // Send SIGTERM only once the request is in progress at the backend.
+    let wait = Instant::now();
+    while seen.load(Ordering::SeqCst) == 0 {
+        assert!(
+            wait.elapsed() < Duration::from_secs(10),
+            "request never arrived"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let pid = gw.child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let text = slow.join().unwrap();
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.ends_with("slow"), "{text}");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if gw.child.try_wait().unwrap().is_some() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("gateway still running after SIGTERM");
+}
+
+/// Adds an upstream and a route to it with the admin API.
+fn add_route(gw: &Gateway, name: &str, upstream_json: &str) {
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    let r = request_with_body(
+        gw.admin,
+        "PUT",
+        &format!("/api/upstreams/{name}"),
+        &h,
+        upstream_json,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let route = format!(r#"{{"name":"{name}","path_prefix":"/{name}","upstream":"{name}"}}"#);
+    let r = request_with_body(gw.admin, "PUT", &format!("/api/routes/{name}"), &h, &route).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// An HTTPS backend with the test certificate for `localhost`. Answers each
+/// request with "tls ok".
+fn start_tls_backend() -> u16 {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(format!("{dir}server.pem"))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+    let key = PrivateKeyDer::from_pem_file(format!("{dir}server.key")).unwrap();
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = std::sync::Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let config = std::sync::Arc::clone(&config);
+            thread::spawn(move || {
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut s = rustls::StreamOwned::new(conn, tcp);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    buf.drain(..end);
+                    if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ntls ok")
+                        .and_then(|_| s.flush())
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn tls_upstream_core() {
+    tls_upstream("core");
+}
+
+#[test]
+fn tls_upstream_pingora() {
+    tls_upstream("pingora");
+}
+
+fn tls_upstream(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    let backend = start_tls_backend();
+    add_route(
+        &gw,
+        "secure",
+        &format!(
+            r#"{{"name":"secure","targets":["127.0.0.1:{backend}"],"tls":true,"sni":"localhost","health_check_interval_secs":0}}"#
+        ),
+    );
+    // Twice: the second request reuses the pooled TLS connection.
+    for _ in 0..2 {
+        let r = request(gw.port, "GET", "/secure/x", &[]).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.body, "tls ok");
+    }
+    // A name the certificate doesn't cover is refused, not trusted.
+    add_route(
+        &gw,
+        "wrongname",
+        &format!(
+            r#"{{"name":"wrongname","targets":["127.0.0.1:{backend}"],"tls":true,"sni":"example.com","health_check_interval_secs":0}}"#
+        ),
+    );
+    let r = request(gw.port, "GET", "/wrongname/x", &[]).unwrap();
+    assert!(
+        r.status == 502 || r.status == 503,
+        "{} {}",
+        r.status,
+        r.body
+    );
+}
+
+/// Answers an upgrade request with 101, then echoes every byte back.
+fn start_websocket_backend() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                if !head.contains("upgrade: websocket") {
+                    let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                );
+                let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let _ = s.write_all(&buf[end..]);
+                loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            if s.write_all(&chunk[..n]).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn websocket_upgrade_core() {
+    websocket_upgrade("core");
+}
+
+#[test]
+fn websocket_upgrade_pingora() {
+    websocket_upgrade("pingora");
+}
+
+fn websocket_upgrade(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    let backend = start_websocket_backend();
+    add_route(
+        &gw,
+        "ws",
+        &format!(
+            r#"{{"name":"ws","targets":["127.0.0.1:{backend}"],"health_check_interval_secs":0}}"#
+        ),
+    );
+    let mut s = TcpStream::connect(("127.0.0.1", gw.port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(
+        b"GET /ws/chat HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = s.read(&mut chunk).unwrap();
+        assert!(n > 0, "closed before the 101");
+        got.extend_from_slice(&chunk[..n]);
+    }
+    let text = String::from_utf8_lossy(&got).to_string();
+    assert!(text.starts_with("HTTP/1.1 101"), "{text}");
+    assert!(
+        text.to_ascii_lowercase().contains("upgrade: websocket"),
+        "{text}"
+    );
+    let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let mut echoed = got[end..].to_vec();
+    // After the switch, bytes go both ways untouched.
+    s.write_all(b"hello over the socket").unwrap();
+    while echoed.len() < 21 {
+        let n = s.read(&mut chunk).unwrap();
+        assert!(n > 0, "closed before the echo");
+        echoed.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(&echoed[..], b"hello over the socket");
+}
+
+/// Sends one request over HTTPS, trusting only the test CA, and returns the
+/// raw response.
+fn https_request(port: u16, request: &[u8]) -> String {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in
+        CertificateDer::pem_file_iter(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ca.pem"))
+            .unwrap()
+    {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let conn = rustls::ClientConnection::new(
+        std::sync::Arc::new(config),
+        ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut s = rustls::StreamOwned::new(conn, tcp);
+    s.write_all(request).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[test]
+fn https_listener_core() {
+    https_listener("core");
+}
+
+#[test]
+fn https_listener_pingora() {
+    https_listener("pingora");
+}
+
+fn https_listener(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    let text = https_request(
+        gw.tls_port,
+        b"GET /public/secure HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    let lower = text.to_ascii_lowercase();
+    assert!(lower.contains("get /public/secure http/1.1"), "{text}");
+    assert!(lower.contains("x-forwarded-proto: https"), "{text}");
+    // The plain listener still answers, and says so upstream.
+    let r = request(gw.port, "GET", "/public/plain", &[]).unwrap();
+    assert!(
+        r.body
+            .to_ascii_lowercase()
+            .contains("x-forwarded-proto: http\r\n"),
+        "{}",
+        r.body
+    );
+}
+
+/// A backend that answers every request with a chunked body of `total`
+/// bytes of `x`, in 16 KiB chunks.
+fn start_chunked_backend(total: usize) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    buf.drain(..end);
+                    let mut out =
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
+                            .to_vec();
+                    let mut left = total;
+                    while left > 0 {
+                        let n = left.min(16 * 1024);
+                        out.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+                        out.extend(std::iter::repeat_n(b'x', n));
+                        out.extend_from_slice(b"\r\n");
+                        left -= n;
+                    }
+                    out.extend_from_slice(b"0\r\n\r\n");
+                    if s.write_all(&out).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+struct H2Reply {
+    status: u16,
+    headers: http::HeaderMap,
+    body: Vec<u8>,
+}
+
+/// Sends `requests` at once over one HTTP/2 connection to the HTTPS
+/// listener and returns the replies in the same order. Each request is
+/// (method, path, headers, body).
+#[allow(clippy::type_complexity)]
+fn h2_requests(
+    port: u16,
+    requests: Vec<(
+        &'static str,
+        String,
+        Vec<(&'static str, String)>,
+        Option<Vec<u8>>,
+    )>,
+) -> (String, Vec<H2Reply>) {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in
+            CertificateDer::pem_file_iter(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ca.pem"))
+                .unwrap()
+        {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let alpn =
+            String::from_utf8_lossy(tls.get_ref().1.alpn_protocol().unwrap_or(b"none")).to_string();
+        let (client, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut pending = Vec::new();
+        for (method, path, headers, body) in requests {
+            let mut client = client.clone().ready().await.unwrap();
+            let mut req = http::Request::builder()
+                .method(method)
+                .uri(format!("https://localhost:{port}{path}"));
+            for (k, v) in &headers {
+                req = req.header(*k, v.as_str());
+            }
+            let req = req.body(()).unwrap();
+            let (resp, mut send) = client.send_request(req, body.is_none()).unwrap();
+            if let Some(body) = body {
+                // Two DATA frames, so the gateway sees a body in pieces.
+                let half = body.len() / 2;
+                send.send_data(bytes::Bytes::copy_from_slice(&body[..half]), false)
+                    .unwrap();
+                send.send_data(bytes::Bytes::copy_from_slice(&body[half..]), true)
+                    .unwrap();
+            }
+            pending.push(tokio::spawn(async move {
+                let resp = resp.await.unwrap();
+                let status = resp.status().as_u16();
+                let headers = resp.headers().clone();
+                let mut recv = resp.into_body();
+                let mut body = Vec::new();
+                while let Some(chunk) = recv.data().await {
+                    let chunk = chunk.unwrap();
+                    let _ = recv.flow_control().release_capacity(chunk.len());
+                    body.extend_from_slice(&chunk);
+                }
+                H2Reply {
+                    status,
+                    headers,
+                    body,
+                }
+            }));
+        }
+        let mut replies = Vec::new();
+        for p in pending {
+            replies.push(
+                tokio::time::timeout(Duration::from_secs(20), p)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        (alpn, replies)
+    })
+}
+
+#[test]
+fn http2_core() {
+    http2("core");
+}
+
+#[test]
+fn http2_pingora() {
+    http2("pingora");
+}
+
+fn http2(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    add_body_route(&gw, Duration::ZERO);
+    let big = 1024 * 1024 + 7;
+    add_route(
+        &gw,
+        "big",
+        &format!(
+            r#"{{"name":"big","targets":["127.0.0.1:{}"],"health_check_interval_secs":0}}"#,
+            start_chunked_backend(big)
+        ),
+    );
+    let get = |path: &str| ("GET", path.to_string(), Vec::new(), None);
+    let mut reqs = vec![
+        get("/public/one"),
+        (
+            "GET",
+            "/public/cookies".to_string(),
+            vec![("cookie", "a=1".to_string()), ("cookie", "b=2".to_string())],
+            None,
+        ),
+        (
+            "POST",
+            "/body".to_string(),
+            vec![("content-length", "10".to_string())],
+            Some(b"helloworld".to_vec()),
+        ),
+        (
+            "POST",
+            "/body".to_string(),
+            Vec::new(),
+            Some(b"chunkybody".to_vec()),
+        ),
+        get("/nowhere"),
+        get("/big"),
+    ];
+    // More streams than one at a time, on one connection.
+    for i in 0..20 {
+        reqs.push(get(&format!("/public/many/{i}")));
+    }
+    let (alpn, r) = h2_requests(gw.tls_port, reqs);
+    assert_eq!(alpn, "h2");
+
+    let text = |i: usize| String::from_utf8_lossy(&r[i].body).to_ascii_lowercase();
+    assert_eq!(r[0].status, 200);
+    assert!(text(0).contains("get /public/one http/1.1"), "{}", text(0));
+    assert!(text(0).contains("host: localhost"), "{}", text(0));
+    assert!(text(0).contains("x-forwarded-proto: https"), "{}", text(0));
+    assert!(r[0].headers.contains_key("x-request-id"));
+
+    assert!(text(1).contains("cookie: a=1; b=2"), "{}", text(1));
+
+    // A body with a length goes up as is; one without goes up chunked.
+    assert_eq!(r[2].status, 200);
+    assert_eq!(r[2].body, b"helloworld");
+    assert_eq!(r[3].status, 200);
+    assert_eq!(r[3].body, b"5\r\nchunk\r\n5\r\nybody\r\n0\r\n\r\n");
+
+    assert_eq!(r[4].status, 404);
+    assert!(text(4).contains("no_route"), "{}", text(4));
+
+    // A chunked upstream body arrives whole, past the flow-control window.
+    assert_eq!(r[5].status, 200);
+    assert_eq!(r[5].body.len(), big);
+    assert!(r[5].body.iter().all(|&b| b == b'x'));
+
+    for (i, reply) in r.iter().enumerate().skip(6) {
+        assert_eq!(reply.status, 200);
+        let want = format!("get /public/many/{} http/1.1", i - 6);
+        assert!(text(i).contains(&want), "{}", text(i));
+    }
+}
+
+/// Sends `requests` at once over one HTTP/3 connection to the HTTPS
+/// listener's UDP port, and returns the replies in the same order.
+#[allow(clippy::type_complexity)]
+fn h3_requests(
+    port: u16,
+    requests: Vec<(
+        &'static str,
+        String,
+        Vec<(&'static str, String)>,
+        Option<Vec<u8>>,
+    )>,
+) -> Vec<H2Reply> {
+    use bytes::Buf;
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in
+            CertificateDer::pem_file_iter(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ca.pem"))
+                .unwrap()
+        {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        let addr = format!("127.0.0.1:{port}").parse().unwrap();
+        // The gateway's UDP socket may need a moment after its TCP one.
+        let mut conn = None;
+        for _ in 0..20 {
+            match endpoint.connect(addr, "localhost").unwrap().await {
+                Ok(c) => {
+                    conn = Some(c);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        let conn = conn.expect("HTTP/3 connection");
+        let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let mut pending = Vec::new();
+        for (method, path, headers, body) in requests {
+            let mut send = send.clone();
+            pending.push(tokio::spawn(async move {
+                let mut req = http::Request::builder()
+                    .method(method)
+                    .uri(format!("https://localhost:{port}{path}"));
+                for (k, v) in &headers {
+                    req = req.header(*k, v.as_str());
+                }
+                let mut stream = send.send_request(req.body(()).unwrap()).await.unwrap();
+                if let Some(body) = body {
+                    let half = body.len() / 2;
+                    stream
+                        .send_data(bytes::Bytes::copy_from_slice(&body[..half]))
+                        .await
+                        .unwrap();
+                    stream
+                        .send_data(bytes::Bytes::copy_from_slice(&body[half..]))
+                        .await
+                        .unwrap();
+                }
+                stream.finish().await.unwrap();
+                let resp = stream.recv_response().await.unwrap();
+                let mut body = Vec::new();
+                while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                    while chunk.has_remaining() {
+                        let c = chunk.chunk();
+                        body.extend_from_slice(c);
+                        let n = c.len();
+                        chunk.advance(n);
+                    }
+                }
+                H2Reply {
+                    status: resp.status().as_u16(),
+                    headers: resp.headers().clone(),
+                    body,
+                }
+            }));
+        }
+        let mut replies = Vec::new();
+        for p in pending {
+            replies.push(
+                tokio::time::timeout(Duration::from_secs(20), p)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        replies
+    })
+}
+
+#[test]
+fn http3_core() {
+    let gw = start_gateway("core", start_echo_backend(), free_port());
+    add_body_route(&gw, Duration::ZERO);
+    let big = 1024 * 1024 + 7;
+    add_route(
+        &gw,
+        "big",
+        &format!(
+            r#"{{"name":"big","targets":["127.0.0.1:{}"],"health_check_interval_secs":0}}"#,
+            start_chunked_backend(big)
+        ),
+    );
+    let get = |path: &str| ("GET", path.to_string(), Vec::new(), None);
+    let mut reqs = vec![
+        get("/public/one"),
+        (
+            "POST",
+            "/body".to_string(),
+            vec![("content-length", "10".to_string())],
+            Some(b"helloworld".to_vec()),
+        ),
+        (
+            "POST",
+            "/body".to_string(),
+            Vec::new(),
+            Some(b"chunkybody".to_vec()),
+        ),
+        get("/nowhere"),
+        get("/big"),
+    ];
+    for i in 0..20 {
+        reqs.push(get(&format!("/public/many/{i}")));
+    }
+    let r = h3_requests(gw.tls_port, reqs);
+    let text = |i: usize| String::from_utf8_lossy(&r[i].body).to_ascii_lowercase();
+    assert_eq!(r[0].status, 200);
+    assert!(text(0).contains("get /public/one http/1.1"), "{}", text(0));
+    assert!(text(0).contains("host: localhost"), "{}", text(0));
+    assert!(text(0).contains("x-forwarded-proto: https"), "{}", text(0));
+    assert!(r[0].headers.contains_key("x-request-id"));
+    assert_eq!(r[1].body, b"helloworld");
+    // Pieces arrive as they came, so check the body, not the chunk sizes.
+    let up = String::from_utf8_lossy(&r[2].body).to_string();
+    assert!(up.ends_with("0\r\n\r\n"), "{up}");
+    let mut decoded = String::new();
+    let mut rest = up.as_str();
+    while let Some((size, after)) = rest.split_once("\r\n") {
+        let n = usize::from_str_radix(size, 16).unwrap();
+        if n == 0 {
+            break;
+        }
+        decoded.push_str(&after[..n]);
+        rest = &after[n + 2..];
+    }
+    assert_eq!(decoded, "chunkybody");
+    assert_eq!(r[3].status, 404);
+    assert_eq!(r[4].body.len(), big);
+    for (i, reply) in r.iter().enumerate().skip(5) {
+        assert_eq!(reply.status, 200);
+        let want = format!("get /public/many/{} http/1.1", i - 5);
+        assert!(text(i).contains(&want), "{}", text(i));
+    }
+
+    // HTTPS responses tell clients where HTTP/3 is.
+    let (_, r) = h2_requests(gw.tls_port, vec![get("/public/alt")]);
+    let alt = r[0].headers.get("alt-svc").unwrap().to_str().unwrap();
+    assert_eq!(alt, format!("h3=\":{}\"; ma=86400", gw.tls_port));
 }

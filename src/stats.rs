@@ -1,0 +1,306 @@
+// Copyright 2026 The Dwarpal Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! In-memory traffic counters and a short list of recent requests, for the
+//! admin dashboard. Counters reset when the process restarts.
+
+use dashmap::DashMap;
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// How many recent requests the dashboard can show.
+pub const RECENT_LIMIT: usize = 200;
+
+/// Most requests per second copied into the recent list. Counters still
+/// count every request; past this rate the list shows a sample.
+pub const RECENT_PER_SEC: u64 = 500;
+
+/// Route name used for requests that matched no route.
+pub const NO_ROUTE: &str = "(no route)";
+
+#[derive(Default)]
+struct Counters {
+    requests: AtomicU64,
+    status_2xx: AtomicU64,
+    status_3xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
+    rate_limited: AtomicU64,
+    auth_failed: AtomicU64,
+    upstream_errors: AtomicU64,
+    /// Sum of request durations in microseconds, for the average.
+    total_micros: AtomicU64,
+}
+
+/// One finished request, borrowed from the proxy. Counting it allocates
+/// nothing; it is copied only when it goes into the recent list.
+#[derive(Debug, Clone, Copy)]
+pub struct Event<'a> {
+    pub ts_ms: u64,
+    pub request_id: &'a str,
+    pub method: &'a str,
+    pub path: &'a str,
+    pub route: Option<&'a str>,
+    pub consumer: Option<&'a str>,
+    pub status: u16,
+    pub duration_ms: f64,
+    pub outcome: &'a str,
+}
+
+fn ser_ts<S: serde::Serializer>(ms: &u64, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&crate::access_log::format_unix_millis(*ms as i64))
+}
+
+/// One finished request, as the dashboard shows it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RecentRequest {
+    #[serde(rename = "ts", serialize_with = "ser_ts")]
+    pub ts_ms: u64,
+    pub request_id: String,
+    pub method: String,
+    pub path: String,
+    pub route: Option<String>,
+    pub consumer: Option<String>,
+    pub status: u16,
+    pub duration_ms: f64,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RouteSnapshot {
+    pub route: String,
+    pub requests: u64,
+    pub status_2xx: u64,
+    pub status_3xx: u64,
+    pub status_4xx: u64,
+    pub status_5xx: u64,
+    pub rate_limited: u64,
+    pub auth_failed: u64,
+    pub upstream_errors: u64,
+    pub avg_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub uptime_secs: u64,
+    pub total_requests: u64,
+    pub routes: Vec<RouteSnapshot>,
+    pub recent: Vec<RecentRequest>,
+}
+
+pub struct Stats {
+    started: Instant,
+    total: AtomicU64,
+    routes: DashMap<String, Counters>,
+    recent: Mutex<VecDeque<RecentRequest>>,
+    /// The second the sample budget belongs to, and how much of it is used.
+    sample_sec: AtomicU64,
+    sample_used: AtomicU64,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Stats::new()
+    }
+}
+
+impl Stats {
+    pub fn new() -> Stats {
+        Stats {
+            started: Instant::now(),
+            total: AtomicU64::new(0),
+            routes: DashMap::new(),
+            recent: Mutex::new(VecDeque::with_capacity(RECENT_LIMIT)),
+            sample_sec: AtomicU64::new(0),
+            sample_used: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record(&self, r: Event<'_>) {
+        self.total.fetch_add(1, Ordering::Relaxed);
+        let key = r.route.unwrap_or(NO_ROUTE);
+        let count = |c: &Counters| {
+            c.requests.fetch_add(1, Ordering::Relaxed);
+            let bucket = match r.status {
+                200..=299 => &c.status_2xx,
+                300..=399 => &c.status_3xx,
+                400..=499 => &c.status_4xx,
+                _ => &c.status_5xx,
+            };
+            bucket.fetch_add(1, Ordering::Relaxed);
+            match r.outcome {
+                "rate_limited" => c.rate_limited.fetch_add(1, Ordering::Relaxed),
+                "unauthorized" | "forbidden" => c.auth_failed.fetch_add(1, Ordering::Relaxed),
+                "upstream_error" | "no_healthy_upstream" => {
+                    c.upstream_errors.fetch_add(1, Ordering::Relaxed)
+                }
+                _ => 0,
+            };
+            c.total_micros
+                .fetch_add((r.duration_ms * 1000.0) as u64, Ordering::Relaxed);
+        };
+        // The route's counters almost always exist: look up by &str first,
+        // so the common case allocates nothing.
+        match self.routes.get(key) {
+            Some(c) => count(&c),
+            None => count(&self.routes.entry(key.to_string()).or_default()),
+        }
+
+        if self.take_sample(r.ts_ms / 1000)
+            && let Ok(mut q) = self.recent.lock()
+        {
+            if q.len() == RECENT_LIMIT {
+                q.pop_front();
+            }
+            q.push_back(RecentRequest {
+                ts_ms: r.ts_ms,
+                request_id: r.request_id.to_string(),
+                method: r.method.to_string(),
+                path: r.path.to_string(),
+                route: r.route.map(str::to_string),
+                consumer: r.consumer.map(str::to_string),
+                status: r.status,
+                duration_ms: r.duration_ms,
+                outcome: r.outcome.to_string(),
+            });
+        }
+    }
+
+    /// True while this second's sample budget lasts.
+    fn take_sample(&self, sec: u64) -> bool {
+        let cur = self.sample_sec.load(Ordering::Relaxed);
+        if sec != cur
+            && self
+                .sample_sec
+                .compare_exchange(cur, sec, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.sample_used.store(0, Ordering::Relaxed);
+        }
+        self.sample_used.fetch_add(1, Ordering::Relaxed) < RECENT_PER_SEC
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let mut routes: Vec<RouteSnapshot> = self
+            .routes
+            .iter()
+            .map(|e| {
+                let c = e.value();
+                let n = c.requests.load(Ordering::Relaxed);
+                let micros = c.total_micros.load(Ordering::Relaxed);
+                RouteSnapshot {
+                    route: e.key().clone(),
+                    requests: n,
+                    status_2xx: c.status_2xx.load(Ordering::Relaxed),
+                    status_3xx: c.status_3xx.load(Ordering::Relaxed),
+                    status_4xx: c.status_4xx.load(Ordering::Relaxed),
+                    status_5xx: c.status_5xx.load(Ordering::Relaxed),
+                    rate_limited: c.rate_limited.load(Ordering::Relaxed),
+                    auth_failed: c.auth_failed.load(Ordering::Relaxed),
+                    upstream_errors: c.upstream_errors.load(Ordering::Relaxed),
+                    avg_ms: if n == 0 {
+                        0.0
+                    } else {
+                        micros as f64 / n as f64 / 1000.0
+                    },
+                }
+            })
+            .collect();
+        routes.sort_by(|a, b| a.route.cmp(&b.route));
+        // Newest first.
+        let recent = self
+            .recent
+            .lock()
+            .map(|q| q.iter().rev().cloned().collect())
+            .unwrap_or_default();
+        Snapshot {
+            uptime_secs: self.started.elapsed().as_secs(),
+            total_requests: self.total.load(Ordering::Relaxed),
+            routes,
+            recent,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req<'a>(route: Option<&'a str>, status: u16, outcome: &'a str) -> Event<'a> {
+        Event {
+            ts_ms: 1_000_000,
+            request_id: "id",
+            method: "GET",
+            path: "/",
+            route,
+            consumer: None,
+            status,
+            duration_ms: 2.0,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn recent_list_is_sampled_per_second() {
+        let s = Stats::new();
+        for _ in 0..(RECENT_PER_SEC + 50) {
+            s.record(Event {
+                request_id: "old",
+                ..req(Some("a"), 200, "proxied")
+            });
+        }
+        // Over budget this second: counted, not listed.
+        s.record(Event {
+            request_id: "skipped",
+            ..req(Some("a"), 200, "proxied")
+        });
+        assert_eq!(s.snapshot().recent[0].request_id, "old");
+        // The next second has a fresh budget.
+        s.record(Event {
+            ts_ms: 1_001_000,
+            request_id: "new",
+            ..req(Some("a"), 200, "proxied")
+        });
+        let snap = s.snapshot();
+        assert_eq!(snap.recent[0].request_id, "new");
+        assert_eq!(snap.total_requests, RECENT_PER_SEC + 52);
+        let json = serde_json::to_value(&snap.recent[0]).unwrap();
+        assert_eq!(json["ts"], "1970-01-01T00:16:41.000Z");
+    }
+
+    #[test]
+    fn counts_by_route_status_and_outcome() {
+        let s = Stats::new();
+        s.record(req(Some("a"), 200, "proxied"));
+        s.record(req(Some("a"), 429, "rate_limited"));
+        s.record(req(Some("a"), 401, "unauthorized"));
+        s.record(req(Some("a"), 502, "upstream_error"));
+        s.record(req(None, 404, "no_route"));
+        let snap = s.snapshot();
+        assert_eq!(snap.total_requests, 5);
+        let a = snap.routes.iter().find(|r| r.route == "a").unwrap();
+        assert_eq!(
+            (a.requests, a.status_2xx, a.status_4xx, a.status_5xx),
+            (4, 1, 2, 1)
+        );
+        assert_eq!(
+            (a.rate_limited, a.auth_failed, a.upstream_errors),
+            (1, 1, 1)
+        );
+        assert_eq!(a.avg_ms, 2.0);
+        assert!(snap.routes.iter().any(|r| r.route == NO_ROUTE));
+        assert_eq!(snap.recent[0].status, 404, "newest first");
+    }
+
+    #[test]
+    fn recent_list_is_bounded() {
+        let s = Stats::new();
+        for i in 0..(RECENT_LIMIT + 10) {
+            s.record(req(Some("a"), 200 + (i % 2) as u16, "proxied"));
+        }
+        assert_eq!(s.snapshot().recent.len(), RECENT_LIMIT);
+    }
+}

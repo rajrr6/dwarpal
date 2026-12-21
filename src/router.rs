@@ -62,6 +62,8 @@ pub enum RouteMatch {
 #[derive(Debug, Clone)]
 pub struct Router {
     routes: Vec<CompiledRoute>,
+    /// False when no route matches on host, so lookups skip host work.
+    uses_hosts: bool,
 }
 
 impl Router {
@@ -85,12 +87,25 @@ impl Router {
                 .then(b.prefix.len().cmp(&a.prefix.len()))
                 .then(a.index.cmp(&b.index))
         });
-        Router { routes: compiled }
+        let uses_hosts = compiled.iter().any(|r| r.host != HostMatch::Any);
+        Router {
+            routes: compiled,
+            uses_hosts,
+        }
     }
 
     /// `host` may include a port; it is ignored.
     pub fn find(&self, host: &str, method: &str, path: &str) -> RouteMatch {
-        let host = strip_port(host).to_ascii_lowercase();
+        let host: std::borrow::Cow<'_, str> = if !self.uses_hosts {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            let h = strip_port(host);
+            if h.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(h.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(h)
+            }
+        };
         let mut path_matched = false;
         for r in &self.routes {
             if !r.host.matches(&host) || !prefix_matches(&r.prefix, path) {
