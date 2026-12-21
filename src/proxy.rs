@@ -45,7 +45,20 @@ pub struct Ctx {
     /// The request's trace, when tracing is on.
     trace: Option<otel::TraceContext>,
     target: Option<SocketAddr>,
+    /// An LLM route's token accounting, from the check to the end.
+    llm: Option<crate::llm::Ticket>,
+    /// The upstream the LLM check picked by model, and the provider's
+    /// headers.
+    llm_upstream: Option<String>,
+    llm_headers: Vec<(String, String)>,
+    /// The LLM request body's length: it goes upstream with a length,
+    /// however the client framed it.
+    llm_body_len: usize,
 }
+
+/// Largest request body an LLM route takes on this engine: Pingora replays
+/// a body it has read only from a buffer of this size.
+const PINGORA_LLM_BODY: usize = 64 * 1024;
 
 /// Accepts a client's request id only if it is short and plain, so it is
 /// safe to echo in headers and logs.
@@ -117,6 +130,73 @@ impl Gateway {
         session.write_response_body(Some(body), true).await?;
         Ok(true)
     }
+
+    /// Reads an LLM route's body and checks it; `Ok(true)` when refused.
+    /// The body stays in Pingora's replay buffer and goes upstream from it.
+    async fn llm_check(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        llm: &crate::llm::Llm,
+    ) -> Result<bool> {
+        let max = llm.max_body_bytes().min(PINGORA_LLM_BODY);
+        session.enable_retry_buffering();
+        let mut body = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > max {
+                let message = format!("the request body is larger than {max} bytes");
+                return self
+                    .respond_json(session, ctx, 413, "body_too_large", &message, &[])
+                    .await;
+            }
+        }
+        let req = session.req_header();
+        let headers: Vec<(&str, &str)> = req
+            .headers
+            .iter()
+            .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+            .collect();
+        let (route_name, route_upstream) = ctx
+            .route()
+            .map(|r| (r.name.clone(), r.upstream.clone()))
+            .ok_or_else(|| Error::explain(InternalError, "no route in context"))?;
+        let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
+        let decision = llm.check(&crate::llm::LlmRequest {
+            route: &route_name,
+            consumer: ctx.consumer.as_deref(),
+            client_ip: &ip,
+            method: req.method.as_str(),
+            path: req.uri.path(),
+            headers: &headers,
+            body: &body,
+        });
+        match decision {
+            crate::llm::Decision::Refuse {
+                status,
+                error,
+                message,
+                retry_after,
+            } => {
+                let extra: Vec<(&'static str, String)> = retry_after
+                    .map(|s| vec![("retry-after", s.to_string())])
+                    .unwrap_or_default();
+                self.respond_json(session, ctx, status, error, &message, &extra)
+                    .await
+            }
+            crate::llm::Decision::Allow {
+                upstream,
+                set_headers,
+                ticket,
+            } => {
+                ctx.llm = Some(ticket);
+                ctx.llm_upstream = upstream.filter(|u| *u != route_upstream);
+                ctx.llm_headers = set_headers;
+                ctx.llm_body_len = body.len();
+                Ok(false)
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -135,6 +215,10 @@ impl ProxyHttp for Gateway {
             outcome: "proxied",
             trace: None,
             target: None,
+            llm: None,
+            llm_upstream: None,
+            llm_headers: Vec::new(),
+            llm_body_len: 0,
         }
     }
 
@@ -395,6 +479,11 @@ impl ProxyHttp for Gateway {
                     .await;
             }
         }
+        if let Some(llm) = &rt.llm
+            && llm.applies_to(&route.name)
+        {
+            return self.llm_check(session, ctx, llm).await;
+        }
         Ok(false)
     }
 
@@ -403,9 +492,10 @@ impl ProxyHttp for Gateway {
         let route = ctx
             .route()
             .ok_or_else(|| Error::explain(InternalError, "no route in context"))?;
+        let name = ctx.llm_upstream.as_deref().unwrap_or(&route.upstream);
         let upstream = rt
             .cfg
-            .upstream(&route.upstream)
+            .upstream(name)
             .ok_or_else(|| Error::explain(InternalError, "route upstream missing"))?;
         let lb = rt
             .balancers
@@ -516,8 +606,30 @@ impl ProxyHttp for Gateway {
         };
         upstream_request.insert_header("x-forwarded-proto", proto)?;
         upstream_request.remove_header(crate::signing::HEADER);
-        if let Some(route) = ctx.route()
-            && let Some(secret) = ctx.rt.signers.get(&route.upstream)
+        let mut host = request_host(session.req_header()).to_string();
+        if ctx.llm.is_some() {
+            // The answer is read for its token counts, so it must come back
+            // unencoded.
+            upstream_request.remove_header("accept-encoding");
+            upstream_request.remove_header("transfer-encoding");
+            upstream_request.insert_header("content-length", ctx.llm_body_len.to_string())?;
+            for (n, v) in std::mem::take(&mut ctx.llm_headers) {
+                upstream_request.insert_header(n, v)?;
+            }
+            if let Some(name) = &ctx.llm_upstream
+                && let Some(u) = ctx.rt.cfg.upstream(name)
+                && u.tls
+            {
+                upstream_request.insert_header("host", u.sni.as_str())?;
+                host = u.sni.clone();
+            }
+        }
+        let sign_with = ctx
+            .llm_upstream
+            .clone()
+            .or_else(|| ctx.route().map(|r| r.upstream.clone()));
+        if let Some(name) = sign_with
+            && let Some(secret) = ctx.rt.signers.get(&name)
         {
             let target = upstream_request
                 .uri
@@ -525,7 +637,6 @@ impl ProxyHttp for Gateway {
                 .map(|p| p.as_str())
                 .unwrap_or("/")
                 .to_string();
-            let host = request_host(session.req_header()).to_string();
             let sig = crate::signing::sign(
                 secret,
                 upstream_request.method.as_str(),
@@ -556,7 +667,30 @@ impl ProxyHttp for Gateway {
             upstream_response.insert_header("ratelimit-limit", d.limit.to_string())?;
             upstream_response.insert_header("ratelimit-remaining", d.remaining.to_string())?;
         }
+        if let (Some(t), Some(llm)) = (ctx.llm.as_mut(), ctx.rt.llm.as_ref()) {
+            let headers: Vec<(&str, &str)> = upstream_response
+                .headers
+                .iter()
+                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .collect();
+            llm.observe(t, upstream_response.status.as_u16(), &headers);
+        }
         Ok(())
+    }
+
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Ctx,
+    ) -> Result<Option<std::time::Duration>> {
+        if let (Some(t), Some(b), Some(llm)) =
+            (ctx.llm.as_mut(), body.as_ref(), ctx.rt.llm.as_ref())
+        {
+            llm.feed(t, b);
+        }
+        Ok(None)
     }
 
     /// Answers a failed proxy attempt with the same JSON error body as every
@@ -598,6 +732,9 @@ impl ProxyHttp for Gateway {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
+        if let (Some(t), Some(llm)) = (ctx.llm.take(), ctx.rt.llm.as_ref()) {
+            llm.finish(t);
+        }
         let status = session
             .response_written()
             .map(|r| r.status.as_u16())

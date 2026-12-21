@@ -2292,3 +2292,285 @@ cert_sha256 = "{rogue_print}"
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What the stand-in LLM provider saw: one request head and body each.
+type Seen = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// A stand-in LLM provider. It answers in JSON, or with server-sent events
+/// when the body asks for a stream, and reports 200 tokens used either way.
+fn start_llm_backend(tag: &'static str) -> (u16, Seen) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen: Seen = Arc::default();
+    let seen2 = Arc::clone(&seen);
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let seen = Arc::clone(&seen2);
+            thread::spawn(move || serve_llm(s, tag, &seen));
+        }
+    });
+    (port, seen)
+}
+
+fn serve_llm(mut s: TcpStream, tag: &str, seen: &Seen) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())?
+        })
+        .unwrap_or(0);
+    while buf.len() < head_end + len {
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let body = String::from_utf8_lossy(&buf[head_end..head_end + len]).to_string();
+    let stream = body.contains("\"stream\":true");
+    seen.lock().unwrap().push((head, body));
+    let usage = r#"{"prompt_tokens":150,"completion_tokens":50,"total_tokens":200}"#;
+    let out = if stream {
+        let events = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_string(),
+            format!("data: {{\"choices\":[],\"usage\":{usage}}}\n\n"),
+            "data: [DONE]\n\n".to_string(),
+        ];
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-backend: {tag}\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+        );
+        for e in events {
+            out.push_str(&format!("{:x}\r\n{e}\r\n", e.len()));
+        }
+        out.push_str("0\r\n\r\n");
+        out
+    } else {
+        let b = format!("{{\"id\":\"x\",\"usage\":{usage}}}");
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-backend: {tag}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}",
+            b.len()
+        )
+    };
+    let _ = s.write_all(out.as_bytes());
+}
+
+fn seen_header(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().to_string())
+    })
+}
+
+#[test]
+fn llm_token_limits_core() {
+    llm_token_limits("core");
+}
+
+#[test]
+fn llm_token_limits_pingora() {
+    llm_token_limits("pingora");
+}
+
+fn llm_token_limits(engine: &str) {
+    let (small, small_seen) = start_llm_backend("small");
+    let (big, big_seen) = start_llm_backend("big");
+    // The provider key comes from an environment variable; PATH is one the
+    // gateway always inherits, so the test knows the value it should send.
+    let path_var = std::env::var("PATH").unwrap();
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "small-llm"
+targets = ["127.0.0.1:{small}"]
+health_check_interval_secs = 0
+
+[[upstream]]
+name = "big-llm"
+targets = ["127.0.0.1:{big}"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "chat"
+path_prefix = "/v1"
+upstream = "small-llm"
+auth = "api_key"
+
+[llm]
+max_body_bytes = 4096
+
+[[llm.route]]
+route = "chat"
+tokens_per_minute = 300
+max_tokens_per_request = 100
+
+[[llm.route.provider]]
+upstream = "big-llm"
+models = ["big-*"]
+key_env = "PATH"
+
+[[llm.route.provider]]
+upstream = "small-llm"
+"#
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let key = [
+        ("x-api-key", KEY),
+        ("authorization", "Bearer client-own-key"),
+    ];
+
+    // Too many output tokens asked for: refused, nothing used.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/v1/chat",
+        &key,
+        r#"{"model":"small","max_tokens":500}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("too_many_tokens"), "{}", r.body);
+
+    // Too large a body.
+    let huge = format!(r#"{{"model":"small","pad":"{}"}}"#, "x".repeat(5000));
+    let r = request_with_body(gw.port, "POST", "/v1/chat", &key, &huge).unwrap();
+    assert_eq!(r.status, 413, "{}", r.body);
+
+    // A streamed answer from the route's own upstream, with a chunked
+    // request body: the provider gets it whole, with a length.
+    let body = r#"{"model":"small","max_tokens":10,"stream":true}"#;
+    let raw_req = format!(
+        "POST /v1/chat HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-api-key: {KEY}\r\naccept-encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+        body.len()
+    );
+    let text = raw(gw.port, raw_req.as_bytes());
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains("x-backend: small"), "{text}");
+    assert!(text.contains("[DONE]"), "{text}");
+    {
+        let seen = small_seen.lock().unwrap();
+        let (head, got) = seen.last().unwrap();
+        assert_eq!(got, body);
+        assert_eq!(
+            seen_header(head, "content-length").as_deref(),
+            Some(body.len().to_string().as_str())
+        );
+        assert_eq!(seen_header(head, "transfer-encoding"), None);
+        assert_eq!(seen_header(head, "accept-encoding"), None);
+    }
+
+    // A model for the other provider: it goes there, with the provider's
+    // key in place of the client's.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/v1/chat",
+        &key,
+        r#"{"model":"big-1","max_tokens":10}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-backend"), Some("big"));
+    {
+        let seen = big_seen.lock().unwrap();
+        let (head, _) = seen.last().unwrap();
+        assert_eq!(
+            seen_header(head, "authorization"),
+            Some(format!("Bearer {path_var}"))
+        );
+        assert_eq!(
+            seen_header(head, "x-consumer-name").as_deref(),
+            Some("alice")
+        );
+    }
+
+    // Each answer reported 200 tokens: 400 of the 300 a minute are used,
+    // so the next request waits.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/v1/chat",
+        &key,
+        r#"{"model":"small","max_tokens":10}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert!(r.body.contains("token_limit"), "{}", r.body);
+    assert!(r.header("retry-after").is_some());
+    assert_eq!(small_seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn llm_routes_over_http2_core() {
+    llm_routes_over_http2("core");
+}
+
+#[test]
+fn llm_routes_over_http2_pingora() {
+    llm_routes_over_http2("pingora");
+}
+
+fn llm_routes_over_http2(engine: &str) {
+    let (small, small_seen) = start_llm_backend("small");
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "small-llm"
+targets = ["127.0.0.1:{small}"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "chat"
+path_prefix = "/v1"
+upstream = "small-llm"
+
+[[llm.route]]
+route = "chat"
+tokens_per_minute = 100000
+"#
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let stream = br#"{"model":"m","max_tokens":10,"stream":true}"#.to_vec();
+    let plain = br#"{"model":"m","max_tokens":10}"#.to_vec();
+    let (alpn, replies) = h2_requests(
+        gw.tls_port,
+        vec![
+            (
+                "POST",
+                "/v1/chat".to_string(),
+                Vec::new(),
+                Some(stream.clone()),
+            ),
+            (
+                "POST",
+                "/v1/chat".to_string(),
+                vec![("content-length", plain.len().to_string())],
+                Some(plain.clone()),
+            ),
+        ],
+    );
+    assert_eq!(alpn, "h2");
+    for r in &replies {
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+    assert!(String::from_utf8_lossy(&replies[0].body).contains("[DONE]"));
+    assert!(String::from_utf8_lossy(&replies[1].body).contains("total_tokens"));
+    let seen = small_seen.lock().unwrap();
+    let bodies: Vec<&str> = seen.iter().map(|(_, b)| b.as_str()).collect();
+    assert!(bodies.contains(&std::str::from_utf8(&stream).unwrap()));
+    assert!(bodies.contains(&std::str::from_utf8(&plain).unwrap()));
+}

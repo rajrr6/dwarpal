@@ -175,8 +175,8 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9901/api/stats
 ## LLM token limits
 
 For routes in front of LLM APIs, `[llm]` limits tokens instead of requests
-and picks the provider by the model a request names. The module is in
-`src/llm.rs`; the engines' hooks into it are being added.
+and picks the provider by the model a request names. Both engines apply it,
+over HTTP/1.1, HTTP/2 and (core engine) HTTP/3.
 
 ```toml
 [llm]
@@ -210,6 +210,15 @@ key_header = "x-api-key"          # default `authorization`, with `Bearer `
 - A model no provider takes gets 400; a provider whose key variable is not
   set gets 503. Provider keys are never written in the config file.
 - Budgets live in memory per instance and survive config reloads.
+- The request body is read whole and checked before anything goes
+  upstream, then sent on with a `content-length`. A larger body gets 413.
+  The Pingora engine reads at most 64 KiB here, whatever `max_body_bytes`
+  says; the core engine reads up to `max_body_bytes`.
+- The gateway drops the client's `accept-encoding` on these routes, so the
+  answer comes back unencoded and its token counts can be read.
+- A provider on another upstream gets its TLS name as the `host` header,
+  its own key in place of the client's, and its own request signature
+  when it has `sign_secret_file`.
 
 ## Configuration
 
@@ -341,6 +350,9 @@ is merged:
 | #19 TLS-ALPN-01, DNS-01 and wildcard certificates | this build against main, HTTPS, median of 3, second run (the first read −15%, −9%, −8% with runs that disagreed; the HTTPS request path did not change) | +7% | −4% | +15% |
 | #18 refuse non-canonical paths, underscore header spellings | this build against main, HTTP, median of 3 | +5% | 0% | −2% |
 | #25 JWT, mutual TLS, signed upstream requests | this build against main, HTTP, median of 3 | +3% | +6% | +2% |
+| #26, #27, #28 quick start, Route 53 and DigitalOcean DNS, fuzz build fix | not run: no request path change | | | |
+| #22 LLM token limit module | this build against main, HTTP, median of 3 (the module is not on the request path yet; the spread is noise) | +9% | −3% | −4% |
+| #29 LLM limits in both engines | this build against main, HTTP, median of 3, on routes without LLM limits | +6% | +1% | −2% |
 
 ## Design
 
