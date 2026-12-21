@@ -38,7 +38,10 @@ Non-goals so far: a database or clustering. Config stays one file.
   head and goes through the same checks as HTTP/1 (routing, keys, limits,
   the smuggling checks), then to the upstream over HTTP/1.1 from the same
   pool. Split cookies are joined again, and a body with no length goes up
-  chunked. Pingora's server still runs the admin API, health
+  chunked. With `http3 = true`, each worker also has its own `SO_REUSEPORT`
+  UDP socket and QUIC endpoint (`quinn`, TLS 1.3), and HTTP/3 requests
+  (`h3`) take the same path as HTTP/2. The kernel sends every packet from
+  one client address to the same socket, so connection migration is off. Pingora's server still runs the admin API, health
   checks and signal handling.
 - **`pingora`:** the `ProxyHttp` implementation in `src/proxy.rs`, described
   below. In the benchmarks in `bench/` it
@@ -157,7 +160,7 @@ dropped. Shared state across instances (for example Redis) is planned.
 |---|---|
 | 1 | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
 | 2 (this) | admin dashboard and API, hot reload, live stats, audit log |
-| next | developer portal; HTTP/3 for clients, Prometheus metrics, timeouts and retries, HTTP health checks |
+| next | developer portal; Prometheus metrics, timeouts and retries, HTTP health checks |
 | 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, PII redaction |
 | 4 | Security: mTLS, HMAC request signing, JWT, IP allow lists, audit log |
 | 5 | WebAssembly plugins, shared rate-limit store |
