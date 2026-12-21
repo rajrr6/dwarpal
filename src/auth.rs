@@ -36,6 +36,14 @@ pub fn hash_key(key: &str) -> [u8; 32] {
     Sha256::digest(key.as_bytes()).into()
 }
 
+/// A new random key or admin token: `dwp_` and 64 hex characters
+/// (256 random bits).
+pub fn generate_key() -> Result<String, getrandom::Error> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b)?;
+    Ok(format!("dwp_{}", hex::encode(b)))
+}
+
 pub fn hash_key_hex(key: &str) -> String {
     hex::encode(hash_key(key))
 }
