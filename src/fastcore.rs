@@ -13,8 +13,9 @@
 //! `Content-Length` and chunked bodies in both directions, and rejects the
 //! header combinations used for request smuggling. It connects to
 //! upstreams over plain TCP or TLS (rustls, with the system's trusted
-//! certificates) and passes WebSocket and other upgrades through. Not yet:
-//! HTTP/2.
+//! certificates) and passes WebSocket and other upgrades through. On the
+//! HTTPS listener it also speaks HTTP/2 to clients (negotiated with ALPN);
+//! upstreams are always spoken to over HTTP/1.1.
 
 use crate::access_log::{self, AccessLog};
 use crate::config::AuthMode;
@@ -22,7 +23,7 @@ use crate::ratelimit::Decision;
 use crate::router::{self, RouteMatch};
 use crate::runtime::{Runtime, Shared};
 use crate::stats::Event;
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -255,7 +256,12 @@ fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
 }
 
 /// Reads a certificate chain and private key for the HTTPS listener.
-pub fn server_tls_config(cert_file: &str, key_file: &str) -> io::Result<Arc<rustls::ServerConfig>> {
+/// With `http2`, clients may pick HTTP/2 as well as HTTP/1.1.
+pub fn server_tls_config(
+    cert_file: &str,
+    key_file: &str,
+    http2: bool,
+) -> io::Result<Arc<rustls::ServerConfig>> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_file)
@@ -278,7 +284,11 @@ pub fn server_tls_config(cert_file: &str, key_file: &str) -> io::Result<Arc<rust
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = if http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
     Ok(Arc::new(config))
 }
 
@@ -339,7 +349,11 @@ fn worker_main(
                 let acceptor = acceptor.clone().expect("acceptor with TLS listener");
                 tokio::task::spawn_local(async move {
                     if let Ok(Ok(tls)) = timeout(TLS_HANDSHAKE, acceptor.accept(stream)).await {
-                        let _ = serve(tls, peer, true, &shared, &worker).await;
+                        if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                            let _ = serve_h2(tls, peer, shared, worker).await;
+                        } else {
+                            let _ = serve(tls, peer, true, &shared, &worker).await;
+                        }
                     }
                 });
             } else {
@@ -510,6 +524,15 @@ impl Chunked {
     /// Returns how many bytes of `data` belong to the body; the body is
     /// complete when `done()` turns true.
     fn advance(&mut self, data: &[u8]) -> Result<usize, &'static str> {
+        self.decode(data, &mut |_| {})
+    }
+
+    /// Like `advance`, and hands each piece of chunk data to `on_data`.
+    fn decode(
+        &mut self,
+        data: &[u8],
+        on_data: &mut dyn FnMut(&[u8]),
+    ) -> Result<usize, &'static str> {
         use ChunkState::*;
         let mut i = 0;
         while i < data.len() && self.state != Done {
@@ -540,6 +563,7 @@ impl Chunked {
                 }
                 Data => {
                     let take = (self.size.min((data.len() - i) as u64)) as usize;
+                    on_data(&data[i..i + take]);
                     self.size -= take as u64;
                     i += take;
                     if self.size == 0 {
@@ -795,12 +819,7 @@ async fn respond_error<C: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     log.status = status;
     log.outcome = error;
-    let body = serde_json::json!({
-        "error": error,
-        "message": message,
-        "request_id": log.request_id,
-    })
-    .to_string();
+    let body = error_body(error, message, &log.request_id);
     let mut out = Vec::with_capacity(256 + body.len());
     let _ = write!(
         out,
@@ -929,15 +948,17 @@ async fn serve<C: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
-    client: &mut C,
+/// Checks one request against the live config: routing, API key, rate
+/// limit and a healthy target. Either the gateway answers it itself, or the
+/// upstream request head is left in `c.out`. The request is not consumed
+/// from `c.buf`.
+fn prepare<'r>(
     c: &mut Conn,
     head: &ReqHead,
     log: &mut ReqLog,
-    rt: &Runtime,
+    rt: &'r Runtime,
     shared: &Shared,
-    worker: &Worker,
-) -> io::Result<Next> {
+) -> Plan<'r> {
     let b: &[u8] = &c.buf;
     let method = slice(b, head.method);
     let target = slice(b, head.target);
@@ -984,37 +1005,34 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     let framing = match body_framing(b, &head.hdrs) {
         Ok(f) => f,
         Err(e) => {
-            respond_error(client, log, 400, "bad_request", e, &[], false).await?;
-            return Ok(Next::Close);
+            return Plan::Answer(Answer::Error {
+                status: 400,
+                error: "bad_request",
+                message: e,
+                extra: Vec::new(),
+                reuse: false,
+            });
         }
     };
     if (head.minor == 1 && host_count != 1) || host_count > 1 {
-        respond_error(
-            client,
-            log,
-            400,
-            "bad_request",
-            "a request needs exactly one host header",
-            &[],
-            false,
-        )
-        .await?;
-        return Ok(Next::Close);
+        return Plan::Answer(Answer::Error {
+            status: 400,
+            error: "bad_request",
+            message: "a request needs exactly one host header",
+            extra: Vec::new(),
+            reuse: false,
+        });
     }
     // An upgrade (WebSocket and the like) needs both headers.
     let upgrade_to = if upgrade { upgrade_to } else { None };
     if !target_str.starts_with('/') || std::str::from_utf8(method).is_err() {
-        respond_error(
-            client,
-            log,
-            400,
-            "bad_request",
-            "the request could not be read",
-            &[],
-            false,
-        )
-        .await?;
-        return Ok(Next::Close);
+        return Plan::Answer(Answer::Error {
+            status: 400,
+            error: "bad_request",
+            message: "the request could not be read",
+            extra: Vec::new(),
+            reuse: false,
+        });
     }
     let method_str = std::str::from_utf8(method).unwrap_or("");
     let path = target_str.split('?').next().unwrap_or("/");
@@ -1023,65 +1041,30 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     // When the gateway answers itself, the request's body (if any) has not
     // been read, so the connection stays open only without one.
     let can_reuse = keepalive && framing == Framing::None;
-    let answered = |next_ok: bool| {
-        if next_ok {
-            Next::KeepAlive
-        } else {
-            Next::Close
-        }
-    };
 
     if path == rt.cfg.server.health_path {
-        log.status = 200;
-        log.outcome = "health";
-        let body = b"{\"status\":\"ok\"}";
-        c.out.clear();
-        let _ = write!(
-            c.out,
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-request-id: {}\r\n{}\r\n",
-            body.len(),
-            log.request_id,
-            if can_reuse {
-                ""
-            } else {
-                "connection: close\r\n"
-            }
-        );
-        c.out.extend_from_slice(body);
-        client.write_all(&c.out).await?;
-        c.buf.advance(head.len);
-        return Ok(answered(can_reuse));
+        return Plan::Answer(Answer::Health { reuse: can_reuse });
     }
 
     let route_idx = match rt.router.find(host_str, method_str, path) {
         RouteMatch::Found(i) => i,
         RouteMatch::MethodNotAllowed => {
-            respond_error(
-                client,
-                log,
-                405,
-                "method_not_allowed",
-                "method not allowed on this route",
-                &[],
-                can_reuse,
-            )
-            .await?;
-            c.buf.advance(head.len);
-            return Ok(answered(can_reuse));
+            return Plan::Answer(Answer::Error {
+                status: 405,
+                error: "method_not_allowed",
+                message: "method not allowed on this route",
+                extra: Vec::new(),
+                reuse: can_reuse,
+            });
         }
         RouteMatch::NotFound => {
-            respond_error(
-                client,
-                log,
-                404,
-                "no_route",
-                "no route matches this request",
-                &[],
-                can_reuse,
-            )
-            .await?;
-            c.buf.advance(head.len);
-            return Ok(answered(can_reuse));
+            return Plan::Answer(Answer::Error {
+                status: 404,
+                error: "no_route",
+                message: "no route matches this request",
+                extra: Vec::new(),
+                reuse: can_reuse,
+            });
         }
     };
     log.route = Some(route_idx);
@@ -1099,33 +1082,23 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             .unwrap_or("");
         match rt.keys.authenticate(presented) {
             None => {
-                respond_error(
-                    client,
-                    log,
-                    401,
-                    "unauthorized",
-                    "missing or invalid API key",
-                    &[],
-                    can_reuse,
-                )
-                .await?;
-                c.buf.advance(head.len);
-                return Ok(answered(can_reuse));
+                return Plan::Answer(Answer::Error {
+                    status: 401,
+                    error: "unauthorized",
+                    message: "missing or invalid API key",
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
             }
             Some(k) if !k.may_call(&route.name) => {
                 log.consumer = Some(k.name.clone());
-                respond_error(
-                    client,
-                    log,
-                    403,
-                    "forbidden",
-                    "this key may not call this route",
-                    &[],
-                    can_reuse,
-                )
-                .await?;
-                c.buf.advance(head.len);
-                return Ok(answered(can_reuse));
+                return Plan::Answer(Answer::Error {
+                    status: 403,
+                    error: "forbidden",
+                    message: "this key may not call this route",
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
             }
             Some(k) => {
                 log.consumer = Some(k.name.clone());
@@ -1146,18 +1119,13 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
                 ("ratelimit-limit", d.limit.to_string()),
                 ("ratelimit-remaining", "0".to_string()),
             ];
-            respond_error(
-                client,
-                log,
-                429,
-                "rate_limited",
-                "too many requests",
-                &extra,
-                can_reuse,
-            )
-            .await?;
-            c.buf.advance(head.len);
-            return Ok(answered(can_reuse));
+            return Plan::Answer(Answer::Error {
+                status: 429,
+                error: "rate_limited",
+                message: "too many requests",
+                extra: extra.to_vec(),
+                reuse: can_reuse,
+            });
         }
         rate = Some(d);
     }
@@ -1174,17 +1142,13 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         .and_then(|lb| lb.select(b"", 256))
         .and_then(|backend| backend.addr.as_inet().copied())
     else {
-        respond_error(
-            client,
-            log,
-            503,
-            "no_healthy_upstream",
-            "no healthy upstream target",
-            &[],
-            false,
-        )
-        .await?;
-        return Ok(Next::Close);
+        return Plan::Answer(Answer::Error {
+            status: 503,
+            error: "no_healthy_upstream",
+            message: "no healthy upstream target",
+            extra: Vec::new(),
+            reuse: false,
+        });
     };
 
     // Build the upstream request head. An HTTP/1.0 client's request goes
@@ -1249,7 +1213,183 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     } else {
         b"x-forwarded-proto: http\r\n\r\n"
     });
-    let is_head = method == b"HEAD";
+    Plan::Forward(Forward {
+        rate,
+        target: target_addr,
+        sni,
+        upgrade_to,
+        keepalive,
+        framing,
+        is_head: method == b"HEAD",
+    })
+}
+
+/// What `prepare` decided for one request.
+enum Plan<'r> {
+    Answer(Answer),
+    Forward(Forward<'r>),
+}
+
+/// A request the gateway answers itself.
+enum Answer {
+    Health {
+        reuse: bool,
+    },
+    Error {
+        status: u16,
+        error: &'static str,
+        message: &'static str,
+        extra: Vec<(&'static str, String)>,
+        reuse: bool,
+    },
+}
+
+impl Answer {
+    fn upstream_failure(e: &io::Error) -> Answer {
+        let message = if e.kind() == io::ErrorKind::TimedOut {
+            "the upstream service did not answer in time"
+        } else {
+            "the upstream service failed to answer"
+        };
+        Answer::Error {
+            status: if e.kind() == io::ErrorKind::TimedOut {
+                504
+            } else {
+                502
+            },
+            error: "upstream_error",
+            message,
+            extra: Vec::new(),
+            reuse: false,
+        }
+    }
+
+    fn bad_upstream() -> Answer {
+        Answer::Error {
+            status: 502,
+            error: "upstream_error",
+            message: "the upstream service failed to answer",
+            extra: Vec::new(),
+            reuse: false,
+        }
+    }
+
+    fn reuse(&self) -> bool {
+        match self {
+            Answer::Health { reuse } | Answer::Error { reuse, .. } => *reuse,
+        }
+    }
+}
+
+/// A request to send upstream; its head is in `Conn::out`.
+struct Forward<'r> {
+    rate: Option<Decision>,
+    target: SocketAddr,
+    sni: Option<&'r str>,
+    upgrade_to: Option<(usize, usize)>,
+    keepalive: bool,
+    framing: Framing,
+    is_head: bool,
+}
+
+const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
+
+async fn answer_h1<C: AsyncWrite + Unpin>(
+    client: &mut C,
+    log: &mut ReqLog,
+    a: &Answer,
+) -> io::Result<()> {
+    match a {
+        Answer::Health { reuse } => {
+            log.status = 200;
+            log.outcome = "health";
+            let mut out = Vec::with_capacity(160);
+            let _ = write!(
+                out,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-request-id: {}\r\n{}\r\n",
+                HEALTH_BODY.len(),
+                log.request_id,
+                if *reuse { "" } else { "connection: close\r\n" }
+            );
+            out.extend_from_slice(HEALTH_BODY);
+            client.write_all(&out).await
+        }
+        Answer::Error {
+            status,
+            error,
+            message,
+            extra,
+            reuse,
+        } => respond_error(client, log, *status, error, message, extra, *reuse).await,
+    }
+}
+
+/// Sends one request upstream: a pooled connection first, a fresh one if a
+/// pooled one fails before any response byte arrives. Only requests sent
+/// whole are retried. Returns the connection and the response head, which
+/// is in `ubuf`.
+#[allow(clippy::too_many_arguments)]
+async fn exchange<R: AsyncRead + Unpin>(
+    worker: &Worker,
+    target: SocketAddr,
+    sni: Option<&str>,
+    head: &[u8],
+    body: Framing,
+    src: &mut R,
+    buf: &mut BytesMut,
+    ubuf: &mut BytesMut,
+) -> io::Result<(Up, RespHead)> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (mut conn, pooled) = match worker.take(target, sni) {
+            Some(s) => (s, true),
+            None => (connect(target, sni).await?, false),
+        };
+        ubuf.clear();
+        let sent = async {
+            conn.write_all(head).await?;
+            copy_body(body, src, buf, &mut conn, CLIENT_IDLE, false).await?;
+            read_response_head(&mut conn, ubuf).await
+        }
+        .await;
+        match sent {
+            Ok(r) => return Ok((conn, r)),
+            Err(_) if pooled && attempt < 3 && body == Framing::None && ubuf.is_empty() => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut C,
+    c: &mut Conn,
+    head: &ReqHead,
+    log: &mut ReqLog,
+    rt: &Runtime,
+    shared: &Shared,
+    worker: &Worker,
+) -> io::Result<Next> {
+    let Forward {
+        rate,
+        target: target_addr,
+        sni,
+        upgrade_to,
+        mut keepalive,
+        framing,
+        is_head,
+    } = match prepare(c, head, log, rt, shared) {
+        Plan::Forward(f) => f,
+        Plan::Answer(a) => {
+            answer_h1(client, log, &a).await?;
+            return Ok(if a.reuse() {
+                c.buf.advance(head.len);
+                Next::KeepAlive
+            } else {
+                Next::Close
+            });
+        }
+    };
     let client_minor = head.minor;
     c.buf.advance(head.len);
     // A request body already read in full goes out with the head.
@@ -1262,54 +1402,23 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         f => f,
     };
 
-    // Send it: a pooled connection first, a fresh one if a pooled one fails
-    // before any response byte arrives. Only requests sent whole are retried.
-    let mut attempt = 0;
-    let (mut upstream, resp) = loop {
-        attempt += 1;
-        let pooled_conn = worker.take(target_addr, sni);
-        let (mut conn, pooled) = match pooled_conn {
-            Some(s) => (s, true),
-            None => match connect(target_addr, sni).await {
-                Ok(s) => (s, false),
-                Err(e) => {
-                    log.error = Some(e.to_string());
-                    respond_error(
-                        client,
-                        log,
-                        502,
-                        "upstream_error",
-                        "the upstream service failed to answer",
-                        &[],
-                        false,
-                    )
-                    .await?;
-                    return Ok(Next::Close);
-                }
-            },
-        };
-        let sent = async {
-            conn.write_all(&c.out).await?;
-            copy_body(body_now, client, &mut c.buf, &mut conn, CLIENT_IDLE, false).await?;
-            c.ubuf.clear();
-            read_response_head(&mut conn, &mut c.ubuf).await
-        }
-        .await;
-        match sent {
-            Ok(r) => break (conn, r),
-            Err(e) => {
-                if pooled && attempt < 3 && body_now == Framing::None && c.ubuf.is_empty() {
-                    continue;
-                }
-                log.error = Some(e.to_string());
-                let (status, msg) = if e.kind() == io::ErrorKind::TimedOut {
-                    (504, "the upstream service did not answer in time")
-                } else {
-                    (502, "the upstream service failed to answer")
-                };
-                respond_error(client, log, status, "upstream_error", msg, &[], false).await?;
-                return Ok(Next::Close);
-            }
+    let (mut upstream, resp) = match exchange(
+        worker,
+        target_addr,
+        sni,
+        &c.out,
+        body_now,
+        client,
+        &mut c.buf,
+        &mut c.ubuf,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => {
+            log.error = Some(e.to_string());
+            answer_h1(client, log, &Answer::upstream_failure(&e)).await?;
+            return Ok(Next::Close);
         }
     };
 
@@ -1467,6 +1576,487 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     } else {
         Next::Close
     })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/2 from clients
+//
+// Each HTTP/2 stream is written out as an HTTP/1.1 request head and goes
+// through `prepare`, the same checks as HTTP/1 (routing, API keys, rate
+// limits, the smuggling checks), then to the upstream over HTTP/1.1 from
+// the same connection pool.
+
+/// Streams one client may have open at once.
+const H2_STREAMS: u32 = 128;
+/// Flow-control windows for request bodies.
+const H2_STREAM_WINDOW: u32 = 256 * 1024;
+const H2_CONN_WINDOW: u32 = 1024 * 1024;
+
+type H2Stream = (
+    http::Request<h2::RecvStream>,
+    h2::server::SendResponse<Bytes>,
+);
+
+enum H2Event {
+    Stream(Option<Result<Box<H2Stream>, h2::Error>>),
+    Tick,
+}
+
+/// Serves one HTTP/2 connection until the client closes it, it sits idle,
+/// or the gateway shuts down.
+async fn serve_h2<C: AsyncRead + AsyncWrite + Unpin + 'static>(
+    io: C,
+    peer: SocketAddr,
+    shared: Arc<Shared>,
+    worker: Rc<Worker>,
+) -> Result<(), h2::Error> {
+    let handshake = h2::server::Builder::new()
+        .max_concurrent_streams(H2_STREAMS)
+        .initial_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONN_WINDOW)
+        .max_header_list_size(MAX_HEAD as u32)
+        .handshake::<_, Bytes>(io);
+    let Ok(conn) = timeout(TLS_HANDSHAKE, handshake).await else {
+        return Ok(());
+    };
+    let mut conn = conn?;
+    let client_ip: Rc<str> = peer.ip().to_string().into();
+    let active = Rc::new(std::cell::Cell::new(0usize));
+    let mut idle_since = Instant::now();
+    let mut stopping = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        let event = tokio::select! {
+            next = conn.accept() => H2Event::Stream(next.map(|r| r.map(Box::new))),
+            _ = tick.tick() => H2Event::Tick,
+        };
+        match event {
+            H2Event::Stream(None) => return Ok(()),
+            H2Event::Stream(Some(Err(e))) => return Err(e),
+            H2Event::Stream(Some(Ok(stream))) => {
+                let (req, respond) = *stream;
+                active.set(active.get() + 1);
+                let (shared, worker, ip, active) = (
+                    Arc::clone(&shared),
+                    Rc::clone(&worker),
+                    Rc::clone(&client_ip),
+                    Rc::clone(&active),
+                );
+                tokio::task::spawn_local(async move {
+                    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+                    let mut log = ReqLog::new();
+                    let rt = shared.current();
+                    let result =
+                        handle_h2(req, respond, &ip, &mut log, &rt, &shared, &worker).await;
+                    if let Err(e) = &result {
+                        if log.status == 0 {
+                            log.outcome = "client_closed";
+                        }
+                        log.error = Some(e.to_string());
+                    }
+                    log.record(&shared, &rt, &ip);
+                    IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                    active.set(active.get() - 1);
+                });
+            }
+            H2Event::Tick => {
+                if !stopping && STOPPING.load(Ordering::Relaxed) {
+                    // Tell the client to open no new streams; the connection
+                    // ends once the open ones finish.
+                    conn.graceful_shutdown();
+                    stopping = true;
+                }
+                if active.get() > 0 {
+                    idle_since = Instant::now();
+                } else if idle_since.elapsed() >= CLIENT_IDLE {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// A request body from an HTTP/2 stream, read as HTTP/1.1 body bytes:
+/// as is, or chunked when the client sent no `content-length`.
+struct H2Body {
+    recv: h2::RecvStream,
+    chunked: bool,
+    pending: Bytes,
+    finished: bool,
+}
+
+impl AsyncRead for H2Body {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if !this.pending.is_empty() {
+                let n = out.remaining().min(this.pending.len());
+                out.put_slice(&this.pending.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
+            if this.finished {
+                return Poll::Ready(Ok(()));
+            }
+            match std::task::ready!(this.recv.poll_data(cx)) {
+                Some(Ok(data)) => {
+                    let _ = this.recv.flow_control().release_capacity(data.len());
+                    if data.is_empty() {
+                        continue;
+                    }
+                    this.pending = if this.chunked {
+                        let mut b = Vec::with_capacity(data.len() + 16);
+                        let _ = write!(b, "{:x}\r\n", data.len());
+                        b.extend_from_slice(&data);
+                        b.extend_from_slice(b"\r\n");
+                        Bytes::from(b)
+                    } else {
+                        data
+                    };
+                }
+                Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
+                None => {
+                    this.finished = true;
+                    if this.chunked {
+                        this.pending = Bytes::from_static(b"0\r\n\r\n");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn error_body(error: &str, message: &str, request_id: &str) -> String {
+    serde_json::json!({
+        "error": error,
+        "message": message,
+        "request_id": request_id,
+    })
+    .to_string()
+}
+
+/// Sends a response the gateway makes itself on an HTTP/2 stream.
+fn answer_h2(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    log: &mut ReqLog,
+    a: &Answer,
+) -> io::Result<()> {
+    let (status, body, extra): (u16, Bytes, &[(&'static str, String)]) = match a {
+        Answer::Health { .. } => {
+            log.status = 200;
+            log.outcome = "health";
+            (200, Bytes::from_static(HEALTH_BODY), &[])
+        }
+        Answer::Error {
+            status,
+            error,
+            message,
+            extra,
+            ..
+        } => {
+            log.status = *status;
+            log.outcome = error;
+            let body = error_body(error, message, &log.request_id);
+            (*status, Bytes::from(body), extra)
+        }
+    };
+    let mut resp = http::Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header("content-length", body.len())
+        .header("x-request-id", log.request_id.as_str());
+    for (k, v) in extra {
+        resp = resp.header(*k, v.as_str());
+    }
+    let resp = resp.body(()).map_err(io::Error::other)?;
+    let mut send = respond
+        .send_response(resp, false)
+        .map_err(io::Error::other)?;
+    send.send_data(body, true).map_err(io::Error::other)
+}
+
+/// Sends `data` on an HTTP/2 stream as the client's flow-control window
+/// allows.
+async fn h2_send(send: &mut h2::SendStream<Bytes>, mut data: Bytes) -> io::Result<()> {
+    while !data.is_empty() {
+        send.reserve_capacity(data.len());
+        let cap = timeout(
+            CLIENT_IDLE,
+            std::future::poll_fn(|cx| send.poll_capacity(cx)),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client stopped reading"))?;
+        match cap {
+            Some(Ok(0)) => continue,
+            Some(Ok(n)) => {
+                let part = data.split_to(n.min(data.len()));
+                send.send_data(part, false).map_err(io::Error::other)?;
+            }
+            Some(Err(e)) => return Err(io::Error::other(e)),
+            None => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed")),
+        }
+    }
+    Ok(())
+}
+
+/// Forwards one response body from the upstream to an HTTP/2 stream.
+async fn h2_body(
+    framing: Framing,
+    upstream: &mut Up,
+    ubuf: &mut BytesMut,
+    send: &mut h2::SendStream<Bytes>,
+) -> io::Result<()> {
+    match framing {
+        Framing::None => return Ok(()),
+        Framing::Length(mut left) => loop {
+            if !ubuf.is_empty() {
+                let take = left.min(ubuf.len() as u64) as usize;
+                h2_send(send, ubuf.split_to(take).freeze()).await?;
+                left -= take as u64;
+            }
+            if left == 0 {
+                break;
+            }
+            read_more(upstream, ubuf, UPSTREAM_READ).await?;
+        },
+        Framing::Chunked => {
+            let mut c = Chunked::default();
+            let mut data = BytesMut::new();
+            loop {
+                if !ubuf.is_empty() {
+                    let n = c
+                        .decode(ubuf, &mut |d| data.extend_from_slice(d))
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    ubuf.advance(n);
+                    if !data.is_empty() {
+                        h2_send(send, data.split().freeze()).await?;
+                    }
+                }
+                if c.done() {
+                    break;
+                }
+                read_more(upstream, ubuf, UPSTREAM_READ).await?;
+            }
+        }
+        Framing::UntilClose => loop {
+            if !ubuf.is_empty() {
+                h2_send(send, ubuf.split().freeze()).await?;
+            }
+            ubuf.reserve(16 * 1024);
+            let n = timeout(UPSTREAM_READ, upstream.read_buf(ubuf))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read timed out"))??;
+            if n == 0 {
+                break;
+            }
+        },
+    }
+    send.send_data(Bytes::new(), true).map_err(io::Error::other)
+}
+
+/// Response headers that HTTP/2 does not carry.
+fn h2_drops(name: &[u8]) -> bool {
+    hop_by_hop(name) || eq_ic(name, "transfer-encoding") || eq_ic(name, "x-request-id")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_h2(
+    req: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    client_ip: &str,
+    log: &mut ReqLog,
+    rt: &Runtime,
+    shared: &Shared,
+    worker: &Worker,
+) -> io::Result<()> {
+    let (parts, body) = req.into_parts();
+    let has_body = !body.is_end_stream();
+    let mut c = Conn {
+        buf: BytesMut::with_capacity(4 * 1024),
+        ubuf: BytesMut::with_capacity(8 * 1024),
+        out: Vec::with_capacity(1024),
+        hdrs: Vec::with_capacity(32),
+        client_ip: client_ip.to_string(),
+        https: true,
+    };
+
+    // The request as HTTP/1.1. `:authority` becomes `host`, and split
+    // cookies are joined again (RFC 9113, section 8.2.3).
+    let authority = parts.uri.authority().map(|a| a.as_str());
+    let target = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("");
+    let mut head = Vec::with_capacity(512);
+    head.extend_from_slice(parts.method.as_str().as_bytes());
+    head.push(b' ');
+    head.extend_from_slice(target.as_bytes());
+    head.extend_from_slice(b" HTTP/1.1\r\n");
+    if let Some(a) = authority {
+        head.extend_from_slice(b"host: ");
+        head.extend_from_slice(a.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    let mut cookie: Vec<u8> = Vec::new();
+    let mut has_length = false;
+    for (name, value) in &parts.headers {
+        if name == http::header::HOST && authority.is_some() {
+            continue;
+        }
+        if name == http::header::COOKIE {
+            if !cookie.is_empty() {
+                cookie.extend_from_slice(b"; ");
+            }
+            cookie.extend_from_slice(value.as_bytes());
+            continue;
+        }
+        if name == http::header::CONTENT_LENGTH {
+            has_length = true;
+        }
+        head.extend_from_slice(name.as_str().as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    if !cookie.is_empty() {
+        head.extend_from_slice(b"cookie: ");
+        head.extend_from_slice(&cookie);
+        head.extend_from_slice(b"\r\n");
+    }
+    let chunked = has_body && !has_length;
+    if chunked {
+        head.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    c.buf.extend_from_slice(&head);
+
+    let bad_request = |message: &'static str| Answer::Error {
+        status: 400,
+        error: "bad_request",
+        message,
+        extra: Vec::new(),
+        reuse: false,
+    };
+    let parsed = if parts.method == http::Method::CONNECT {
+        Err("CONNECT is not supported")
+    } else if c.buf.len() > MAX_HEAD {
+        Err("request head too large")
+    } else {
+        match parse_request(&c.buf, &mut c.hdrs) {
+            Ok(Parsed::Done(h)) => Ok(h),
+            Ok(Parsed::Partial) | Err(_) => Err("the request could not be read"),
+        }
+    };
+    let req_head = match parsed {
+        Ok(h) => h,
+        Err(message) => {
+            log.method.push_str(parts.method.as_str());
+            log.path.push_str(parts.uri.path());
+            new_request_id(&mut log.request_id);
+            return answer_h2(&mut respond, log, &bad_request(message));
+        }
+    };
+    let f = match prepare(&mut c, &req_head, log, rt, shared) {
+        Plan::Forward(f) => f,
+        Plan::Answer(a) => return answer_h2(&mut respond, log, &a),
+    };
+    c.buf.clear();
+
+    let mut src = H2Body {
+        recv: body,
+        chunked,
+        pending: Bytes::new(),
+        finished: false,
+    };
+    let (mut upstream, resp) = match exchange(
+        worker,
+        f.target,
+        f.sni,
+        &c.out,
+        f.framing,
+        &mut src,
+        &mut c.buf,
+        &mut c.ubuf,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => {
+            log.error = Some(e.to_string());
+            return answer_h2(&mut respond, log, &Answer::upstream_failure(&e));
+        }
+    };
+
+    let ub: &[u8] = &c.ubuf;
+    let mut up_keepalive = resp.minor == 1;
+    for h in &resp.hdrs {
+        if eq_ic(slice(ub, h.name), "connection") {
+            let v = slice(ub, h.value);
+            if has_token(v, "close") {
+                up_keepalive = false;
+            } else if has_token(v, "keep-alive") {
+                up_keepalive = true;
+            }
+        }
+    }
+    let no_body = f.is_head || resp.status == 204 || resp.status == 304 || resp.status < 200;
+    let rframing = if resp.status < 200 {
+        // A protocol switch nobody asked for.
+        log.error = Some(format!("unexpected status {}", resp.status));
+        return answer_h2(&mut respond, log, &Answer::bad_upstream());
+    } else if no_body {
+        Framing::None
+    } else {
+        match body_framing(ub, &resp.hdrs) {
+            Ok(Framing::None) if !has_header(ub, &resp.hdrs, "content-length") => {
+                Framing::UntilClose
+            }
+            Ok(f) => f,
+            Err(e) => {
+                log.error = Some(e.to_string());
+                return answer_h2(&mut respond, log, &Answer::bad_upstream());
+            }
+        }
+    };
+    if rframing == Framing::UntilClose {
+        up_keepalive = false;
+    }
+    log.status = resp.status;
+
+    let mut out = http::Response::builder().status(resp.status);
+    if let Some(headers) = out.headers_mut() {
+        for h in &resp.hdrs {
+            let name = slice(ub, h.name);
+            if h2_drops(name) {
+                continue;
+            }
+            if let (Ok(n), Ok(v)) = (
+                http::HeaderName::from_bytes(name),
+                http::HeaderValue::from_bytes(slice(ub, h.value)),
+            ) {
+                headers.append(n, v);
+            }
+        }
+        if let Ok(v) = http::HeaderValue::from_str(&log.request_id) {
+            headers.insert("x-request-id", v);
+        }
+        if let Some(d) = &f.rate {
+            headers.insert("ratelimit-limit", d.limit.into());
+            headers.insert("ratelimit-remaining", d.remaining.into());
+        }
+    }
+    let out = out.body(()).map_err(io::Error::other)?;
+    let end = matches!(rframing, Framing::None | Framing::Length(0));
+    let mut send = respond.send_response(out, end).map_err(io::Error::other)?;
+    c.ubuf.advance(resp.len);
+    if !end && let Err(e) = h2_body(rframing, &mut upstream, &mut c.ubuf, &mut send).await {
+        send.send_reset(h2::Reason::INTERNAL_ERROR);
+        return Err(e);
+    }
+    if up_keepalive && c.ubuf.is_empty() {
+        worker.give_back(f.target, f.sni, upstream);
+    }
+    Ok(())
 }
 
 async fn connect(addr: SocketAddr, sni: Option<&str>) -> io::Result<Up> {

@@ -21,8 +21,10 @@ and to prove each claim with numbers anyone can reproduce.
   as the `pingora` engine.
 - **v0.6:** TLS to upstreams and WebSocket upgrades in the core
   engine, so it covers everything the Pingora engine did.
-- **v0.7 (this round):** HTTPS listeners (`[server.tls]`) on both engines,
+- **v0.7:** HTTPS listeners (`[server.tls]`) on both engines,
   and HTTPS benchmarks against NGINX.
+- **v0.8 (this round):** HTTP/2 for clients on the HTTPS listener, on both
+  engines, and HTTP/2 benchmarks against NGINX.
 
 ## Where Dwarpal can win
 
@@ -51,7 +53,7 @@ and to prove each claim with numbers anyone can reproduce.
    dedicated hardware with 8 or more cores and a faster upstream, with
    several runs, before any claim of beating NGINX.
 2. Prometheus metrics and OpenTelemetry tracing.
-3. HTTP/2 for clients, then HTTP/3, automatic certificates and live
+3. HTTP/3 for clients, automatic certificates and live
    certificate reload, and TLS for the admin listener.
 4. WebAssembly plugins.
 5. AI-aware limits and LLM routing.

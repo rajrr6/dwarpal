@@ -13,8 +13,10 @@
 # Needs: docker with compose, oha (cargo install oha), python3, taskset.
 # Settings (environment): CONCURRENCY, DURATION, WARMUP, GATEWAY_CPUS,
 # UPSTREAM_CPUS, LOADGEN_CPUS, OUT, DWARPAL_IMAGE (default dwarpal:bench),
-# NGINX_IMAGE (default nginx:1.29.8, the Debian build), SCHEME (http or https; https covers dwarpal and nginx, with the test
-# certificate from tests/data).
+# NGINX_IMAGE (default nginx:1.29.8, the Debian build), SCHEME (http, https
+# or h2; https and h2 cover dwarpal and nginx, with the test certificate
+# from tests/data), H2_PARALLEL (streams per connection with SCHEME=h2,
+# default 1).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -57,10 +59,13 @@ sample_mem() {
 run_load() {
     local name=$1 port=$2 container=${3:-}
     local url="http://127.0.0.1:$port/api/" tls=()
-    if [ "$SCHEME" = https ] && [ "$name" != baseline ]; then
+    if [ "$SCHEME" != http ] && [ "$name" != baseline ]; then
         [ -n "${TLS_PORT[$name]:-}" ] || { echo "$name has no HTTPS setup here" >&2; exit 1; }
         # The test certificate is for localhost; oha checks nothing with --insecure.
         url="https://localhost:${TLS_PORT[$name]}/api/" tls=(--insecure)
+        if [ "$SCHEME" = h2 ]; then
+            tls+=(--http2 -p "${H2_PARALLEL:-1}")
+        fi
     fi
     taskset -c "$LOADGEN_CPUS" oha -z "$WARMUP" -c 64 "${tls[@]}" --no-tui --output-format quiet "$url" || true
     for c in $CONCURRENCY; do
@@ -91,6 +96,7 @@ run_load() {
     echo "duration: $DURATION"
     echo "concurrency: $CONCURRENCY"
     echo "scheme: $SCHEME"
+    if [ "$SCHEME" = h2 ]; then echo "h2_parallel: ${H2_PARALLEL:-1}"; fi
 } > "$OUT/env.txt"
 
 docker compose down --remove-orphans >/dev/null 2>&1 || true

@@ -1081,3 +1081,231 @@ fn https_listener(engine: &str) {
         r.body
     );
 }
+
+/// A backend that answers every request with a chunked body of `total`
+/// bytes of `x`, in 16 KiB chunks.
+fn start_chunked_backend(total: usize) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    buf.drain(..end);
+                    let mut out =
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
+                            .to_vec();
+                    let mut left = total;
+                    while left > 0 {
+                        let n = left.min(16 * 1024);
+                        out.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+                        out.extend(std::iter::repeat_n(b'x', n));
+                        out.extend_from_slice(b"\r\n");
+                        left -= n;
+                    }
+                    out.extend_from_slice(b"0\r\n\r\n");
+                    if s.write_all(&out).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+struct H2Reply {
+    status: u16,
+    headers: http::HeaderMap,
+    body: Vec<u8>,
+}
+
+/// Sends `requests` at once over one HTTP/2 connection to the HTTPS
+/// listener and returns the replies in the same order. Each request is
+/// (method, path, headers, body).
+#[allow(clippy::type_complexity)]
+fn h2_requests(
+    port: u16,
+    requests: Vec<(
+        &'static str,
+        String,
+        Vec<(&'static str, String)>,
+        Option<Vec<u8>>,
+    )>,
+) -> (String, Vec<H2Reply>) {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in
+            CertificateDer::pem_file_iter(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ca.pem"))
+                .unwrap()
+        {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let alpn =
+            String::from_utf8_lossy(tls.get_ref().1.alpn_protocol().unwrap_or(b"none")).to_string();
+        let (client, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut pending = Vec::new();
+        for (method, path, headers, body) in requests {
+            let mut client = client.clone().ready().await.unwrap();
+            let mut req = http::Request::builder()
+                .method(method)
+                .uri(format!("https://localhost:{port}{path}"));
+            for (k, v) in &headers {
+                req = req.header(*k, v.as_str());
+            }
+            let req = req.body(()).unwrap();
+            let (resp, mut send) = client.send_request(req, body.is_none()).unwrap();
+            if let Some(body) = body {
+                // Two DATA frames, so the gateway sees a body in pieces.
+                let half = body.len() / 2;
+                send.send_data(bytes::Bytes::copy_from_slice(&body[..half]), false)
+                    .unwrap();
+                send.send_data(bytes::Bytes::copy_from_slice(&body[half..]), true)
+                    .unwrap();
+            }
+            pending.push(tokio::spawn(async move {
+                let resp = resp.await.unwrap();
+                let status = resp.status().as_u16();
+                let headers = resp.headers().clone();
+                let mut recv = resp.into_body();
+                let mut body = Vec::new();
+                while let Some(chunk) = recv.data().await {
+                    let chunk = chunk.unwrap();
+                    let _ = recv.flow_control().release_capacity(chunk.len());
+                    body.extend_from_slice(&chunk);
+                }
+                H2Reply {
+                    status,
+                    headers,
+                    body,
+                }
+            }));
+        }
+        let mut replies = Vec::new();
+        for p in pending {
+            replies.push(
+                tokio::time::timeout(Duration::from_secs(20), p)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        (alpn, replies)
+    })
+}
+
+#[test]
+fn http2_core() {
+    http2("core");
+}
+
+#[test]
+fn http2_pingora() {
+    http2("pingora");
+}
+
+fn http2(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    add_body_route(&gw, Duration::ZERO);
+    let big = 1024 * 1024 + 7;
+    add_route(
+        &gw,
+        "big",
+        &format!(
+            r#"{{"name":"big","targets":["127.0.0.1:{}"],"health_check_interval_secs":0}}"#,
+            start_chunked_backend(big)
+        ),
+    );
+    let get = |path: &str| ("GET", path.to_string(), Vec::new(), None);
+    let mut reqs = vec![
+        get("/public/one"),
+        (
+            "GET",
+            "/public/cookies".to_string(),
+            vec![("cookie", "a=1".to_string()), ("cookie", "b=2".to_string())],
+            None,
+        ),
+        (
+            "POST",
+            "/body".to_string(),
+            vec![("content-length", "10".to_string())],
+            Some(b"helloworld".to_vec()),
+        ),
+        (
+            "POST",
+            "/body".to_string(),
+            Vec::new(),
+            Some(b"chunkybody".to_vec()),
+        ),
+        get("/nowhere"),
+        get("/big"),
+    ];
+    // More streams than one at a time, on one connection.
+    for i in 0..20 {
+        reqs.push(get(&format!("/public/many/{i}")));
+    }
+    let (alpn, r) = h2_requests(gw.tls_port, reqs);
+    assert_eq!(alpn, "h2");
+
+    let text = |i: usize| String::from_utf8_lossy(&r[i].body).to_ascii_lowercase();
+    assert_eq!(r[0].status, 200);
+    assert!(text(0).contains("get /public/one http/1.1"), "{}", text(0));
+    assert!(text(0).contains("host: localhost"), "{}", text(0));
+    assert!(text(0).contains("x-forwarded-proto: https"), "{}", text(0));
+    assert!(r[0].headers.contains_key("x-request-id"));
+
+    assert!(text(1).contains("cookie: a=1; b=2"), "{}", text(1));
+
+    // A body with a length goes up as is; one without goes up chunked.
+    assert_eq!(r[2].status, 200);
+    assert_eq!(r[2].body, b"helloworld");
+    assert_eq!(r[3].status, 200);
+    assert_eq!(r[3].body, b"5\r\nchunk\r\n5\r\nybody\r\n0\r\n\r\n");
+
+    assert_eq!(r[4].status, 404);
+    assert!(text(4).contains("no_route"), "{}", text(4));
+
+    // A chunked upstream body arrives whole, past the flow-control window.
+    assert_eq!(r[5].status, 200);
+    assert_eq!(r[5].body.len(), big);
+    assert!(r[5].body.iter().all(|&b| b == b'x'));
+
+    for (i, reply) in r.iter().enumerate().skip(6) {
+        assert_eq!(reply.status, 200);
+        let want = format!("get /public/many/{} http/1.1", i - 6);
+        assert!(text(i).contains(&want), "{}", text(i));
+    }
+}

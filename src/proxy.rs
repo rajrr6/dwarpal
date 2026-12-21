@@ -319,6 +319,18 @@ impl ProxyHttp for Gateway {
             upstream_request.insert_header(server.consumer_header.clone(), c.as_str())?;
         }
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())?;
+        // HTTP/2 clients may split cookies over several headers; HTTP/1.1
+        // upstreams expect one (RFC 9113, section 8.2.3).
+        if session.is_http2() && upstream_request.headers.get_all("cookie").iter().count() > 1 {
+            let joined = upstream_request
+                .headers
+                .get_all("cookie")
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                .collect::<Vec<_>>()
+                .join("; ");
+            upstream_request.insert_header("cookie", joined)?;
+        }
 
         if let Some(ip) = ctx.client_ip {
             let xff = match upstream_request

@@ -79,6 +79,9 @@ pub struct ServerTls {
     pub cert_file: String,
     /// PEM file with the private key (PKCS#8, PKCS#1 or SEC1).
     pub key_file: String,
+    /// Offer HTTP/2 to clients as well as HTTP/1.1 (default `true`).
+    #[serde(default = "default_true")]
+    pub http2: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -501,7 +504,9 @@ key_sha256 = "{HASH}"
         };
         let ok = with("listen = \"127.0.0.1:8443\"\ncert_file = \"c.pem\"\nkey_file = \"k.pem\"");
         let cfg = Config::from_toml(&ok).unwrap();
-        assert_eq!(cfg.server.tls.unwrap().listen, "127.0.0.1:8443");
+        let tls = cfg.server.tls.unwrap();
+        assert_eq!(tls.listen, "127.0.0.1:8443");
+        assert!(tls.http2, "HTTP/2 is on unless turned off");
         for (tls, want) in [
             (
                 "listen = \"8443\"\ncert_file = \"c\"\nkey_file = \"k\"",

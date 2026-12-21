@@ -596,6 +596,7 @@ dependencies = [
  "dashmap 6.2.1",
  "env_logger",
  "getrandom 0.4.4",
+ "h2",
  "hex",
  "http",
  "httparse",
