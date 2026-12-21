@@ -764,6 +764,192 @@ fn add_body_route(gw: &Gateway, delay: Duration) -> Arc<AtomicUsize> {
 }
 
 #[test]
+fn core_routes_only_canonical_paths() {
+    routes_only_canonical_paths("core");
+}
+
+#[test]
+fn pingora_routes_only_canonical_paths() {
+    routes_only_canonical_paths("pingora");
+}
+
+/// A path an upstream could decode, clean up or case-fold into a protected
+/// route must not slip past that route's auth.
+fn routes_only_canonical_paths(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    let get = |path: &str| {
+        raw(
+            gw.port,
+            format!("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+    };
+
+    // `orders` needs a key whatever the case of its path.
+    for path in ["/orders/1", "/ORDERS/1", "/Orders/1"] {
+        let text = get(path);
+        assert!(text.starts_with("HTTP/1.1 401"), "{path}: {text}");
+    }
+
+    // Paths that could be read two ways are refused before routing.
+    for path in [
+        "/%6Frders/1",
+        "/orders%2F1",
+        "/public/../orders/1",
+        "/./orders/1",
+        "//orders/1",
+        "/orders;x/1",
+        "/public/%2e%2e/orders/1",
+    ] {
+        let text = get(path);
+        assert!(text.starts_with("HTTP/1.1 400"), "{path}: {text}");
+        assert!(text.contains("\"error\":\"bad_request\""), "{path}: {text}");
+    }
+
+    // Ordinary paths, including encoded characters that are not
+    // letters, digits or separators, still work.
+    for path in ["/public/a%20b", "/public/caf%C3%A9", "/public/"] {
+        let text = get(path);
+        assert!(text.starts_with("HTTP/1.1 200"), "{path}: {text}");
+    }
+}
+
+#[test]
+fn core_drops_underscore_identity_headers() {
+    drops_underscore_identity_headers("core");
+}
+
+#[test]
+fn pingora_drops_underscore_identity_headers() {
+    drops_underscore_identity_headers("pingora");
+}
+
+/// Many upstreams read `x_consumer_name` as `x-consumer-name`, so a client
+/// must not get a header the gateway sets past it under that spelling.
+fn drops_underscore_identity_headers(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    let spoofs = [
+        ("x_consumer_name", "admin"),
+        ("X_Consumer-Name", "admin"),
+        ("x_api_key", "leaked-key"),
+        ("x_request_id", "spoofed-id"),
+        ("x_forwarded_for", "6.6.6.6"),
+        ("x_forwarded_proto", "gopher"),
+    ];
+    let check = |body: &str| {
+        let lower = body.to_ascii_lowercase();
+        for (_, value) in spoofs {
+            assert!(!lower.contains(value), "{value} got through:\n{body}");
+        }
+        assert!(
+            !lower.lines().any(|l| l.starts_with("x_")),
+            "an underscore header got through:\n{body}"
+        );
+        assert_eq!(echoed(body, "x-consumer-name"), ["alice"], "{body}");
+        assert!(!lower.contains(&KEY.to_ascii_lowercase()), "{body}");
+    };
+
+    let mut headers = vec![("x-api-key", KEY)];
+    headers.extend(spoofs);
+    let r = request(gw.port, "GET", "/orders/7", &headers).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    check(&r.body);
+
+    // HTTP/2 headers are lower case, so only the plain underscore forms.
+    let mut h2 = vec![("x-api-key", KEY.to_string())];
+    h2.extend(
+        spoofs
+            .iter()
+            .filter(|(n, _)| !n.bytes().any(|b| b.is_ascii_uppercase()))
+            .map(|(n, v)| (*n, v.to_string())),
+    );
+    let (_, r) = h2_requests(
+        gw.tls_port,
+        vec![("GET", "/orders/7".to_string(), h2, None)],
+    );
+    assert_eq!(r[0].status, 200);
+    check(&String::from_utf8_lossy(&r[0].body));
+}
+
+/// A backend that answers each request with the raw bytes it received,
+/// for a chunked request body.
+fn start_raw_chunked_backend() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(mut s) = s else { continue };
+            thread::spawn(move || {
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut got = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&got);
+                    if let Some(body_at) = text.find("\r\n\r\n")
+                        && let Some(last) = text[body_at..].find("\r\n0\r\n")
+                        && text[body_at + last..].ends_with("\r\n\r\n")
+                        && text.len() > body_at + last + 5
+                    {
+                        break;
+                    }
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    got.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&got);
+            });
+        }
+    });
+    port
+}
+
+/// The core engine forwards a chunked request body but not its trailer
+/// fields, and refuses chunked bodies on HTTP/1.0.
+#[test]
+fn core_drops_request_trailers_and_chunked_http10() {
+    let gw = start_gateway("core", start_echo_backend(), free_port());
+    add_route(
+        &gw,
+        "raw",
+        &format!(
+            r#"{{"name":"raw","targets":["127.0.0.1:{}"],"health_check_interval_secs":0}}"#,
+            start_raw_chunked_backend()
+        ),
+    );
+    let r = raw(
+        gw.port,
+        b"POST /raw HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+          5\r\nhello\r\n0\r\nX-Consumer-Name: admin\r\nX-Api-Key: x\r\n\r\n",
+    );
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert!(r.contains("5\r\nhello\r\n0\r\n\r\n"), "{r}");
+    assert!(
+        !r.to_ascii_lowercase().contains("admin"),
+        "trailer forwarded:\n{r}"
+    );
+
+    // Without trailers the body goes through as it came.
+    let r = raw(
+        gw.port,
+        b"POST /raw HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+          3;x=y\r\nabc\r\n0\r\n\r\n",
+    );
+    assert!(r.contains("3;x=y\r\nabc\r\n0\r\n\r\n"), "{r}");
+
+    let r = raw(
+        gw.port,
+        b"POST /raw HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+    );
+    assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+    assert!(r.contains("not allowed in HTTP/1.0"), "{r}");
+}
+
+#[test]
 fn core_rejects_request_smuggling_shapes() {
     rejects_request_smuggling_shapes("core");
 }
