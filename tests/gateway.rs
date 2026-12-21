@@ -7,6 +7,8 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -600,19 +602,22 @@ fn new_key_prints_a_key_and_its_hash() {
 }
 
 /// Answers each request with the raw bytes of its body, after waiting
-/// `delay`.
-fn start_body_backend(delay: Duration) -> u16 {
+/// `delay`. The counter goes up as each request arrives in full.
+fn start_body_backend(delay: Duration) -> (u16, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            thread::spawn(move || serve_body(stream, delay));
+            let counter = Arc::clone(&counter);
+            thread::spawn(move || serve_body(stream, delay, &counter));
         }
     });
-    port
+    (port, seen)
 }
 
-fn serve_body(mut s: TcpStream, delay: Duration) {
+fn serve_body(mut s: TcpStream, delay: Duration, seen: &AtomicUsize) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -648,6 +653,7 @@ fn serve_body(mut s: TcpStream, delay: Duration) {
             }
             buf.drain(..len).collect()
         };
+        seen.fetch_add(1, Ordering::SeqCst);
         thread::sleep(delay);
         let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
         if s.write_all(resp.as_bytes())
@@ -669,9 +675,10 @@ fn raw(port: u16, bytes: &[u8]) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Points a new route `/body` at a body-echo backend through the admin API.
-fn add_body_route(gw: &Gateway, delay: Duration) {
-    let backend = start_body_backend(delay);
+/// Points a new route `/body` at a body-echo backend through the admin API,
+/// and returns the backend's count of requests received.
+fn add_body_route(gw: &Gateway, delay: Duration) -> Arc<AtomicUsize> {
+    let (backend, seen) = start_body_backend(delay);
     let auth = format!("Bearer {ADMIN_TOKEN}");
     let h = [("authorization", auth.as_str())];
     let up = format!(
@@ -690,6 +697,7 @@ fn add_body_route(gw: &Gateway, delay: Duration) {
             .status,
         200
     );
+    seen
 }
 
 #[test]
@@ -751,7 +759,7 @@ fn core_forwards_bodies_and_pipelined_requests() {
 #[test]
 fn core_finishes_requests_in_progress_on_sigterm() {
     let mut gw = start_gateway("core", start_echo_backend(), free_port());
-    add_body_route(&gw, Duration::from_millis(1500));
+    let seen = add_body_route(&gw, Duration::from_millis(1500));
     let port = gw.port;
     let slow = thread::spawn(move || {
         raw(
@@ -759,7 +767,15 @@ fn core_finishes_requests_in_progress_on_sigterm() {
             b"POST /body HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 4\r\n\r\nslow",
         )
     });
-    thread::sleep(Duration::from_millis(300));
+    // Send SIGTERM only once the request is in progress at the backend.
+    let wait = Instant::now();
+    while seen.load(Ordering::SeqCst) == 0 {
+        assert!(
+            wait.elapsed() < Duration::from_secs(10),
+            "request never arrived"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     let pid = gw.child.id().to_string();
     assert!(
         Command::new("kill")
