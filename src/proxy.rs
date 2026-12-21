@@ -38,6 +38,9 @@ pub struct Ctx {
     request_id: String,
     route: Option<usize>,
     consumer: Option<String>,
+    /// How the consumer proved who it is: `api_key`, `jwt:<issuer>` or
+    /// `mtls`.
+    consumer_auth: Option<String>,
     rate: Option<Decision>,
     client_ip: Option<IpAddr>,
     /// Why the gateway answered itself, or "proxied".
@@ -164,9 +167,18 @@ impl Gateway {
             .map(|r| (r.name.clone(), r.upstream.clone()))
             .ok_or_else(|| Error::explain(InternalError, "no route in context"))?;
         let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
+        // One budget name space per way of proving who you are, so a
+        // token's subject never shares an API key's budget.
+        let who = ctx
+            .consumer
+            .as_ref()
+            .map(|name| match ctx.consumer_auth.as_deref() {
+                Some("api_key") | None => name.clone(),
+                Some(auth) => format!("{auth}:{name}"),
+            });
         let decision = llm.check(&crate::llm::LlmRequest {
             route: &route_name,
-            consumer: ctx.consumer.as_deref(),
+            consumer: who.as_deref(),
             client_ip: &ip,
             method: req.method.as_str(),
             path: req.uri.path(),
@@ -212,6 +224,7 @@ impl ProxyHttp for Gateway {
             request_id: String::new(),
             route: None,
             consumer: None,
+            consumer_auth: None,
             rate: None,
             client_ip: None,
             outcome: "proxied",
@@ -345,6 +358,7 @@ impl ProxyHttp for Gateway {
                 }
                 Some(c) if !c.may_call(&route.name) => {
                     ctx.consumer = Some(c.name.clone());
+                    ctx.consumer_auth = Some("api_key".into());
                     return self
                         .respond_json(
                             session,
@@ -358,6 +372,7 @@ impl ProxyHttp for Gateway {
                 }
                 Some(c) => {
                     ctx.consumer = Some(c.name.clone());
+                    ctx.consumer_auth = Some("api_key".into());
                     consumer_limit = c.rate_limit;
                 }
             }
@@ -390,6 +405,7 @@ impl ProxyHttp for Gateway {
                         .await;
                 }
                 Ok(s) if !s.may_call(&route.name) => {
+                    ctx.consumer_auth = Some(format!("jwt:{}", s.issuer));
                     ctx.consumer = Some(s.name);
                     return self
                         .respond_json(
@@ -404,6 +420,7 @@ impl ProxyHttp for Gateway {
                 }
                 Ok(s) => {
                     rate_who = Some(format!("jwt:{}:{}", s.issuer, s.name));
+                    ctx.consumer_auth = Some(format!("jwt:{}", s.issuer));
                     ctx.consumer = Some(s.name);
                     consumer_limit = s.rate_limit;
                 }
@@ -431,6 +448,7 @@ impl ProxyHttp for Gateway {
                 }
                 Some(k) if !k.may_call(&route.name) => {
                     ctx.consumer = Some(k.name.clone());
+                    ctx.consumer_auth = Some("mtls".into());
                     return self
                         .respond_json(
                             session,
@@ -445,6 +463,7 @@ impl ProxyHttp for Gateway {
                 Some(k) => {
                     rate_who = Some(format!("cert:{}", k.name));
                     ctx.consumer = Some(k.name.clone());
+                    ctx.consumer_auth = Some("mtls".into());
                     consumer_limit = k.rate_limit;
                 }
             }
@@ -593,6 +612,7 @@ impl ProxyHttp for Gateway {
         let server = &ctx.rt.cfg.server;
         upstream_request.remove_header(server.api_key_header.as_str());
         upstream_request.remove_header(server.consumer_header.as_str());
+        upstream_request.remove_header(crate::fastcore::CONSUMER_AUTH_HEADER);
         // Many upstreams read `x_consumer_name` as `x-consumer-name`, so the
         // underscore spellings of the headers the gateway sets go too.
         let spoofs: Vec<_> = upstream_request
@@ -610,6 +630,7 @@ impl ProxyHttp for Gateway {
                         "traceparent",
                         "tracestate",
                         crate::signing::HEADER,
+                        crate::fastcore::CONSUMER_AUTH_HEADER,
                     ]
                     .iter()
                     .any(|h| crate::fastcore::eq_hdr(n, h))
@@ -635,6 +656,10 @@ impl ProxyHttp for Gateway {
         }
         if let Some(c) = &ctx.consumer {
             upstream_request.insert_header(server.consumer_header.clone(), c.as_str())?;
+            if let Some(auth) = &ctx.consumer_auth {
+                upstream_request
+                    .insert_header(crate::fastcore::CONSUMER_AUTH_HEADER, auth.as_str())?;
+            }
         }
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())?;
         if let Some(t) = &ctx.trace {
@@ -908,6 +933,7 @@ impl ProxyHttp for Gateway {
                 path: req.uri.path(),
                 route: route.map(|r| r.name.as_str()),
                 consumer: ctx.consumer.as_deref(),
+                by_key: ctx.consumer_auth.as_deref() == Some("api_key"),
                 status,
                 duration_ms,
                 outcome,

@@ -54,6 +54,9 @@ pub struct Event<'a> {
     pub path: &'a str,
     pub route: Option<&'a str>,
     pub consumer: Option<&'a str>,
+    /// The consumer signed in with an API key, not a token or a client
+    /// certificate, which can carry the same name.
+    pub by_key: bool,
     pub status: u16,
     pub duration_ms: f64,
     pub outcome: &'a str,
@@ -76,6 +79,10 @@ pub struct RecentRequest {
     pub status: u16,
     pub duration_ms: f64,
     pub outcome: String,
+    /// The consumer signed in with an API key: only these show in the
+    /// portal, which is for API key users.
+    #[serde(skip)]
+    pub by_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -205,7 +212,7 @@ impl Stats {
             None => count(&self.routes.entry(key.to_string()).or_default()),
         }
 
-        if let Some(name) = r.consumer {
+        if let Some(name) = r.consumer.filter(|_| r.by_key) {
             let count = |c: &ConsumerCounters| {
                 c.requests.fetch_add(1, Ordering::Relaxed);
                 match r.status {
@@ -241,6 +248,7 @@ impl Stats {
                 status: r.status,
                 duration_ms: r.duration_ms,
                 outcome: r.outcome.to_string(),
+                by_key: r.by_key,
             });
         }
     }
@@ -282,7 +290,7 @@ impl Stats {
             .map(|q| {
                 q.iter()
                     .rev()
-                    .filter(|r| r.consumer.as_deref() == Some(name))
+                    .filter(|r| r.by_key && r.consumer.as_deref() == Some(name))
                     .take(limit)
                     .cloned()
                     .collect()
@@ -350,6 +358,7 @@ mod tests {
             path: "/",
             route,
             consumer: None,
+            by_key: false,
             status,
             duration_ms: 2.0,
             outcome,
@@ -413,6 +422,7 @@ mod tests {
         let s = Stats::new();
         let alice = |status, outcome| Event {
             consumer: Some("alice"),
+            by_key: true,
             ..req(Some("a"), status, outcome)
         };
         s.record(alice(200, "proxied"));
@@ -422,6 +432,12 @@ mod tests {
             ..alice(503, "upstream_error")
         });
         s.record(req(Some("a"), 200, "proxied"));
+        // A token's subject or a client certificate with the same name is
+        // someone else, and is not counted for the API key user.
+        s.record(Event {
+            consumer: Some("alice"),
+            ..req(Some("a"), 200, "proxied")
+        });
         let u = s.consumer_usage("alice");
         assert_eq!(
             (

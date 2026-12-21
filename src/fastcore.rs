@@ -865,6 +865,9 @@ struct ReqLog {
     request_id: String,
     route: Option<usize>,
     consumer: Option<String>,
+    /// How the consumer proved who it is: `api_key`, `jwt:<issuer>` or
+    /// `mtls`. Names from different sources can be the same.
+    consumer_auth: Option<String>,
     status: u16,
     outcome: &'static str,
     error: Option<String>,
@@ -887,6 +890,7 @@ impl ReqLog {
             request_id: String::with_capacity(32),
             route: None,
             consumer: None,
+            consumer_auth: None,
             status: 0,
             outcome: "proxied",
             error: None,
@@ -905,6 +909,7 @@ impl ReqLog {
         self.request_id.clear();
         self.route = None;
         self.consumer = None;
+        self.consumer_auth = None;
         self.status = 0;
         self.outcome = "proxied";
         self.error = None;
@@ -968,6 +973,7 @@ impl ReqLog {
                 path: &self.path,
                 route: route.map(|r| r.name.as_str()),
                 consumer: self.consumer.as_deref(),
+                by_key: self.consumer_auth.as_deref() == Some("api_key"),
                 status: self.status,
                 duration_ms,
                 outcome: self.outcome,
@@ -1332,6 +1338,7 @@ fn prepare<'r>(
             }
             Some(k) if !k.may_call(&route.name) => {
                 log.consumer = Some(k.name.clone());
+                log.consumer_auth = Some("api_key".into());
                 return Plan::Answer(Answer::Error {
                     status: 403,
                     error: "forbidden",
@@ -1342,6 +1349,7 @@ fn prepare<'r>(
             }
             Some(k) => {
                 log.consumer = Some(k.name.clone());
+                log.consumer_auth = Some("api_key".into());
                 consumer_limit = k.rate_limit;
             }
         }
@@ -1370,6 +1378,7 @@ fn prepare<'r>(
             }
             Ok(s) if !s.may_call(&route.name) => {
                 log.consumer = Some(s.name);
+                log.consumer_auth = Some(format!("jwt:{}", s.issuer));
                 return Plan::Answer(Answer::Error {
                     status: 403,
                     error: "forbidden",
@@ -1380,6 +1389,7 @@ fn prepare<'r>(
             }
             Ok(s) => {
                 rate_who = Some(format!("jwt:{}:{}", s.issuer, s.name));
+                log.consumer_auth = Some(format!("jwt:{}", s.issuer));
                 log.consumer = Some(s.name);
                 consumer_limit = s.rate_limit;
             }
@@ -1397,6 +1407,7 @@ fn prepare<'r>(
             }
             Some(k) if !k.may_call(&route.name) => {
                 log.consumer = Some(k.name.clone());
+                log.consumer_auth = Some("mtls".into());
                 return Plan::Answer(Answer::Error {
                     status: 403,
                     error: "forbidden",
@@ -1408,6 +1419,7 @@ fn prepare<'r>(
             Some(k) => {
                 rate_who = Some(format!("cert:{}", k.name));
                 log.consumer = Some(k.name.clone());
+                log.consumer_auth = Some("mtls".into());
                 consumer_limit = k.rate_limit;
             }
         }
@@ -1541,6 +1553,7 @@ fn prepare<'r>(
             || eq_hdr(name, "x-forwarded-proto")
             || (log.trace.is_some() && (eq_hdr(name, "traceparent") || eq_hdr(name, "tracestate")))
             || eq_hdr(name, crate::signing::HEADER)
+            || eq_hdr(name, CONSUMER_AUTH_HEADER)
             || (llm && eq_hdr(name, "accept-encoding"))
             || plugin.as_ref().is_some_and(|a| {
                 a.remove_headers.iter().any(|n| eq_hdr(name, n))
@@ -1581,6 +1594,9 @@ fn prepare<'r>(
     }
     if let Some(name) = &log.consumer {
         let _ = write!(out, "{consumer_header}: {name}\r\n");
+        if let Some(auth) = &log.consumer_auth {
+            let _ = write!(out, "{CONSUMER_AUTH_HEADER}: {auth}\r\n");
+        }
     }
     if let Some(to) = upgrade_to {
         out.extend_from_slice(b"connection: upgrade\r\nupgrade: ");
@@ -1644,9 +1660,27 @@ pub(crate) fn gateway_sets(name: &str, api_key_header: &str, consumer_header: &s
         "traceparent",
         "tracestate",
         crate::signing::HEADER,
+        CONSUMER_AUTH_HEADER,
     ]
     .iter()
     .any(|h| eq_hdr(n, h))
+}
+
+/// Says how the consumer named in the consumer header was identified:
+/// `api_key`, `jwt:<issuer>` or `mtls`. The same name can come from an API
+/// key, a token's subject and a client certificate, so an upstream that
+/// authorizes by consumer should check this too.
+pub const CONSUMER_AUTH_HEADER: &str = "x-consumer-auth";
+
+/// The consumer as LLM token budgets count it: one name space per way of
+/// proving who you are, so a token's subject never shares an API key's
+/// budget.
+fn llm_consumer(log: &ReqLog) -> Option<String> {
+    let name = log.consumer.as_ref()?;
+    Some(match log.consumer_auth.as_deref() {
+        Some("api_key") | None => name.clone(),
+        Some(auth) => format!("{auth}:{name}"),
+    })
 }
 
 /// Response headers only the gateway writes.
@@ -2069,9 +2103,10 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
         .iter()
         .map(|(n, v)| (n.as_str(), v.as_str()))
         .collect();
+    let who = llm_consumer(log);
     let decision = llm.check(&crate::llm::LlmRequest {
         route: &route.name,
-        consumer: log.consumer.as_deref(),
+        consumer: who.as_deref(),
         client_ip: &c.client_ip,
         method,
         path,

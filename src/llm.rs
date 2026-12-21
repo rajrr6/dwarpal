@@ -215,8 +215,13 @@ fn provider(p: &LlmProviderConfig, env: &dyn Fn(&str) -> Option<String>) -> Prov
     let (header, missing_key) = if p.key_env.is_empty() {
         (None, None)
     } else {
-        match env(&p.key_env).filter(|k| !k.is_empty()) {
-            Some(key) => (Some((header_name, format!("{prefix}{key}"))), None),
+        // A value that is not a valid header value (a line break, say) is
+        // treated as missing: it must never be written into a request head.
+        match env(&p.key_env)
+            .map(|k| format!("{prefix}{}", k.trim()))
+            .filter(|v| v.len() > prefix.len() && http::HeaderValue::from_str(v).is_ok())
+        {
+            Some(value) => (Some((header_name, value)), None),
             None => (None, Some(p.key_env.clone())),
         }
     };
@@ -704,6 +709,15 @@ key_header = "x-api-key"
     #[test]
     fn a_missing_provider_key_fails_closed() {
         let l = Llm::with_env(&cfg(TWO_PROVIDERS), Arc::default(), &|_| None);
+        assert_eq!(
+            refusal(l.check(&req(r#"{"model":"gpt-5"}"#, Some("a")))),
+            (503, "provider_unavailable", None)
+        );
+        // A key with a line break would split the request head: it counts
+        // as missing.
+        let l = Llm::with_env(&cfg(TWO_PROVIDERS), Arc::default(), &|_| {
+            Some("sk-x\r\nx-evil: 1".into())
+        });
         assert_eq!(
             refusal(l.check(&req(r#"{"model":"gpt-5"}"#, Some("a")))),
             (503, "provider_unavailable", None)

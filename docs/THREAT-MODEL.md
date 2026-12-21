@@ -16,7 +16,7 @@ listener, a secret, a header the gateway trusts, or a way to change config.
 | Portal invites | config holds hashes and expiry; links hold the token | someone gets a key meant for another user |
 | The config file | disk, written by the gateway | every hash above, all routes and upstream addresses |
 | TLS private keys and the ACME account | files, `cache_dir` (owner-only) | impersonating the gateway's domains |
-| Identity the gateway asserts | `x-consumer-name`, `x-request-id`, `x-forwarded-*`, `traceparent` | an upstream trusts a forged user or client IP |
+| Identity the gateway asserts | `x-consumer-name`, `x-consumer-auth`, `x-request-id`, `x-forwarded-*`, `traceparent` | an upstream trusts a forged user or client IP, or takes a token's subject for the API key user of the same name |
 | Availability | every listener | an outage for every API behind it |
 
 ## Who might attack
@@ -65,7 +65,7 @@ to serve their own APIs, not to be honest about framing.
 
 | Threat | Defence |
 |---|---|
-| A client sends its own `x-consumer-name`, `x-request-id`, `x-forwarded-for`, `x-forwarded-proto` or trace headers | dropped and set by the gateway, on both engines, over HTTP/1.1, HTTP/2 and HTTP/3 |
+| A client sends its own `x-consumer-name`, `x-consumer-auth`, `x-request-id`, `x-forwarded-for`, `x-forwarded-proto` or trace headers | dropped and set by the gateway, on both engines, over HTTP/1.1, HTTP/2 and HTTP/3 |
 | The same headers spelt with `_` (`x_consumer_name`), which CGI, PHP, Django and Rails read as `-` | dropped under either spelling |
 | A client's API key reaching the upstream | the key header is removed (and its `_` spelling) |
 | Guessing keys or the admin token | 256-bit random secrets (`dwarpal new-key`), SHA-256 hashed, compared in constant time against every entry |

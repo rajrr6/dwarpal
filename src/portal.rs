@@ -664,6 +664,7 @@ key_sha256 = "{ADMIN_HASH}"
             path: "/orders/1",
             route: Some("orders"),
             consumer,
+            by_key: true,
             status,
             duration_ms: 1.0,
             outcome: "proxied",

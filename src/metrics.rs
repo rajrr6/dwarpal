@@ -260,6 +260,7 @@ upstream = "users"
             path: "/users",
             route,
             consumer: None,
+            by_key: false,
             status,
             duration_ms: ms,
             outcome,

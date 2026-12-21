@@ -300,7 +300,7 @@ max_memory_mb = 16      # memory allowed per call
 - A path a plugin sets replaces the request's path before the route's
   `strip_prefix`; the query stays.
 - Plugins never see the gateway's API key header, and the headers the
-  gateway writes itself (`x-consumer-name`, `x-request-id`,
+  gateway writes itself (`x-consumer-name`, `x-consumer-auth`, `x-request-id`,
   `x-forwarded-*`, trace and signature headers, and on responses
   `ratelimit-*` and `alt-svc`) keep the gateway's values.
 - Routes without plugins skip all of this.
@@ -318,7 +318,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `threads` | proxy worker threads (optional) |
 | | `health_path` | path the gateway answers itself (default `/__dwarpal/health`) |
 | | `api_key_header` | header that carries the key (default `x-api-key`) |
-| | `consumer_header` | header set for the upstream (default `x-consumer-name`) |
+| | `consumer_header` | header set for the upstream (default `x-consumer-name`). Beside it the gateway sets `x-consumer-auth` to `api_key`, `jwt:<issuer>` or `mtls`, because an API key, a token's subject and a client certificate can share a name: an upstream that authorizes by consumer should check both |
 | | `grace_period_secs` | after SIGTERM, seconds to keep accepting connections while a load balancer drains (default `0`) |
 | | `shutdown_timeout_secs` | then, seconds in-flight requests get to finish (default `5`) |
 | | `access_log` | one JSON log line per request on stdout (default `true`) |
