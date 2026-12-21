@@ -40,6 +40,44 @@ DWARPAL_IMAGE=my-build bench/run.sh dwarpal   # another Dwarpal image
 DURATION=60s CONCURRENCY="64 512" bench/run.sh
 ```
 
+To repeat the whole benchmark and get the median and spread, so one noisy
+run can't decide the result (the gateway order flips each run):
+
+```sh
+bench/repeat.sh                       # Dwarpal and NGINX, 5 runs
+RUNS=9 bench/repeat.sh dwarpal nginx kong
+```
+
+It writes each run and a `summary.md` to `bench/results/<timestamp>-repeat/`.
+
+### On another machine
+
+For numbers fairer than a shared cloud container, run it on a machine whose
+CPUs nobody else uses: a Linux server or a cloud VM with dedicated vCPUs
+(at least 4), with Docker, `oha`, Python 3 and `taskset`. Then:
+
+```sh
+git clone https://github.com/rajrr6/dwarpal && cd dwarpal
+docker build -t dwarpal:bench .
+bench/repeat.sh
+```
+
+A laptop works too, plugged in and with nothing else running, though its
+CPU speed can drop as it heats up. On more than 4 CPUs, give each part more
+cores, for example `GATEWAY_CPUS=0-3 UPSTREAM_CPUS=4,5 LOADGEN_CPUS=6,7`,
+and set `threads` in [configs/dwarpal.toml](configs/dwarpal.toml) and
+`worker_processes` in [configs/nginx.conf](configs/nginx.conf) to the number
+of gateway CPUs, and `worker_processes` in
+[configs/upstream.conf](configs/upstream.conf) to the number of upstream CPUs.
+
+### On GitHub Actions
+
+The **Benchmark** workflow runs `repeat.sh` on a GitHub-hosted runner when
+started by hand: Actions tab, **Benchmark**, **Run workflow**. The summary
+shows on the run's page and the raw results are attached to it. Those
+runners are shared virtual machines too, so treat the result as a second
+opinion. The workflow appears once this file is on the default branch.
+
 Results land in `bench/results/<timestamp>/`: raw oha JSON per run, memory
 samples, `env.txt` (hardware, versions, image digests, commit) and
 `results.md`.
@@ -47,6 +85,24 @@ samples, `env.txt` (hardware, versions, image digests, commit) and
 If Docker can't reach Debian's package mirror, build the Dwarpal binary on an
 Ubuntu 24.04 host and pack it with
 `docker build -f bench/Dockerfile.prebuilt -t dwarpal:bench .` first.
+
+## Repeated runs: 2026-12-21, cloud container, 4 vCPU
+
+Five runs of `bench/repeat.sh dwarpal nginx` (Dwarpal with the core engine,
+upstream TLS and WebSocket support included), the order flipped each run:
+
+| Connections | Dwarpal median (lowest to highest) | NGINX median (lowest to highest) | Dwarpal vs NGINX | Runs Dwarpal was ahead |
+|---:|---:|---:|---:|---:|
+| 16 | 69,400 (61,458 to 72,309) | 57,667 (48,828 to 69,260) | +20.3% | 5 of 5 |
+| 64 | 81,986 (72,599 to 89,461) | 83,355 (79,928 to 95,103) | -1.6% | 0 of 5 |
+| 256 | 86,719 (79,675 to 94,538) | 90,004 (81,949 to 103,719) | -3.6% | 1 of 5 |
+
+Raw data and the full summary: [results/2026-12-21-cloud-4vcpu-repeat](results/2026-12-21-cloud-4vcpu-repeat/).
+
+On this machine Dwarpal is clearly ahead at 16 connections and a little
+behind at 64 and 256, where each run swings by 10 to 20% and both sit near
+the single-CPU upstream's ceiling. Dedicated hardware is still the test that
+counts; see [On another machine](#on-another-machine).
 
 ## Latest results: round 5, the core engine, 2026-12-21, cloud container, 4 vCPU
 
