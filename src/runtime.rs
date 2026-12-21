@@ -33,6 +33,12 @@ pub struct Runtime {
     pub cfg: Config,
     pub router: Router,
     pub keys: KeyStore,
+    /// JWT checks for `auth = "jwt"` routes.
+    pub jwt: crate::jwt::Verifier,
+    /// Clients known by certificate, for `auth = "mtls"` routes.
+    pub client_certs: crate::auth::CertStore,
+    /// Signing secrets, by upstream name.
+    pub signers: HashMap<String, Arc<Vec<u8>>>,
     pub balancers: HashMap<String, Arc<LoadBalancer<RoundRobin>>>,
 }
 
@@ -87,9 +93,18 @@ impl Runtime {
             };
             balancers.insert(u.name.clone(), lb);
         }
+        let mut signers = HashMap::new();
+        for u in &cfg.upstreams {
+            if let Some(path) = &u.sign_secret_file {
+                signers.insert(u.name.clone(), Arc::new(crate::signing::load_secret(path)?));
+            }
+        }
         let rt = Runtime {
             router: Router::new(&cfg.routes),
             keys: KeyStore::new(&cfg.api_keys),
+            jwt: crate::jwt::Verifier::new(&cfg.jwt_issuers)?,
+            client_certs: crate::auth::CertStore::new(&cfg.client_certs),
+            signers,
             balancers,
             cfg,
         };

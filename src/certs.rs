@@ -522,6 +522,35 @@ async fn issue(
     Ok(key)
 }
 
+/// Checks client certificates against the roots in `ca_file`. Without
+/// `required`, a client may send none, and only `mtls` routes refuse it.
+pub fn client_verifier(
+    cfg: &crate::config::ClientAuthConfig,
+) -> io::Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
+    let pem = std::fs::read(&cfg.ca_file)
+        .map_err(|e| invalid(format!("cannot read {}: {e}", cfg.ca_file)))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        let cert = cert.map_err(|e| invalid(format!("{}: {e}", cfg.ca_file)))?;
+        roots
+            .add(cert)
+            .map_err(|e| invalid(format!("{}: {e}", cfg.ca_file)))?;
+    }
+    if roots.is_empty() {
+        return Err(invalid(format!("no certificate in {}", cfg.ca_file)));
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+    let builder = if cfg.required {
+        builder
+    } else {
+        builder.allow_unauthenticated()
+    };
+    builder.build().map_err(invalid)
+}
+
 /// The certificate source the config asks for.
 pub fn resolver_for(tls: &ServerTls) -> io::Result<Arc<CertResolver>> {
     match &tls.acme {

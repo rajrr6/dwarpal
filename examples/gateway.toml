@@ -92,3 +92,24 @@ name = "demo-merchant"
 key_sha256 = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"  # sha256("foo"), demo only
 routes = ["payments"]                                      # empty = all api_key routes
 rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route's limit
+
+# JWT bearer tokens from an identity provider, for routes with
+# auth = "jwt" (add `auth = "jwt"` to a [[route]]).
+# [[jwt_issuer]]
+# name = "auth0"
+# issuer = "https://example.auth0.com/"
+# audience = ["https://api.example.com"]
+# jwks_url = "https://example.auth0.com/.well-known/jwks.json"
+
+# Mutual TLS: clients with a certificate from this CA, each pinned by its
+# SHA-256, for routes with auth = "mtls". Needs [server.tls].
+# [server.tls.client_auth]
+# ca_file = "/etc/dwarpal/clients-ca.pem"
+#
+# [[client_cert]]
+# name = "partner-bank"
+# cert_sha256 = "<sha256 of the client's certificate>"
+# routes = ["payments"]
+
+# Signed requests to an upstream: add to its [[upstream]]
+# sign_secret_file = "/etc/dwarpal/payments-hmac"

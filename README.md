@@ -47,6 +47,19 @@ controls and payments-grade security built in rather than bolted on.
   constant time. Keys can be limited to some routes. The client's key is
   removed before the request reaches your service, which gets the consumer's
   name in a header instead (a client-sent copy of that header is dropped).
+- **JWT bearer tokens** (`auth = "jwt"`): checked against your identity
+  provider's keys (a JWKS URL refreshed in the background, a JWKS file, or
+  a shared secret). RS, PS, ES, EdDSA and HS algorithms; the key decides
+  the algorithm, never the token. `exp`, `nbf`, `iss` and `aud` are
+  checked, and `sub` becomes the consumer.
+- **Mutual TLS** (`auth = "mtls"`): clients present a certificate from your
+  CA, and each known client is pinned by its certificate's SHA-256, with
+  its own routes and limits. Both engines, over HTTP/1.1, HTTP/2 and
+  HTTP/3.
+- **Signed upstream requests** (`sign_secret_file`): every request to that
+  upstream carries `x-dwarpal-signature`, an HMAC over the request line,
+  host, request id and consumer, so the service can refuse anything that
+  did not come through the gateway. See [Signed requests](#signed-requests).
 - **Rate limiting** with token buckets, per route and per consumer (or per
   client IP on public routes). Standard `RateLimit-Limit`,
   `RateLimit-Remaining` and `Retry-After` headers.
@@ -192,17 +205,48 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[tracing]` | `endpoint` | OTLP/HTTP traces URL of a collector, for example `http://127.0.0.1:4318/v1/traces` (optional) |
 | | `service_name`, `sample_ratio` | `service.name` on every span (default `dwarpal`), and the share of new traces to record, 0 to 1 (default `1`; a caller's `traceparent` decides for its own trace) |
 | | `headers` | extra headers to the collector, such as an API key |
+| `[server.tls.client_auth]` | `ca_file`, `required` | ask HTTPS clients for a certificate signed by these CAs; `required = true` refuses the handshake without one (default `false`: only `mtls` routes need one) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
+| | `sign_secret_file` | sign every request to this upstream with the secret in this file (32 bytes or more) |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | TCP check interval, `0` turns it off (default `5`) |
 | `[[route]]` | `name`, `path_prefix`, `upstream` | what to match and where it goes |
 | | `host`, `methods` | optional extra match rules |
 | | `strip_prefix` | remove `path_prefix` before forwarding |
-| | `auth` | `"none"` (default) or `"api_key"` |
+| | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
+| | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }` |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
 | | `routes` | routes this key may call (empty = all) |
 | | `rate_limit` | replaces the route's limit for this consumer |
+| `[[jwt_issuer]]` | `name`, `issuer`, `audience` | an identity provider: the `iss` its tokens carry, and the `aud` values accepted (optional) |
+| | `jwks_url`, `jwks_file`, `hmac_secret_file` | where its keys come from: exactly one |
+| | `routes`, `rate_limit`, `leeway_secs` | routes its subjects may call (empty = all `jwt` routes), a limit per subject, and allowed clock difference (default `60`) |
+| `[[client_cert]]` | `name`, `cert_sha256` | a client known by its certificate's SHA-256 (`openssl x509 -in client.pem -outform der \| sha256sum`) |
+| | `routes`, `rate_limit` | as for `[[api_key]]` |
+
+## Signed requests
+
+With `sign_secret_file` on an upstream, the gateway adds
+`x-dwarpal-signature: t=<unix seconds>,v1=<hex>` to every request it sends
+there (and drops any copy a client sent). The hex is HMAC-SHA256, keyed with
+the secret, over these seven lines joined by `\n`: `v1`, the time, the
+method, the request target as sent (path and query, after `strip_prefix`),
+the `host` header, `x-request-id`, and the consumer (empty when there is
+none). The body is not covered. In Python:
+
+```python
+import hashlib, hmac, time
+
+def from_gateway(secret: bytes, sig: str, method, target, host, request_id, consumer=""):
+    fields = dict(part.split("=", 1) for part in sig.split(","))
+    t = int(fields["t"])
+    if abs(time.time() - t) > 300:
+        return False
+    msg = "\n".join(["v1", str(t), method, target, host, request_id, consumer])
+    want = hmac.new(secret, msg.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, fields["v1"])
+```
 
 ## Gateway responses
 
@@ -214,8 +258,8 @@ a `message` and the `request_id`:
 | 400 | `bad_request` | path not in plain form (`..`, `//`, `;`, `%2F`, …) |
 | 404 | `no_route` | no route matches |
 | 405 | `method_not_allowed` | path matches, method doesn't |
-| 401 | `unauthorized` | key missing or wrong |
-| 403 | `forbidden` | key valid but not allowed on this route |
+| 401 | `unauthorized` | key, token or client certificate missing or wrong (for tokens, with `WWW-Authenticate: Bearer error="invalid_token"`) |
+| 403 | `forbidden` | key, token or certificate valid but not allowed on this route |
 | 429 | `rate_limited` | over the limit; see `Retry-After` |
 | 502/503 | | upstream unreachable or no healthy target |
 
