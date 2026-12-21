@@ -72,6 +72,9 @@ controls and payments-grade security built in rather than bolted on.
 
 ## Quick start
 
+To try it with Docker in a few minutes, with the dashboard, Prometheus and
+Jaeger, see [docs/QUICKSTART.md](docs/QUICKSTART.md). To build it yourself:
+
 ```sh
 cargo build --release
 ./target/release/dwarpal validate --config examples/gateway.toml
