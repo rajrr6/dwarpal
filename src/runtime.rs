@@ -377,10 +377,53 @@ pub struct HealthChecker {
     pub shared: Arc<Shared>,
 }
 
+/// Health of each `(upstream, target)` as last reported, so only changes
+/// are logged.
+#[derive(Default)]
+pub struct HealthLog {
+    known: HashMap<(String, String), bool>,
+}
+
+impl HealthLog {
+    /// Returns the targets whose health changed since the last call, as
+    /// `(upstream, target, healthy)`. A target seen for the first time is
+    /// reported only if it is down.
+    pub fn changes(&mut self, health: &[UpstreamHealth]) -> Vec<(String, String, bool)> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for u in health.iter().filter(|u| u.checks_enabled) {
+            for t in &u.targets {
+                let key = (u.upstream.clone(), t.address.clone());
+                let before = self.known.insert(key.clone(), t.healthy);
+                if before.map_or(!t.healthy, |b| b != t.healthy) {
+                    out.push((key.0.clone(), key.1.clone(), t.healthy));
+                }
+                seen.insert(key);
+            }
+        }
+        self.known.retain(|k, _| seen.contains(k));
+        out
+    }
+}
+
+/// One JSON line on stdout, beside the access log.
+fn log_health_change(upstream: &str, target: &str, healthy: bool) {
+    use std::io::Write;
+    let line = serde_json::json!({
+        "ts": crate::access_log::now_rfc3339(),
+        "kind": "upstream_health",
+        "upstream": upstream,
+        "target": target,
+        "healthy": healthy,
+    });
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
+}
+
 #[async_trait]
 impl BackgroundService for HealthChecker {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         let mut last: HashMap<String, Instant> = HashMap::new();
+        let mut health_log = HealthLog::default();
         loop {
             let rt = self.shared.current();
             let now = Instant::now();
@@ -395,6 +438,9 @@ impl BackgroundService for HealthChecker {
                     lb.backends().run_health_check(true).await;
                     last.insert(u.name.clone(), Instant::now());
                 }
+            }
+            for (upstream, target, healthy) in health_log.changes(&rt.health()) {
+                log_health_change(&upstream, &target, healthy);
             }
             tokio::select! {
                 _ = shutdown.changed() => return,
@@ -575,6 +621,40 @@ upstream = "u"
 
         let (_, fresh) = Runtime::build_reusing(after.cfg.clone(), Some(&after)).unwrap();
         assert!(fresh.is_empty(), "nothing changed, nothing to check");
+    }
+
+    #[test]
+    fn health_log_reports_only_changes() {
+        let h = |a: bool, b: bool| {
+            vec![UpstreamHealth {
+                upstream: "u".into(),
+                checks_enabled: true,
+                targets: vec![
+                    TargetHealth {
+                        address: "a".into(),
+                        healthy: a,
+                    },
+                    TargetHealth {
+                        address: "b".into(),
+                        healthy: b,
+                    },
+                ],
+            }]
+        };
+        let mut log = HealthLog::default();
+        // First sight: only the target that is down.
+        assert_eq!(
+            log.changes(&h(true, false)),
+            [("u".into(), "b".into(), false)]
+        );
+        assert!(log.changes(&h(true, false)).is_empty());
+        assert_eq!(
+            log.changes(&h(false, true)),
+            [
+                ("u".into(), "a".into(), false),
+                ("u".into(), "b".into(), true)
+            ]
+        );
     }
 
     #[tokio::test]

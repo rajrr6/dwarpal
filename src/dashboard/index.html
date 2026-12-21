@@ -59,7 +59,7 @@
     </tr></thead><tbody></tbody></table>
     <h3 id="route-form-title">Add or edit a route</h3>
     <form id="route-form" class="grid">
-      <label>Name<input name="name" required pattern="[A-Za-z0-9._-]{1,64}"></label>
+      <label>Name<input name="name" required pattern="[A-Za-z0-9._\-]{1,64}"></label>
       <label>Path prefix<input name="path_prefix" required placeholder="/api/orders"></label>
       <label>Host (optional)<input name="host" placeholder="api.example.com or *.example.com"></label>
       <label>Methods (comma separated, empty = any)<input name="methods" placeholder="GET, POST"></label>
@@ -79,7 +79,7 @@
     </tr></thead><tbody></tbody></table>
     <h3>Add or edit an upstream</h3>
     <form id="up-form" class="grid">
-      <label>Name<input name="name" required pattern="[A-Za-z0-9._-]{1,64}"></label>
+      <label>Name<input name="name" required pattern="[A-Za-z0-9._\-]{1,64}"></label>
       <label>Targets (host:port, comma separated)<input name="targets" required placeholder="10.0.0.5:8080, 10.0.0.6:8080"></label>
       <label>Health check interval, seconds (0 = off)<input name="interval" type="number" min="0" value="5"></label>
       <label>SNI (when TLS is on)<input name="sni"></label>
@@ -94,7 +94,7 @@
     <table id="t-key-list"><thead><tr><th>Name</th><th>Routes</th><th>Rate limit</th><th></th></tr></thead><tbody></tbody></table>
     <h3>Create a key</h3>
     <form id="key-form" class="grid">
-      <label>Name<input name="name" required pattern="[A-Za-z0-9._-]{1,64}"></label>
+      <label>Name<input name="name" required pattern="[A-Za-z0-9._\-]{1,64}"></label>
       <label>Routes (comma separated, empty = all key routes)<input name="routes"></label>
       <label>Requests per second (empty = route's limit)<input name="rps" type="number" step="any" min="0"></label>
       <label>Burst<input name="burst" type="number" min="1"></label>

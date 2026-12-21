@@ -26,7 +26,9 @@ controls and payments-grade security built in rather than bolted on.
   `RateLimit-Remaining` and `Retry-After` headers.
 - **Structured access logs**, one JSON line per request, with a request id that
   is passed to the upstream and returned to the client. Query strings, keys and
-  bodies are never logged.
+  bodies are never logged. Gateway errors, including failed upstreams, are
+  JSON with the request id. A target going down or recovering is logged as one
+  `upstream_health` JSON line.
 - **Config validation** that fails fast at startup with a clear message.
 - **Admin dashboard and API** on a separate listener, behind an admin token:
   live traffic and per-route counts, upstream health, and adding or editing
@@ -129,6 +131,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `health_path` | path the gateway answers itself (default `/__dwarpal/health`) |
 | | `api_key_header` | header that carries the key (default `x-api-key`) |
 | | `consumer_header` | header set for the upstream (default `x-consumer-name`) |
+| | `grace_period_secs` | after SIGTERM, seconds to keep accepting connections while a load balancer drains (default `0`) |
+| | `shutdown_timeout_secs` | then, seconds in-flight requests get to finish (default `5`) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback |
 | | `allow_remote` | allow a non-loopback admin address (default `false`) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |

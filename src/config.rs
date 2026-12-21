@@ -43,7 +43,22 @@ pub struct ServerConfig {
     /// consumer's name. Any copy sent by the client is removed first.
     #[serde(default = "default_consumer_header")]
     pub consumer_header: String,
+    /// After SIGTERM, seconds to keep accepting new connections so a load
+    /// balancer in front can stop sending traffic. Default 0.
+    #[serde(default)]
+    pub grace_period_secs: u64,
+    /// After the grace period, seconds in-flight requests get to finish
+    /// before the process exits. Default 5.
+    #[serde(default = "default_shutdown_timeout")]
+    pub shutdown_timeout_secs: u64,
 }
+
+fn default_shutdown_timeout() -> u64 {
+    5
+}
+
+/// Longest shutdown wait allowed for either setting.
+pub const MAX_SHUTDOWN_SECS: u64 = 3600;
 
 fn default_health_path() -> String {
     "/__dwarpal/health".to_string()
@@ -218,6 +233,13 @@ impl Config {
             if !is_sha256_hex(&a.token_sha256) {
                 return err("admin.token_sha256 must be 64 hex characters");
             }
+        }
+        if self.server.grace_period_secs > MAX_SHUTDOWN_SECS
+            || self.server.shutdown_timeout_secs > MAX_SHUTDOWN_SECS
+        {
+            return err(format!(
+                "server.grace_period_secs and server.shutdown_timeout_secs must be at most {MAX_SHUTDOWN_SECS}"
+            ));
         }
         if !self.server.health_path.starts_with('/') {
             return err("server.health_path must start with '/'");
@@ -443,6 +465,22 @@ key_sha256 = "{HASH}"
         assert!(Config::from_toml(&t).unwrap_err().0.contains("host:port"));
         let t = base().replace("burst = 10", "burst = 0");
         assert!(Config::from_toml(&t).unwrap_err().0.contains("burst"));
+    }
+
+    #[test]
+    fn shutdown_settings_have_short_defaults() {
+        let cfg = Config::from_toml(&base()).unwrap();
+        assert_eq!(cfg.server.grace_period_secs, 0);
+        assert_eq!(cfg.server.shutdown_timeout_secs, 5);
+        let t = base().replace(
+            "[server]\n",
+            "[server]\ngrace_period_secs = 3\nshutdown_timeout_secs = 20\n",
+        );
+        let cfg = Config::from_toml(&t).unwrap();
+        assert_eq!(cfg.server.grace_period_secs, 3);
+        assert_eq!(cfg.server.shutdown_timeout_secs, 20);
+        let t = base().replace("[server]\n", "[server]\ngrace_period_secs = 99999\n");
+        assert!(Config::from_toml(&t).unwrap_err().0.contains("at most"));
     }
 
     #[test]

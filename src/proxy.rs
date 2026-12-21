@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::*;
-use pingora::proxy::{ProxyHttp, Session};
+use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -321,12 +321,56 @@ impl ProxyHttp for Gateway {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        // The gateway speaks HTTP/1.1 to clients whatever an upstream speaks:
+        // an HTTP/1.0 backend's version is not passed on. Body framing is
+        // unchanged (a body without a length still ends at connection close).
+        if upstream_response.version == pingora::http::Version::HTTP_10 {
+            upstream_response.set_version(pingora::http::Version::HTTP_11);
+        }
         upstream_response.insert_header("x-request-id", ctx.request_id.as_str())?;
         if let Some(d) = ctx.rate {
             upstream_response.insert_header("ratelimit-limit", d.limit.to_string())?;
             upstream_response.insert_header("ratelimit-remaining", d.remaining.to_string())?;
         }
         Ok(())
+    }
+
+    /// Answers a failed proxy attempt with the same JSON error body as every
+    /// other gateway error, instead of Pingora's empty default page.
+    async fn fail_to_proxy(&self, session: &mut Session, e: &Error, ctx: &mut Ctx) -> FailToProxy {
+        let code = match e.etype() {
+            HTTPStatus(code) => *code,
+            _ => match e.esource() {
+                ErrorSource::Upstream => 502,
+                ErrorSource::Downstream => match e.etype() {
+                    // The client is gone; there is no one to answer.
+                    WriteError | ReadError | ConnectionClosed => 0,
+                    _ => 400,
+                },
+                ErrorSource::Internal | ErrorSource::Unset => 500,
+            },
+        };
+        // Once a response has started, it can only be cut off, not replaced.
+        if code > 0 && session.response_written().is_none() {
+            let (outcome, message) = match code {
+                503 if ctx.outcome == "no_healthy_upstream" => {
+                    ("no_healthy_upstream", "no healthy upstream target")
+                }
+                400 => ("bad_request", "the request could not be read"),
+                500 => ("internal_error", "the gateway failed to handle the request"),
+                _ => ("upstream_error", "the upstream service failed to answer"),
+            };
+            if let Err(we) = self
+                .respond_json(session, ctx, code, outcome, message, &[])
+                .await
+            {
+                log::warn!("could not send the error response: {we}");
+            }
+        }
+        FailToProxy {
+            error_code: code,
+            can_reuse_downstream: false,
+        }
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
