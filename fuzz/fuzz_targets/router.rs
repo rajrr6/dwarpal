@@ -27,7 +27,11 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
 
 /// The prefix as the router keeps it: without a trailing `/`.
 fn trimmed(p: &str) -> &str {
-    if p.len() > 1 { p.trim_end_matches('/') } else { p }
+    if p.len() > 1 {
+        p.trim_end_matches('/')
+    } else {
+        p
+    }
 }
 
 /// Does `prefix` match `path` on whole segments, ignoring ASCII case?
@@ -83,7 +87,11 @@ fuzz_target!(|input: (Vec<String>, String)| {
         .take(6)
         .filter(|p| p.starts_with('/') && path_problem(p).is_none())
         .collect();
-    let routes: Vec<RouteConfig> = prefixes.iter().enumerate().map(|(i, p)| route(i, p)).collect();
+    let routes: Vec<RouteConfig> = prefixes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| route(i, p))
+        .collect();
     let router = Router::new(&routes);
     let found = router.find("", "GET", &path);
 

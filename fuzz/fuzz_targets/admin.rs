@@ -68,11 +68,8 @@ fuzz_target!(|input: (u8, String, Vec<u8>)| {
     if needs_dns(&body) {
         return;
     }
-    let cfg = Config::from_toml(&CONFIG.replace(
-        "TOKEN_HASH",
-        &dwarpal::auth::hash_key_hex(TOKEN),
-    ))
-    .unwrap();
+    let cfg = Config::from_toml(&CONFIG.replace("TOKEN_HASH", &dwarpal::auth::hash_key_hex(TOKEN)))
+        .unwrap();
     let shared = Arc::new(Shared::new(Runtime::build(cfg).unwrap(), None));
     let app = AdminApp::new(Arc::clone(&shared));
     let rt = tokio::runtime::Builder::new_current_thread()
