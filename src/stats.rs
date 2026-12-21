@@ -126,6 +126,25 @@ fn ser_opt_ts<S: serde::Serializer>(ms: &Option<u64>, s: S) -> Result<S::Ok, S::
     }
 }
 
+/// How many sets of per-consumer counters there are. Each thread that
+/// records requests uses one of them, so worker threads don't share the
+/// counters' cache lines or their map's locks. Readers add them up.
+const CONSUMER_SHARDS: usize = 32;
+
+/// One thread's set of per-consumer counters, on cache lines of its own.
+#[repr(align(128))]
+#[derive(Default)]
+struct ConsumerShard(DashMap<String, ConsumerCounters>);
+
+/// The shard this thread records into, picked once per thread.
+fn my_shard() -> usize {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static SHARD: usize = (NEXT.fetch_add(1, Ordering::Relaxed) as usize) % CONSUMER_SHARDS;
+    }
+    SHARD.with(|s| *s)
+}
+
 #[derive(Default)]
 struct ConsumerCounters {
     requests: AtomicU64,
@@ -148,9 +167,9 @@ pub struct Stats {
     started: Instant,
     total: AtomicU64,
     routes: DashMap<String, Counters>,
-    /// Per API user, by key name. Only requests with a valid key count, so
-    /// this holds at most one entry per key.
-    consumers: DashMap<String, ConsumerCounters>,
+    /// Per API user, by key name, split by recording thread. Only requests
+    /// with a valid key count, so each shard holds at most one entry per key.
+    consumers: Box<[ConsumerShard]>,
     recent: Mutex<VecDeque<RecentRequest>>,
     /// The second the sample budget belongs to, and how much of it is used.
     sample_sec: AtomicU64,
@@ -169,7 +188,9 @@ impl Stats {
             started: Instant::now(),
             total: AtomicU64::new(0),
             routes: DashMap::new(),
-            consumers: DashMap::new(),
+            consumers: (0..CONSUMER_SHARDS)
+                .map(|_| ConsumerShard::default())
+                .collect(),
             recent: Mutex::new(VecDeque::with_capacity(RECENT_LIMIT)),
             sample_sec: AtomicU64::new(0),
             sample_used: AtomicU64::new(0),
@@ -226,9 +247,10 @@ impl Stats {
                 }
                 c.last_ms.fetch_max(r.ts_ms, Ordering::Relaxed);
             };
-            match self.consumers.get(name) {
+            let shard = &self.consumers[my_shard()].0;
+            match shard.get(name) {
                 Some(c) => count(&c),
-                None => count(&self.consumers.entry(name.to_string()).or_default()),
+                None => count(&shard.entry(name.to_string()).or_default()),
             }
         }
 
@@ -269,18 +291,20 @@ impl Stats {
 
     /// One API user's counts, all zero if they have made no request.
     pub fn consumer_usage(&self, name: &str) -> ConsumerUsage {
-        let Some(c) = self.consumers.get(name) else {
-            return ConsumerUsage::default();
-        };
-        let last = c.last_ms.load(Ordering::Relaxed);
-        ConsumerUsage {
-            requests: c.requests.load(Ordering::Relaxed),
-            status_2xx: c.status_2xx.load(Ordering::Relaxed),
-            status_4xx: c.status_4xx.load(Ordering::Relaxed),
-            status_5xx: c.status_5xx.load(Ordering::Relaxed),
-            rate_limited: c.rate_limited.load(Ordering::Relaxed),
-            last_request: (last > 0).then_some(last),
+        let mut u = ConsumerUsage::default();
+        let mut last = 0;
+        for shard in self.consumers.iter() {
+            if let Some(c) = shard.0.get(name) {
+                u.requests += c.requests.load(Ordering::Relaxed);
+                u.status_2xx += c.status_2xx.load(Ordering::Relaxed);
+                u.status_4xx += c.status_4xx.load(Ordering::Relaxed);
+                u.status_5xx += c.status_5xx.load(Ordering::Relaxed);
+                u.rate_limited += c.rate_limited.load(Ordering::Relaxed);
+                last = last.max(c.last_ms.load(Ordering::Relaxed));
+            }
         }
+        u.last_request = (last > 0).then_some(last);
+        u
     }
 
     /// One API user's requests from the recent list, newest first.
@@ -415,6 +439,29 @@ mod tests {
         assert_eq!(a.avg_ms, 2.0);
         assert!(snap.routes.iter().any(|r| r.route == NO_ROUTE));
         assert_eq!(snap.recent[0].status, 404, "newest first");
+    }
+
+    #[test]
+    fn counts_from_many_threads_add_up() {
+        let s = Stats::new();
+        std::thread::scope(|scope| {
+            for t in 0..8u64 {
+                let s = &s;
+                scope.spawn(move || {
+                    for i in 0..100 {
+                        s.record(Event {
+                            ts_ms: 1_000 + t * 100 + i,
+                            consumer: Some("alice"),
+                            by_key: true,
+                            ..req(Some("a"), 200, "proxied")
+                        });
+                    }
+                });
+            }
+        });
+        let u = s.consumer_usage("alice");
+        assert_eq!((u.requests, u.status_2xx), (800, 800));
+        assert_eq!(u.last_request, Some(1_000 + 7 * 100 + 99));
     }
 
     #[test]
