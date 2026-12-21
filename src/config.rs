@@ -83,7 +83,7 @@ pub struct ServerTls {
     pub listen: String,
     /// PEM file with the certificate chain, server certificate first.
     /// Checked every 10 seconds; a changed pair is used from the next
-    /// connection on (core engine). Leave out with `acme`.
+    /// connection on. Leave out with `acme`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert_file: String,
     /// PEM file with the private key (PKCS#8, PKCS#1 or SEC1).
@@ -96,8 +96,7 @@ pub struct ServerTls {
     /// `false`). Core engine only.
     #[serde(default)]
     pub http3: bool,
-    /// Get the certificate over ACME instead of from files. Core engine
-    /// only.
+    /// Get the certificate over ACME instead of from files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acme: Option<AcmeConfig>,
 }
@@ -255,11 +254,57 @@ pub struct AdminConfig {
     pub listen: String,
     /// Hex SHA-256 of the admin token. Make one with `dwarpal new-key`.
     pub token_sha256: String,
-    /// Allow a listen address other than loopback. The admin listener has
-    /// no TLS yet, so the token would cross the network in clear text: only
-    /// turn this on behind a trusted private network or a TLS proxy.
+    /// Allow a plain HTTP listen address other than loopback. Without
+    /// `tls` the token would cross the network in clear text: only turn
+    /// this on behind a trusted private network or a TLS proxy.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_remote: bool,
+    /// Serve the admin API and dashboard over HTTPS. With it, the listen
+    /// address need not be loopback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<ListenerTls>,
+}
+
+/// HTTPS for the admin or metrics listener.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerTls {
+    /// PEM certificate chain, reloaded when it changes. Leave out with
+    /// `server_certificate`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cert_file: String,
+    /// PEM private key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_file: String,
+    /// Use the certificate of `[server.tls]` (its files or its ACME
+    /// certificate) instead of files of its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub server_certificate: bool,
+}
+
+fn validate_listener_tls(
+    section: &str,
+    t: &ListenerTls,
+    server_tls: bool,
+) -> Result<(), ConfigError> {
+    let files = !t.cert_file.is_empty() || !t.key_file.is_empty();
+    if t.server_certificate {
+        if files {
+            return err(format!(
+                "{section}.tls takes cert_file and key_file or server_certificate, not both"
+            ));
+        }
+        if !server_tls {
+            return err(format!(
+                "{section}.tls.server_certificate needs a [server.tls] section"
+            ));
+        }
+    } else if t.cert_file.is_empty() || t.key_file.is_empty() {
+        return err(format!(
+            "{section}.tls needs cert_file and key_file, or server_certificate = true"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -272,6 +317,10 @@ pub struct MetricsConfig {
     /// token, so anyone who can reach it can read route names and traffic.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_remote: bool,
+    /// Serve metrics over HTTPS. It adds no token, so a non-loopback
+    /// address still needs `allow_remote`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<ListenerTls>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -336,10 +385,7 @@ fn validate_tracing(t: &TracingConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_acme(a: &AcmeConfig, engine: Engine) -> Result<(), ConfigError> {
-    if engine == Engine::Pingora {
-        return err("server.tls.acme needs the core engine");
-    }
+fn validate_acme(a: &AcmeConfig) -> Result<(), ConfigError> {
     if a.domains.is_empty() {
         return err("server.tls.acme.domains needs at least one name");
     }
@@ -441,15 +487,19 @@ impl Config {
                 Ok(addr) if Some(addr) == self.server.listen.parse::<SocketAddr>().ok() => {
                     return err("admin.listen must differ from server.listen");
                 }
-                Ok(addr) if !addr.ip().is_loopback() && !a.allow_remote => {
+                Ok(addr) if !addr.ip().is_loopback() && !a.allow_remote && a.tls.is_none() => {
                     return err(format!(
-                        "admin.listen '{}' is not a loopback address; the admin API has no \
-                         TLS yet, so keep it on 127.0.0.1 or ::1, or set \
+                        "admin.listen '{}' is not a loopback address; without [admin.tls] \
+                         the token would cross the network in clear text, so add an \
+                         [admin.tls] section, keep it on 127.0.0.1 or ::1, or set \
                          admin.allow_remote = true to accept the risk",
                         a.listen
                     ));
                 }
                 Ok(_) => {}
+            }
+            if let Some(t) = &a.tls {
+                validate_listener_tls("admin", t, self.server.tls.is_some())?;
             }
             if !is_sha256_hex(&a.token_sha256) {
                 return err("admin.token_sha256 must be 64 hex characters");
@@ -484,6 +534,9 @@ impl Config {
                 }
                 Ok(_) => {}
             }
+            if let Some(t) = &m.tls {
+                validate_listener_tls("metrics", t, self.server.tls.is_some())?;
+            }
         }
         if let Some(t) = &self.server.tls {
             match t.listen.parse::<SocketAddr>() {
@@ -509,7 +562,7 @@ impl Config {
                 Some(_) if !t.cert_file.is_empty() || !t.key_file.is_empty() => {
                     return err("server.tls takes cert_file and key_file or acme, not both");
                 }
-                Some(a) => validate_acme(a, self.server.engine)?,
+                Some(a) => validate_acme(a)?,
             }
             if t.http3 && self.server.engine == Engine::Pingora {
                 return err("server.tls.http3 needs the core engine");
@@ -795,6 +848,48 @@ key_sha256 = "{HASH}"
     }
 
     #[test]
+    fn checks_admin_and_metrics_tls() {
+        let hash = "a".repeat(64);
+        let cfg = |server_tls: bool, admin: &str, metrics: &str| {
+            let tls = if server_tls {
+                "[server.tls]\nlisten = \"127.0.0.1:8443\"\ncert_file = \"c\"\nkey_file = \"k\"\n"
+            } else {
+                ""
+            };
+            Config::from_toml(&format!(
+                "[server]\nlisten = \"127.0.0.1:8080\"\n{tls}\n[admin]\n{admin}\ntoken_sha256 = \"{hash}\"\n\n[metrics]\n{metrics}\n"
+            ))
+        };
+        let admin_files =
+            "listen = \"0.0.0.0:9901\"\ntls = { cert_file = \"c\", key_file = \"k\" }";
+        let metrics_plain = "listen = \"127.0.0.1:9464\"";
+        // HTTPS lets the admin listener leave loopback.
+        assert!(cfg(false, admin_files, metrics_plain).is_ok());
+        assert!(cfg(false, "listen = \"0.0.0.0:9901\"", metrics_plain).is_err());
+        // The server's certificate needs a server certificate.
+        let shared = "listen = \"0.0.0.0:9901\"\ntls = { server_certificate = true }";
+        assert!(cfg(true, shared, metrics_plain).is_ok());
+        assert!(
+            cfg(false, shared, metrics_plain)
+                .unwrap_err()
+                .0
+                .contains("[server.tls]")
+        );
+        for bad in [
+            "listen = \"0.0.0.0:9901\"\ntls = { cert_file = \"c\" }",
+            "listen = \"0.0.0.0:9901\"\ntls = { cert_file = \"c\", key_file = \"k\", server_certificate = true }",
+        ] {
+            assert!(cfg(true, bad, metrics_plain).is_err(), "{bad}");
+        }
+        // HTTPS adds no token to metrics, so it stays on loopback.
+        let metrics_tls =
+            "listen = \"0.0.0.0:9464\"\ntls = { cert_file = \"c\", key_file = \"k\" }";
+        assert!(cfg(false, "listen = \"127.0.0.1:9901\"", metrics_tls).is_err());
+        let metrics_ok = "listen = \"0.0.0.0:9464\"\nallow_remote = true\ntls = { cert_file = \"c\", key_file = \"k\" }";
+        assert!(cfg(false, "listen = \"127.0.0.1:9901\"", metrics_ok).is_ok());
+    }
+
+    #[test]
     fn checks_tracing_settings() {
         let base = r#"
 [server]
@@ -865,19 +960,14 @@ listen = "127.0.0.1:8080"
             let e = Config::from_toml(&with(acme)).unwrap_err();
             assert!(e.0.contains(want), "{want}: {e}");
         }
-        // Files and ACME together, and ACME on the Pingora engine, are refused.
+        // Files and ACME together are refused; both engines take ACME.
         let both = with(good).replace(
             "listen = \"127.0.0.1:8443\"\n",
             "listen = \"127.0.0.1:8443\"\ncert_file = \"c\"\nkey_file = \"k\"\n",
         );
         assert!(Config::from_toml(&both).unwrap_err().0.contains("not both"));
         let pingora = with(good).replace("[server.tls]", "engine = \"pingora\"\n\n[server.tls]");
-        assert!(
-            Config::from_toml(&pingora)
-                .unwrap_err()
-                .0
-                .contains("core engine")
-        );
+        assert!(Config::from_toml(&pingora).is_ok());
         // Neither is refused too.
         let neither = with(good).replace("[server.tls.acme]", "[unused]");
         assert!(Config::from_toml(&neither).is_err());

@@ -191,6 +191,19 @@ impl ProxyHttp for Gateway {
             session.write_response_body(Some(body), true).await?;
             return Ok(true);
         }
+        if let Some(answer) = crate::certs::challenge_answer(path) {
+            // The certificate authority checking that this gateway serves
+            // the domain (ACME HTTP-01).
+            ctx.outcome = "acme_challenge";
+            let body = Bytes::from(answer);
+            let mut h = ResponseHeader::build(200, Some(3))?;
+            h.insert_header("content-type", "text/plain")?;
+            h.insert_header("content-length", body.len().to_string())?;
+            h.insert_header("x-request-id", ctx.request_id.as_str())?;
+            session.write_response_header(Box::new(h), false).await?;
+            session.write_response_body(Some(body), true).await?;
+            return Ok(true);
+        }
 
         let index = match found {
             RouteMatch::Found(i) => i,

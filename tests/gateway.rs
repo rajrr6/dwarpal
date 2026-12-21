@@ -188,7 +188,19 @@ key_sha256 = "{hash}"
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         let up = |p: u16, path: &str| request(p, "GET", path, &[]).is_ok_and(|r| r.status == 200);
-        if up(port, "/__dwarpal/health") && up(admin, "/") && up(metrics, "/metrics") {
+        // A listener on HTTPS answers no plain request; its port is enough.
+        let open = |p: u16| TcpStream::connect(("127.0.0.1", p)).is_ok();
+        let admin_up = if extra.contains("[admin.tls]") {
+            open(admin)
+        } else {
+            up(admin, "/")
+        };
+        let metrics_up = if extra.contains("[metrics.tls]") {
+            open(metrics)
+        } else {
+            up(metrics, "/metrics")
+        };
+        if up(port, "/__dwarpal/health") && admin_up && metrics_up {
             return gw;
         }
         thread::sleep(Duration::from_millis(100));
@@ -1943,4 +1955,49 @@ fn opentelemetry_tracing(engine: &str) {
         assert!(Instant::now() < deadline, "missing {want}\n{}", m.body);
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn admin_and_metrics_over_https_core() {
+    admin_and_metrics_over_https("core");
+}
+
+#[test]
+fn admin_and_metrics_over_https_pingora() {
+    admin_and_metrics_over_https("pingora");
+}
+
+fn admin_and_metrics_over_https(engine: &str) {
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+    // Admin shares the proxy's certificate; metrics has files of its own.
+    let extra = format!(
+        "[admin.tls]\nserver_certificate = true\n\n[metrics.tls]\ncert_file = \"{data}/server.pem\"\nkey_file = \"{data}/server.key\"\n"
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let text = https_request(
+            gw.admin,
+            format!(
+                "GET /api/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ADMIN_TOKEN}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        if text.starts_with("HTTP/1.1 200") || Instant::now() > deadline {
+            break text;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    assert!(status.contains("\"version\""), "{status}");
+    let metrics = https_request(
+        gw.metrics,
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
+    assert!(metrics.contains("dwarpal_build_info"), "{metrics}");
+    // Plain HTTP gets no answer from either.
+    let plain = |p: u16, path: &str| request(p, "GET", path, &[]).is_ok_and(|r| r.status == 200);
+    assert!(!plain(gw.admin, "/api/status"));
+    assert!(!plain(gw.metrics, "/metrics"));
 }
