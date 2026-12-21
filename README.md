@@ -32,6 +32,10 @@ controls and payments-grade security built in rather than bolted on.
 - **Rate limiting** with token buckets, per route and per consumer (or per
   client IP on public routes). Standard `RateLimit-Limit`,
   `RateLimit-Remaining` and `Retry-After` headers.
+- **Prometheus metrics** on their own listener (`[metrics]`): requests by
+  route and status class, a latency histogram per route, rate-limit, auth
+  and upstream failures, requests in flight, and each upstream target's
+  health.
 - **Structured access logs**, one JSON line per request, with a request id that
   is passed to the upstream and returned to the client. Query strings, keys and
   bodies are never logged. Gateway errors, including failed upstreams, are
@@ -149,6 +153,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback |
 | | `allow_remote` | allow a non-loopback admin address (default `false`) |
+| `[metrics]` | `listen` | address for `GET /metrics` in Prometheus's text format (optional, no token); must be loopback |
+| | `allow_remote` | allow a non-loopback metrics address, for a private network (default `false`) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | TCP check interval, `0` turns it off (default `5`) |

@@ -17,6 +17,9 @@ pub struct Config {
     /// Admin API and dashboard. Off when this section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<AdminConfig>,
+    /// Prometheus metrics endpoint. Off when this section is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<MetricsConfig>,
     #[serde(default, rename = "upstream")]
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default, rename = "route")]
@@ -212,6 +215,18 @@ pub struct AdminConfig {
     pub allow_remote: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// Address for `GET /metrics` in Prometheus's text format, for example
+    /// `127.0.0.1:9464`. Read at start only.
+    pub listen: String,
+    /// Allow a listen address other than loopback. The endpoint needs no
+    /// token, so anyone who can reach it can read route names and traffic.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_remote: bool,
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -281,6 +296,33 @@ impl Config {
             }
             if !is_sha256_hex(&a.token_sha256) {
                 return err("admin.token_sha256 must be 64 hex characters");
+            }
+        }
+        if let Some(m) = &self.metrics {
+            let taken = |addr: SocketAddr| {
+                [
+                    Some(self.server.listen.as_str()),
+                    self.admin.as_ref().map(|a| a.listen.as_str()),
+                ]
+                .into_iter()
+                .chain([self.server.tls.as_ref().map(|t| t.listen.as_str())])
+                .flatten()
+                .any(|l| l.parse::<SocketAddr>().ok() == Some(addr))
+            };
+            match m.listen.parse::<SocketAddr>() {
+                Err(_) => return err(format!("metrics.listen '{}' is not ip:port", m.listen)),
+                Ok(addr) if taken(addr) => {
+                    return err("metrics.listen must differ from the other listen addresses");
+                }
+                Ok(addr) if !addr.ip().is_loopback() && !m.allow_remote => {
+                    return err(format!(
+                        "metrics.listen '{}' is not a loopback address; the metrics endpoint \
+                         needs no token, so keep it on 127.0.0.1 or ::1, or set \
+                         metrics.allow_remote = true for a private network",
+                        m.listen
+                    ));
+                }
+                Ok(_) => {}
             }
         }
         if let Some(t) = &self.server.tls {

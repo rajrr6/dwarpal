@@ -108,6 +108,15 @@ longer matches, so hand edits are never overwritten; reloading takes them in
 and clears the refusal. A save keeps the file's permissions and writes
 through a symlink.
 
+### Metrics
+
+`[metrics]` opens a listener that answers `GET /metrics` in Prometheus's
+text format, with no token, so it is loopback-only unless
+`allow_remote = true`. Every series is read from the counters the admin
+dashboard already keeps (`src/stats.rs`); the one cost per request is a
+latency histogram bucket. Requests in flight come from the core engine's
+own count; the Pingora engine has none to report.
+
 ### Admin
 
 The admin service is a separate Pingora HTTP service on its own address.

@@ -16,6 +16,11 @@ listen = "0.0.0.0:8080"
 # listen = "127.0.0.1:9901"
 # token_sha256 = "<sha256 from dwarpal new-key>"
 
+# Prometheus metrics at GET /metrics: off unless this section is present.
+# There is no token, so keep it on loopback unless `allow_remote = true`.
+# [metrics]
+# listen = "127.0.0.1:9464"
+
 [[upstream]]
 name = "users"
 targets = ["127.0.0.1:3001", "127.0.0.1:3002"]   # round robin

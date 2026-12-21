@@ -119,6 +119,7 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     let grace_period = cfg.server.grace_period_secs;
     let tls = cfg.server.tls.clone();
     let admin_listen = cfg.admin.as_ref().map(|a| a.listen.clone());
+    let metrics_listen = cfg.metrics.as_ref().map(|m| m.listen.clone());
 
     let mut server = match Server::new(None) {
         Ok(s) => s,
@@ -230,6 +231,25 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         admin.threads = Some(1);
         server.add_service(admin);
         eprintln!("dwarpal admin dashboard on http://{admin_listen}/");
+    }
+
+    if let Some(metrics_listen) = &metrics_listen {
+        let (name, in_flight): (&'static str, Option<fn() -> u64>) = match engine {
+            Engine::Core => ("core", Some(fastcore::in_flight)),
+            Engine::Pingora => ("pingora", None),
+        };
+        let mut metrics = Service::new(
+            "metrics".to_string(),
+            HttpServer::new_app(dwarpal::metrics::MetricsApp::new(
+                Arc::clone(&shared),
+                name,
+                in_flight,
+            )),
+        );
+        metrics.add_tcp(metrics_listen);
+        metrics.threads = Some(1);
+        server.add_service(metrics);
+        eprintln!("dwarpal metrics on http://{metrics_listen}/metrics");
     }
 
     let engine_name = match engine {
