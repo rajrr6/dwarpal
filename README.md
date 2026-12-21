@@ -17,6 +17,9 @@ controls and payments-grade security built in rather than bolted on.
 
 - **Routing** by path prefix (whole segments), host (exact or `*.wildcard`) and
   method. Longest, most specific match wins. Optional prefix stripping.
+  Prefixes match whatever the letter case, and a path an upstream could read
+  differently (`..`, `//`, `;`, `%2F`, needless `%` escapes) is refused with
+  400, so a route's key check can't be stepped around.
 - **Load balancing** round robin across targets, with **TCP health checks**.
 - **HTTPS, HTTP/2 and HTTP/3 for clients** on a second listener, with your
   certificate and key (`[server.tls]`). HTTP/2 works on both engines,
@@ -188,6 +191,7 @@ a `message` and the `request_id`:
 
 | Status | `error` | When |
 |---|---|---|
+| 400 | `bad_request` | path not in plain form (`..`, `//`, `;`, `%2F`, …) |
 | 404 | `no_route` | no route matches |
 | 405 | `method_not_allowed` | path matches, method doesn't |
 | 401 | `unauthorized` | key missing or wrong |

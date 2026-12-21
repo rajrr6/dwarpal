@@ -172,6 +172,12 @@ impl ProxyHttp for Gateway {
         }
 
         let path = req.uri.path();
+        // Route only on a path the upstream cannot read another way.
+        if let Some(problem) = router::path_problem(path) {
+            return self
+                .respond_json(session, ctx, 400, "bad_request", problem, &[])
+                .await;
+        }
         let is_health = path == rt.cfg.server.health_path;
         let found = rt.router.find(request_host(req), req.method.as_str(), path);
         if is_health {

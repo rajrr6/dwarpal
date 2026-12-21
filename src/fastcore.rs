@@ -1168,6 +1168,17 @@ fn prepare<'r>(
     // been read, so the connection stays open only without one.
     let can_reuse = keepalive && framing == Framing::None;
 
+    // Route only on a path the upstream cannot read another way.
+    if let Some(message) = router::path_problem(path) {
+        return Plan::Answer(Answer::Error {
+            status: 400,
+            error: "bad_request",
+            message,
+            extra: Vec::new(),
+            reuse: can_reuse,
+        });
+    }
+
     if path == rt.cfg.server.health_path {
         return Plan::Answer(Answer::Health { reuse: can_reuse });
     }

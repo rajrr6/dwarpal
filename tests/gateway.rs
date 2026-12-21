@@ -732,6 +732,56 @@ fn add_body_route(gw: &Gateway, delay: Duration) -> Arc<AtomicUsize> {
 }
 
 #[test]
+fn core_routes_only_canonical_paths() {
+    routes_only_canonical_paths("core");
+}
+
+#[test]
+fn pingora_routes_only_canonical_paths() {
+    routes_only_canonical_paths("pingora");
+}
+
+/// A path an upstream could decode, clean up or case-fold into a protected
+/// route must not slip past that route's auth.
+fn routes_only_canonical_paths(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    let get = |path: &str| {
+        raw(
+            gw.port,
+            format!("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+    };
+
+    // `orders` needs a key whatever the case of its path.
+    for path in ["/orders/1", "/ORDERS/1", "/Orders/1"] {
+        let text = get(path);
+        assert!(text.starts_with("HTTP/1.1 401"), "{path}: {text}");
+    }
+
+    // Paths that could be read two ways are refused before routing.
+    for path in [
+        "/%6Frders/1",
+        "/orders%2F1",
+        "/public/../orders/1",
+        "/./orders/1",
+        "//orders/1",
+        "/orders;x/1",
+        "/public/%2e%2e/orders/1",
+    ] {
+        let text = get(path);
+        assert!(text.starts_with("HTTP/1.1 400"), "{path}: {text}");
+        assert!(text.contains("\"error\":\"bad_request\""), "{path}: {text}");
+    }
+
+    // Ordinary paths, including encoded characters that are not
+    // letters, digits or separators, still work.
+    for path in ["/public/a%20b", "/public/caf%C3%A9", "/public/"] {
+        let text = get(path);
+        assert!(text.starts_with("HTTP/1.1 200"), "{path}: {text}");
+    }
+}
+
+#[test]
 fn core_rejects_request_smuggling_shapes() {
     rejects_request_smuggling_shapes("core");
 }
