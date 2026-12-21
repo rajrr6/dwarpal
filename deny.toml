@@ -22,6 +22,9 @@ allow = [
     "Unicode-3.0",
     "Unlicense",
     "BSL-1.0",
+    # Mozilla's list of trusted root certificates (webpki-root-certs, used
+    # by the ACME client's HTTPS). A permissive data license.
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]

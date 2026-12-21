@@ -290,36 +290,12 @@ fn bind_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     Ok(socket.into())
 }
 
-type CertAndKey = (
-    Vec<rustls::pki_types::CertificateDer<'static>>,
-    rustls::pki_types::PrivateKeyDer<'static>,
-);
-
-fn load_cert_and_key(cert_file: &str, key_file: &str) -> io::Result<CertAndKey> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_file)
-        .and_then(|i| i.collect::<Result<_, _>>())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{cert_file}: {e}")))?;
-    if certs.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{cert_file}: no certificate found"),
-        ));
-    }
-    let key = PrivateKeyDer::from_pem_file(key_file)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{key_file}: {e}")))?;
-    Ok((certs, key))
-}
-
-/// Reads a certificate chain and private key for the HTTPS listener.
+/// The TLS side of the HTTPS listener, with its certificate from `certs`.
 /// With `http2`, clients may pick HTTP/2 as well as HTTP/1.1.
 pub fn server_tls_config(
-    cert_file: &str,
-    key_file: &str,
+    certs: Arc<crate::certs::CertResolver>,
     http2: bool,
 ) -> io::Result<Arc<rustls::ServerConfig>> {
-    let (certs, key) = load_cert_and_key(cert_file, key_file)?;
     // The same crypto provider as for upstream TLS; see `tls_config`.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -327,8 +303,7 @@ pub fn server_tls_config(
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        .with_cert_resolver(certs);
     config.alpn_protocols = if http2 {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
@@ -339,16 +314,16 @@ pub fn server_tls_config(
 
 /// The QUIC side of the HTTPS listener, for HTTP/3: TLS 1.3 only, as QUIC
 /// requires.
-pub fn quic_server_config(cert_file: &str, key_file: &str) -> io::Result<quinn::ServerConfig> {
-    let (certs, key) = load_cert_and_key(cert_file, key_file)?;
+pub fn quic_server_config(
+    certs: Arc<crate::certs::CertResolver>,
+) -> io::Result<quinn::ServerConfig> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        .with_cert_resolver(certs);
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
@@ -564,8 +539,10 @@ fn body_framing(buf: &[u8], hdrs: &[Hdr]) -> Result<Framing, &'static str> {
                 .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|v| v.parse::<u64>().ok())
                 .ok_or("invalid content-length")?;
-            if length.is_some_and(|l| l != v) {
-                return Err("conflicting content-length");
+            // Repeats are refused even when they agree, as NGINX does: two
+            // servers may read "0" and "0000" differently.
+            if length.is_some() {
+                return Err("repeated content-length");
             }
             length = Some(v);
         } else if eq_ic(name, "transfer-encoding") {
@@ -1136,6 +1113,14 @@ fn prepare<'r>(
     if path == rt.cfg.server.health_path {
         return Plan::Answer(Answer::Health { reuse: can_reuse });
     }
+    if let Some(body) = crate::certs::challenge_answer(path) {
+        // The certificate authority checking that this gateway serves the
+        // domain (ACME HTTP-01).
+        return Plan::Answer(Answer::Challenge {
+            body,
+            reuse: can_reuse,
+        });
+    }
 
     let route_idx = match rt.router.find(host_str, method_str, path) {
         RouteMatch::Found(i) => i,
@@ -1275,6 +1260,16 @@ fn prepare<'r>(
             prev_xff = Some(slice(b, h.value));
             continue;
         }
+        if eq_ic(name, "content-length") {
+            // One canonical value: `body_framing` has checked there is one
+            // and that it is all digits.
+            let n: u64 = std::str::from_utf8(slice(b, h.value).trim_ascii())
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let _ = write!(out, "content-length: {n}\r\n");
+            continue;
+        }
         out.extend_from_slice(name);
         out.extend_from_slice(b": ");
         out.extend_from_slice(slice(b, h.value));
@@ -1326,6 +1321,10 @@ enum Answer {
     Health {
         reuse: bool,
     },
+    Challenge {
+        body: String,
+        reuse: bool,
+    },
     Error {
         status: u16,
         error: &'static str,
@@ -1367,7 +1366,9 @@ impl Answer {
 
     fn reuse(&self) -> bool {
         match self {
-            Answer::Health { reuse } | Answer::Error { reuse, .. } => *reuse,
+            Answer::Health { reuse }
+            | Answer::Challenge { reuse, .. }
+            | Answer::Error { reuse, .. } => *reuse,
         }
     }
 }
@@ -1403,6 +1404,19 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
                 if *reuse { "" } else { "connection: close\r\n" }
             );
             out.extend_from_slice(HEALTH_BODY);
+            client.write_all(&out).await
+        }
+        Answer::Challenge { body, reuse } => {
+            log.status = 200;
+            log.outcome = "acme_challenge";
+            let mut out = Vec::with_capacity(160 + body.len());
+            let _ = write!(
+                out,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nx-request-id: {}\r\n{}\r\n{body}",
+                body.len(),
+                log.request_id,
+                if *reuse { "" } else { "connection: close\r\n" }
+            );
             client.write_all(&out).await
         }
         Answer::Error {
@@ -1920,11 +1934,18 @@ impl Responder for H2Responder {
 
 /// Sends a response the gateway makes itself.
 async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> io::Result<()> {
+    let mut ctype = "application/json";
     let (status, body, extra): (u16, Bytes, &[(&'static str, String)]) = match a {
         Answer::Health { .. } => {
             log.status = 200;
             log.outcome = "health";
             (200, Bytes::from_static(HEALTH_BODY), &[])
+        }
+        Answer::Challenge { body, .. } => {
+            log.status = 200;
+            log.outcome = "acme_challenge";
+            ctype = "text/plain";
+            (200, Bytes::from(body.clone()), &[])
         }
         Answer::Error {
             status,
@@ -1941,7 +1962,7 @@ async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> 
     };
     let mut resp = http::Response::builder()
         .status(status)
-        .header("content-type", "application/json")
+        .header("content-type", ctype)
         .header("content-length", body.len())
         .header("x-request-id", log.request_id.as_str());
     for (k, v) in extra {
@@ -2532,7 +2553,11 @@ mod tests {
             ),
             (
                 b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
-                Err("conflicting content-length"),
+                Err("repeated content-length"),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 0000\r\n\r\n",
+                Err("repeated content-length"),
             ),
             (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n", Err("invalid content-length")),
             (
@@ -2581,5 +2606,73 @@ mod tests {
         assert!(valid_request_id(b"abc-123_x.y"));
         assert!(!valid_request_id(b""));
         assert!(!valid_request_id(b"a b"));
+    }
+}
+
+/// Entry points for the fuzz targets in `fuzz/`. Not a stable API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// Parses a request head and works out its body framing. Returns `None`
+    /// when the head is incomplete or rejected, else whether the framing
+    /// was accepted.
+    pub fn request_head(data: &[u8]) -> Option<bool> {
+        let mut hdrs = Vec::new();
+        match parse_request(data, &mut hdrs) {
+            Ok(Parsed::Done(h)) => Some(body_framing(data, &h.hdrs).is_ok()),
+            _ => None,
+        }
+    }
+
+    /// Decodes a chunked body: what was consumed (or the error), whether
+    /// the body ended, and the data.
+    pub fn chunked(data: &[u8]) -> (Result<usize, &'static str>, bool, Vec<u8>) {
+        let mut c = Chunked::default();
+        let mut out = Vec::new();
+        let r = c.decode(data, &mut |d| out.extend_from_slice(d));
+        (r, c.done(), out)
+    }
+
+    /// Decodes `data` in two calls, split at `at`, the way bodies arrive.
+    pub fn chunked_split(data: &[u8], at: usize) -> (Result<usize, &'static str>, bool, Vec<u8>) {
+        let at = at.min(data.len());
+        let mut c = Chunked::default();
+        let mut out = Vec::new();
+        let first = match c.decode(&data[..at], &mut |d| out.extend_from_slice(d)) {
+            Ok(n) => n,
+            Err(e) => return (Err(e), false, out),
+        };
+        if c.done() {
+            return (Ok(first), true, out);
+        }
+        let r = c
+            .decode(&data[at..], &mut |d| out.extend_from_slice(d))
+            .map(|n| first + n);
+        (r, c.done(), out)
+    }
+
+    /// Runs one request through `prepare`. Returns the upstream request
+    /// head when the request would be forwarded.
+    pub fn prepare_request(data: &[u8], shared: &Shared, https: bool) -> Option<Vec<u8>> {
+        let mut c = Conn {
+            buf: BytesMut::from(data),
+            ubuf: BytesMut::new(),
+            out: Vec::new(),
+            hdrs: Vec::new(),
+            client_ip: "192.0.2.1".to_string(),
+            https,
+        };
+        let head = match parse_request(&c.buf, &mut c.hdrs) {
+            Ok(Parsed::Done(h)) => h,
+            _ => return None,
+        };
+        let mut log = ReqLog::new();
+        let rt = shared.current();
+        match prepare(&mut c, &head, &mut log, &rt, shared) {
+            Plan::Forward(_) => Some(c.out),
+            Plan::Answer(_) => None,
+        }
     }
 }

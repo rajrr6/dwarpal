@@ -66,6 +66,7 @@ struct Gateway {
     port: u16,
     tls_port: u16,
     admin: u16,
+    metrics: u16,
     config: std::path::PathBuf,
     _dir: TempDir,
 }
@@ -88,6 +89,7 @@ fn start_gateway(engine: &str, backend: u16, dead: u16) -> Gateway {
     let port = free_port();
     let admin = free_port();
     let tls_port = free_port();
+    let metrics = free_port();
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
     let hash = dwarpal::auth::hash_key_hex(KEY);
     let admin_hash = dwarpal::auth::hash_key_hex(ADMIN_TOKEN);
@@ -109,6 +111,9 @@ http3 = {http3}
 [admin]
 listen = "127.0.0.1:{admin}"
 token_sha256 = "{admin_hash}"
+
+[metrics]
+listen = "127.0.0.1:{metrics}"
 
 [[upstream]]
 name = "echo"
@@ -166,6 +171,7 @@ key_sha256 = "{hash}"
         port,
         tls_port,
         admin,
+        metrics,
         config: path,
         _dir: TempDir(dir),
     };
@@ -175,7 +181,7 @@ key_sha256 = "{hash}"
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         let up = |p: u16, path: &str| request(p, "GET", path, &[]).is_ok_and(|r| r.status == 200);
-        if up(port, "/__dwarpal/health") && up(admin, "/") {
+        if up(port, "/__dwarpal/health") && up(admin, "/") && up(metrics, "/metrics") {
             return gw;
         }
         thread::sleep(Duration::from_millis(100));
@@ -720,16 +726,38 @@ fn add_body_route(gw: &Gateway, delay: Duration) -> Arc<AtomicUsize> {
 
 #[test]
 fn core_rejects_request_smuggling_shapes() {
+    rejects_request_smuggling_shapes("core");
+}
+
+#[test]
+fn pingora_rejects_request_smuggling_shapes() {
+    rejects_request_smuggling_shapes("pingora");
+}
+
+fn rejects_request_smuggling_shapes(engine: &str) {
     let backend = start_echo_backend();
-    let gw = start_gateway("core", backend, free_port());
-    let cases: [&[u8]; 4] = [
-        b"POST /public HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-        b"POST /public HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde",
-        b"POST /public HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
-        b"GET /public HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    let gw = start_gateway(engine, backend, free_port());
+    add_body_route(&gw, Duration::ZERO);
+    let cases: [&[u8]; 5] = [
+        b"POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde",
+        // Found by fuzzing: the same length twice, written differently.
+        b"POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 0000\r\n\r\n",
+        b"POST /body HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
+        b"GET /body HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
     ];
-    for c in cases {
+    for (i, c) in cases.iter().enumerate() {
         let text = raw(gw.port, c);
+        if engine == "pingora" && i == 0 {
+            // Pingora handles both headers as RFC 9112 asks: the chunked
+            // framing wins, Content-Length is dropped before the upstream
+            // sees it, and the connection closes afterwards.
+            assert!(
+                text.to_ascii_lowercase().contains("connection: close"),
+                "{text}"
+            );
+            continue;
+        }
         assert!(text.starts_with("HTTP/1.1 400"), "{text}");
         assert!(
             text.to_ascii_lowercase().contains("connection: close"),
@@ -1492,4 +1520,57 @@ fn http3_core() {
     let (_, r) = h2_requests(gw.tls_port, vec![get("/public/alt")]);
     let alt = r[0].headers.get("alt-svc").unwrap().to_str().unwrap();
     assert_eq!(alt, format!("h3=\":{}\"; ma=86400", gw.tls_port));
+}
+
+#[test]
+fn prometheus_metrics_core() {
+    prometheus_metrics("core");
+}
+
+#[test]
+fn prometheus_metrics_pingora() {
+    prometheus_metrics("pingora");
+}
+
+fn prometheus_metrics(engine: &str) {
+    let gw = start_gateway(engine, start_echo_backend(), free_port());
+    for _ in 0..3 {
+        assert_eq!(
+            request(gw.port, "GET", "/public/x", &[]).unwrap().status,
+            200
+        );
+    }
+    assert_eq!(
+        request(gw.port, "GET", "/nowhere", &[]).unwrap().status,
+        404
+    );
+    assert_eq!(request(gw.port, "GET", "/orders", &[]).unwrap().status, 401);
+    // Stats are recorded as each request ends; give the last one a moment.
+    thread::sleep(Duration::from_millis(100));
+
+    let r = request(gw.metrics, "GET", "/metrics", &[]).unwrap();
+    assert_eq!(r.status, 200);
+    assert!(
+        r.header("content-type")
+            .unwrap()
+            .starts_with("text/plain; version=0.0.4")
+    );
+    for line in [
+        format!(
+            "dwarpal_build_info{{version=\"{}\",engine=\"{engine}\"}} 1",
+            env!("CARGO_PKG_VERSION")
+        ),
+        "dwarpal_requests_total{route=\"public\",code=\"2xx\"} 3".to_string(),
+        "dwarpal_requests_total{route=\"(no route)\",code=\"4xx\"} 1".to_string(),
+        "dwarpal_auth_failed_total{route=\"orders\"} 1".to_string(),
+        "dwarpal_request_duration_seconds_count{route=\"public\"} 3".to_string(),
+        "dwarpal_request_duration_seconds_bucket{route=\"public\",le=\"+Inf\"} 3".to_string(),
+        "dwarpal_upstream_target_healthy{upstream=\"echo\"".to_string(),
+    ] {
+        assert!(r.body.contains(&line), "missing {line}\n{}", r.body);
+    }
+    assert_eq!(
+        request(gw.metrics, "GET", "/other", &[]).unwrap().status,
+        404
+    );
 }

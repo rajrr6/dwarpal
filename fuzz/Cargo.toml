@@ -1,0 +1,35 @@
+[package]
+name = "dwarpal-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dwarpal = { path = "..", features = ["fuzzing"] }
+httparse = "1.10.1"
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "request_head"
+path = "fuzz_targets/request_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunked"
+path = "fuzz_targets/chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upstream_head"
+path = "fuzz_targets/upstream_head.rs"
+test = false
+doc = false
+bench = false

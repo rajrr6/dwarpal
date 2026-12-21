@@ -1,0 +1,296 @@
+// Copyright 2026 The Dwarpal Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Prometheus metrics: `GET /metrics` in the text exposition format, on its
+//! own listener (`[metrics]`), with no token.
+//!
+//! Every series comes from counters the gateway keeps anyway (see
+//! [`crate::stats`]), so serving metrics costs nothing per request beyond
+//! one histogram bucket increment.
+
+use crate::runtime::{Runtime, Shared};
+use crate::stats::{LATENCY_BOUNDS, Snapshot};
+use async_trait::async_trait;
+use http::Response;
+use pingora::apps::http_app::ServeHttp;
+use pingora::protocols::http::ServerSession;
+use std::fmt::Write;
+use std::sync::Arc;
+
+/// The content type Prometheus asks for.
+pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Escapes a label value: backslash, double quote and newline.
+fn label(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn header(out: &mut String, name: &str, kind: &str, help: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+}
+
+/// Renders every metric. `engine` names the proxy engine; `in_flight` is
+/// the number of requests being served, where the engine counts them.
+pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64>) -> String {
+    let mut out = String::with_capacity(4096);
+
+    header(
+        &mut out,
+        "dwarpal_build_info",
+        "gauge",
+        "Version and engine of this gateway.",
+    );
+    let _ = writeln!(
+        out,
+        "dwarpal_build_info{{version=\"{}\",engine=\"{}\"}} 1",
+        label(env!("CARGO_PKG_VERSION")),
+        label(engine)
+    );
+    header(
+        &mut out,
+        "dwarpal_uptime_seconds",
+        "gauge",
+        "Seconds since the gateway started.",
+    );
+    let _ = writeln!(out, "dwarpal_uptime_seconds {}", snap.uptime_secs);
+    if let Some(n) = in_flight {
+        header(
+            &mut out,
+            "dwarpal_requests_in_flight",
+            "gauge",
+            "Requests being served now.",
+        );
+        let _ = writeln!(out, "dwarpal_requests_in_flight {n}");
+    }
+
+    header(
+        &mut out,
+        "dwarpal_requests_total",
+        "counter",
+        "Requests by route and status class; route \"(no route)\" matched none.",
+    );
+    for r in &snap.routes {
+        let route = label(&r.route);
+        for (class, n) in [
+            ("2xx", r.status_2xx),
+            ("3xx", r.status_3xx),
+            ("4xx", r.status_4xx),
+            ("5xx", r.status_5xx),
+        ] {
+            let _ = writeln!(
+                out,
+                "dwarpal_requests_total{{route=\"{route}\",code=\"{class}\"}} {n}"
+            );
+        }
+    }
+    for (name, help, pick) in [
+        (
+            "dwarpal_rate_limited_total",
+            "Requests refused by a rate limit.",
+            (|r: &crate::stats::RouteSnapshot| r.rate_limited) as fn(&_) -> u64,
+        ),
+        (
+            "dwarpal_auth_failed_total",
+            "Requests refused for a missing, wrong or out-of-scope API key.",
+            |r| r.auth_failed,
+        ),
+        (
+            "dwarpal_upstream_errors_total",
+            "Requests that failed because the upstream did not answer properly.",
+            |r| r.upstream_errors,
+        ),
+    ] {
+        header(&mut out, name, "counter", help);
+        for r in &snap.routes {
+            let _ = writeln!(out, "{name}{{route=\"{}\"}} {}", label(&r.route), pick(r));
+        }
+    }
+
+    header(
+        &mut out,
+        "dwarpal_request_duration_seconds",
+        "histogram",
+        "Time from the request head to the end of the response, by route.",
+    );
+    for r in &snap.routes {
+        let route = label(&r.route);
+        let mut cumulative = 0;
+        for (i, bound) in LATENCY_BOUNDS.iter().enumerate() {
+            cumulative += r.latency.get(i).copied().unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "dwarpal_request_duration_seconds_bucket{{route=\"{route}\",le=\"{bound}\"}} {cumulative}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "dwarpal_request_duration_seconds_bucket{{route=\"{route}\",le=\"+Inf\"}} {}",
+            r.requests
+        );
+        let _ = writeln!(
+            out,
+            "dwarpal_request_duration_seconds_sum{{route=\"{route}\"}} {}",
+            r.total_micros as f64 / 1e6
+        );
+        let _ = writeln!(
+            out,
+            "dwarpal_request_duration_seconds_count{{route=\"{route}\"}} {}",
+            r.requests
+        );
+    }
+
+    header(
+        &mut out,
+        "dwarpal_upstream_target_healthy",
+        "gauge",
+        "1 when the target passes its health check (or checks are off), else 0.",
+    );
+    for u in rt.health() {
+        for t in &u.targets {
+            let _ = writeln!(
+                out,
+                "dwarpal_upstream_target_healthy{{upstream=\"{}\",target=\"{}\"}} {}",
+                label(&u.upstream),
+                label(&t.address),
+                u8::from(t.healthy)
+            );
+        }
+    }
+    out
+}
+
+/// Serves `GET /metrics`; everything else is 404.
+pub struct MetricsApp {
+    shared: Arc<Shared>,
+    engine: &'static str,
+    in_flight: Option<fn() -> u64>,
+}
+
+impl MetricsApp {
+    pub fn new(shared: Arc<Shared>, engine: &'static str, in_flight: Option<fn() -> u64>) -> Self {
+        MetricsApp {
+            shared,
+            engine,
+            in_flight,
+        }
+    }
+}
+
+#[async_trait]
+impl ServeHttp for MetricsApp {
+    async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
+        let req = session.req_header();
+        let (status, ctype, body) =
+            if req.method == http::Method::GET && req.uri.path() == "/metrics" {
+                let rt = self.shared.current();
+                let snap = self.shared.stats.snapshot();
+                let text = render(&rt, &snap, self.engine, self.in_flight.map(|f| f()));
+                (200, CONTENT_TYPE, text.into_bytes())
+            } else {
+                (404, "text/plain", b"not found\n".to_vec())
+            };
+        Response::builder()
+            .status(status)
+            .header("content-type", ctype)
+            .header("content-length", body.len())
+            .body(body)
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::stats::{Event, Stats};
+
+    fn runtime() -> Runtime {
+        let cfg = Config::from_toml(
+            r#"
+[server]
+listen = "127.0.0.1:1"
+
+[[upstream]]
+name = "users"
+targets = ["127.0.0.1:2"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "users"
+path_prefix = "/users"
+upstream = "users"
+"#,
+        )
+        .unwrap();
+        Runtime::build(cfg).unwrap()
+    }
+
+    fn event(route: Option<&str>, status: u16, ms: f64, outcome: &str) -> Event<'static> {
+        let outcome: &'static str = Box::leak(outcome.to_string().into_boxed_str());
+        let route = route.map(|r| &*Box::leak(r.to_string().into_boxed_str()));
+        Event {
+            ts_ms: 0,
+            request_id: "id",
+            method: "GET",
+            path: "/users",
+            route,
+            consumer: None,
+            status,
+            duration_ms: ms,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn renders_counters_and_a_cumulative_histogram() {
+        let stats = Stats::new();
+        stats.record(event(Some("users"), 200, 0.3, "proxied"));
+        stats.record(event(Some("users"), 200, 3.0, "proxied"));
+        stats.record(event(Some("users"), 429, 0.1, "rate_limited"));
+        stats.record(event(Some("users"), 502, 20_000.0, "upstream_error"));
+        stats.record(event(None, 404, 0.1, "no_route"));
+        let text = render(&runtime(), &stats.snapshot(), "core", Some(2));
+
+        for line in [
+            "dwarpal_build_info{version=\"",
+            "dwarpal_requests_in_flight 2",
+            "dwarpal_requests_total{route=\"users\",code=\"2xx\"} 2",
+            "dwarpal_requests_total{route=\"users\",code=\"4xx\"} 1",
+            "dwarpal_requests_total{route=\"users\",code=\"5xx\"} 1",
+            "dwarpal_requests_total{route=\"(no route)\",code=\"4xx\"} 1",
+            "dwarpal_rate_limited_total{route=\"users\"} 1",
+            "dwarpal_upstream_errors_total{route=\"users\"} 1",
+            // 0.1 ms and 0.3 ms are under 0.5 ms; 3 ms is under 5 ms; 20 s
+            // is past every bound.
+            "dwarpal_request_duration_seconds_bucket{route=\"users\",le=\"0.0005\"} 2",
+            "dwarpal_request_duration_seconds_bucket{route=\"users\",le=\"0.005\"} 3",
+            "dwarpal_request_duration_seconds_bucket{route=\"users\",le=\"10\"} 3",
+            "dwarpal_request_duration_seconds_bucket{route=\"users\",le=\"+Inf\"} 4",
+            "dwarpal_request_duration_seconds_count{route=\"users\"} 4",
+            "dwarpal_upstream_target_healthy{upstream=\"users\",target=\"127.0.0.1:2\"} 1",
+        ] {
+            assert!(text.contains(line), "missing {line}\n{text}");
+        }
+        // Every non-comment line is `name{labels} value` or `name value`.
+        for l in text.lines().filter(|l| !l.starts_with('#')) {
+            let (series, value) = l.rsplit_once(' ').unwrap();
+            assert!(value.parse::<f64>().is_ok(), "{l}");
+            assert!(series.starts_with("dwarpal_"), "{l}");
+        }
+    }
+
+    #[test]
+    fn escapes_label_values() {
+        assert_eq!(label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+}

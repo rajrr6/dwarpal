@@ -23,6 +23,10 @@ controls and payments-grade security built in rather than bolted on.
   HTTP/3 (QUIC, over UDP on the same port) on the core engine. Upstreams
   are spoken to over HTTP/1.1. Benchmarks for each against NGINX are in
   [bench/](bench/README.md).
+- **Automatic certificates** over ACME (Let's Encrypt or any ACME
+  certificate authority), issued and renewed by themselves, and
+  certificate files reloaded when they change, both with no restart (core
+  engine).
 - **TLS to upstreams**, checked against the system's trusted certificates
   (or `SSL_CERT_FILE`), and **WebSocket** and other upgrades passed through.
 - **API key auth.** Keys are stored only as SHA-256 hashes and compared in
@@ -32,6 +36,10 @@ controls and payments-grade security built in rather than bolted on.
 - **Rate limiting** with token buckets, per route and per consumer (or per
   client IP on public routes). Standard `RateLimit-Limit`,
   `RateLimit-Remaining` and `Retry-After` headers.
+- **Prometheus metrics** on their own listener (`[metrics]`): requests by
+  route and status class, a latency histogram per route, rate-limit, auth
+  and upstream failures, requests in flight, and each upstream target's
+  health.
 - **Structured access logs**, one JSON line per request, with a request id that
   is passed to the upstream and returned to the client. Query strings, keys and
   bodies are never logged. Gateway errors, including failed upstreams, are
@@ -144,11 +152,15 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `access_log` | one JSON log line per request on stdout (default `true`) |
 | | `engine` | `"core"` (default) or `"pingora"` |
 | | `work_stealing` | let idle threads take queued work from busy ones (default `true`); see [bench](bench/README.md) before turning it off |
-| `[server.tls]` | `listen`, `cert_file`, `key_file` | HTTPS listener (optional): `ip:port`, and PEM files for the certificate chain and private key; the plain `listen` keeps serving HTTP |
+| `[server.tls]` | `listen`, `cert_file`, `key_file` | HTTPS listener (optional): `ip:port`, and PEM files for the certificate chain and private key, reloaded when they change (core engine); the plain `listen` keeps serving HTTP |
+| `[server.tls.acme]` | `domains`, `cache_dir`, `terms_agreed` | get the certificate over ACME instead of from files (core engine): the names on it, a private folder for the keys, and `true` once you accept the certificate authority's terms |
+| | `contact`, `directory`, `ca_file` | email addresses for the account, the ACME directory URL (default Let's Encrypt), and extra roots to trust for a private certificate authority |
 | | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback |
 | | `allow_remote` | allow a non-loopback admin address (default `false`) |
+| `[metrics]` | `listen` | address for `GET /metrics` in Prometheus's text format (optional, no token); must be loopback |
+| | `allow_remote` | allow a non-loopback metrics address, for a private network (default `false`) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | TCP check interval, `0` turns it off (default `5`) |
@@ -197,7 +209,8 @@ cargo test
 
 `tests/gateway.rs` starts the real binary against a small echo backend and
 checks routing, auth, header handling and rate limits end to end, and that
-admin API changes and reloads take effect live.
+admin API changes and reloads take effect live. The core engine's HTTP
+handling is also fuzzed; see [fuzz/](fuzz/README.md).
 
 ## License
 

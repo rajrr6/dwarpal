@@ -119,6 +119,7 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     let grace_period = cfg.server.grace_period_secs;
     let tls = cfg.server.tls.clone();
     let admin_listen = cfg.admin.as_ref().map(|a| a.listen.clone());
+    let metrics_listen = cfg.metrics.as_ref().map(|m| m.listen.clone());
 
     let mut server = match Server::new(None) {
         Ok(s) => s,
@@ -178,19 +179,19 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
             let addr = listen.parse().expect("validated");
             let tls = match &tls {
                 Some(t) => {
-                    let loaded = fastcore::server_tls_config(&t.cert_file, &t.key_file, t.http2)
-                        .and_then(|tls| {
-                            let quic = if t.http3 {
-                                Some(fastcore::quic_server_config(&t.cert_file, &t.key_file)?)
-                            } else {
-                                None
-                            };
-                            Ok(fastcore::Https {
-                                addr: t.listen.parse().expect("validated"),
-                                tls,
-                                quic,
-                            })
-                        });
+                    let loaded = dwarpal::certs::resolver_for(t).and_then(|certs| {
+                        let tls = fastcore::server_tls_config(Arc::clone(&certs), t.http2)?;
+                        let quic = if t.http3 {
+                            Some(fastcore::quic_server_config(certs)?)
+                        } else {
+                            None
+                        };
+                        Ok(fastcore::Https {
+                            addr: t.listen.parse().expect("validated"),
+                            tls,
+                            quic,
+                        })
+                    });
                     match loaded {
                         Ok(h) => Some(h),
                         Err(e) => {
@@ -232,11 +233,44 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         eprintln!("dwarpal admin dashboard on http://{admin_listen}/");
     }
 
+    if let Some(metrics_listen) = &metrics_listen {
+        let (name, in_flight): (&'static str, Option<fn() -> u64>) = match engine {
+            Engine::Core => ("core", Some(fastcore::in_flight)),
+            Engine::Pingora => ("pingora", None),
+        };
+        let mut metrics = Service::new(
+            "metrics".to_string(),
+            HttpServer::new_app(dwarpal::metrics::MetricsApp::new(
+                Arc::clone(&shared),
+                name,
+                in_flight,
+            )),
+        );
+        metrics.add_tcp(metrics_listen);
+        metrics.threads = Some(1);
+        server.add_service(metrics);
+        eprintln!("dwarpal metrics on http://{metrics_listen}/metrics");
+    }
+
     let engine_name = match engine {
         Engine::Core => "core",
         Engine::Pingora => "pingora",
     };
     eprintln!("dwarpal listening on {listen} (engine: {engine_name})");
+    if let Some(t) = &tls
+        && let Some(a) = &t.acme
+    {
+        eprintln!(
+            "dwarpal gets the HTTPS certificate for {} over ACME from {}",
+            a.domains.join(", "),
+            a.directory
+        );
+        if !listen.ends_with(":80") {
+            eprintln!(
+                "dwarpal: note: the certificate authority connects to port 80; forward it to {listen}"
+            );
+        }
+    }
     if let Some(t) = &tls {
         eprintln!(
             "dwarpal listening for HTTPS on {}{}",

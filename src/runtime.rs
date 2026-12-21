@@ -291,6 +291,7 @@ impl Shared {
         let old = self.current();
         if cfg.server.listen != old.cfg.server.listen
             || cfg.admin.as_ref().map(|a| &a.listen) != old.cfg.admin.as_ref().map(|a| &a.listen)
+            || cfg.metrics != old.cfg.metrics
         {
             return Err(ApplyError::NeedsRestart(
                 "listen addresses changed; restart the gateway to apply them".into(),

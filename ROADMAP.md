@@ -25,7 +25,14 @@ and to prove each claim with numbers anyone can reproduce.
   and HTTPS benchmarks against NGINX.
 - **v0.8:** HTTP/2 for clients on the HTTPS listener, on both
   engines, and HTTP/2 benchmarks against NGINX.
-- **v0.9 (this round):** HTTP/3 over QUIC for clients in the core engine.
+- **v0.9:** HTTP/3 over QUIC for clients in the core engine.
+- **v0.10:** fuzzing of the core engine's HTTP handling
+  ([fuzz/](fuzz/README.md)), which found a repeated `Content-Length` passing
+  upstream; both engines now refuse it, and the Pingora engine runs the
+  same smuggling checks as the core.
+- **v0.11:** Prometheus metrics on their own listener.
+- **v0.12 (this round):** automatic certificates over ACME and live reload
+  of certificate files.
 
 ## Where Dwarpal can win
 
@@ -35,7 +42,7 @@ and to prove each claim with numbers anyone can reproduce.
 | 2 | Connection reuse | Each worker process keeps its own upstream keep-alive pool | Pingora shares one pool across threads. Cloudflare reported large CPU and memory savings from this when it replaced NGINX with Pingora; measure it for Dwarpal |
 | 3 | Safe plugins | Extensions are C modules, njs or Lua (via OpenResty) | WebAssembly plugins: sandboxed, any language, hot-loaded |
 | 4 | Built-in observability | Basic status page; tracing and metrics need extra modules | OpenTelemetry traces and Prometheus metrics on by default |
-| 5 | Automatic HTTPS | ACME certificates need a separate module or tool | Certificates issued and renewed by themselves (HTTP/3 is already in) |
+| 5 | Automatic HTTPS | ACME certificates need a separate module or tool | Certificates issued and renewed by themselves (in since v0.12, with HTTP/3 since v0.9) |
 | 6 | AI and fintech traffic | Not built in | Token-based limits and LLM provider routing; mTLS, request signing, JWT |
 
 ## Proof
@@ -43,19 +50,21 @@ and to prove each claim with numbers anyone can reproduce.
 - **Benchmarks:** requests per second, p50/p99 latency and memory against
   NGINX and Kong on the same machine, with versions, hardware and configs
   published. Run on dedicated hardware before making any public claim.
-- **Fuzzing and security review:** fuzz the router, config parser and admin
-  API; publish a threat model; invite an outside review.
+- **Fuzzing and security review:** the request parser, chunked decoder and
+  upstream request head are fuzzed in CI ([fuzz/](fuzz/README.md)). Next:
+  the router, config parser and admin API; publish a threat model; invite an
+  outside review.
 - **Five-minute start:** docs and a one-line Docker start.
 
 ## Order of work
 
 1. Benchmarks, then fix whatever they show is slow. The core engine (v0.5)
-   closed most of the gap to NGINX. Next: fuzzing its HTTP parser, and a benchmark on
+   closed most of the gap to NGINX, and its HTTP parser is fuzzed. Next: a benchmark on
    dedicated hardware with 8 or more cores and a faster upstream, with
    several runs, before any claim of beating NGINX.
-2. Prometheus metrics and OpenTelemetry tracing.
-3. Automatic certificates and live
-   certificate reload, and TLS for the admin listener.
+2. OpenTelemetry tracing (Prometheus metrics are in, v0.11).
+3. TLS for the admin listener, TLS-ALPN-01 and DNS challenges (for
+   wildcards), and certificates on the Pingora engine.
 4. WebAssembly plugins.
 5. AI-aware limits and LLM routing.
 6. mTLS, request signing, JWT; fuzzing and security review.

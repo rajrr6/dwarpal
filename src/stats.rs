@@ -1,8 +1,9 @@
 // Copyright 2026 The Dwarpal Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! In-memory traffic counters and a short list of recent requests, for the
-//! admin dashboard. Counters reset when the process restarts.
+//! In-memory traffic counters, a latency histogram and a short list of
+//! recent requests, for the admin dashboard and the Prometheus metrics.
+//! Counters reset when the process restarts.
 
 use dashmap::DashMap;
 use serde::Serialize;
@@ -21,6 +22,12 @@ pub const RECENT_PER_SEC: u64 = 500;
 /// Route name used for requests that matched no route.
 pub const NO_ROUTE: &str = "(no route)";
 
+/// Upper bounds of the latency histogram's buckets, in seconds. A request
+/// slower than the last bound counts only in the `+Inf` bucket.
+pub const LATENCY_BOUNDS: [f64; 14] = [
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
 #[derive(Default)]
 struct Counters {
     requests: AtomicU64,
@@ -33,6 +40,8 @@ struct Counters {
     upstream_errors: AtomicU64,
     /// Sum of request durations in microseconds, for the average.
     total_micros: AtomicU64,
+    /// Requests per latency bucket (not cumulative); the last one is +Inf.
+    latency: [AtomicU64; LATENCY_BOUNDS.len() + 1],
 }
 
 /// One finished request, borrowed from the proxy. Counting it allocates
@@ -81,6 +90,13 @@ pub struct RouteSnapshot {
     pub auth_failed: u64,
     pub upstream_errors: u64,
     pub avg_ms: f64,
+    /// Sum of request durations, in microseconds.
+    #[serde(skip)]
+    pub total_micros: u64,
+    /// Requests per latency bucket of `LATENCY_BOUNDS`, not cumulative; the
+    /// last entry is for requests slower than every bound.
+    #[serde(skip)]
+    pub latency: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -141,6 +157,12 @@ impl Stats {
             };
             c.total_micros
                 .fetch_add((r.duration_ms * 1000.0) as u64, Ordering::Relaxed);
+            let secs = r.duration_ms / 1000.0;
+            let bucket = LATENCY_BOUNDS
+                .iter()
+                .position(|&b| secs <= b)
+                .unwrap_or(LATENCY_BOUNDS.len());
+            c.latency[bucket].fetch_add(1, Ordering::Relaxed);
         };
         // The route's counters almost always exist: look up by &str first,
         // so the common case allocates nothing.
@@ -206,6 +228,12 @@ impl Stats {
                     } else {
                         micros as f64 / n as f64 / 1000.0
                     },
+                    total_micros: micros,
+                    latency: c
+                        .latency
+                        .iter()
+                        .map(|b| b.load(Ordering::Relaxed))
+                        .collect(),
                 }
             })
             .collect();
