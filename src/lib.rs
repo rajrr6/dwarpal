@@ -1,16 +1,19 @@
 // Copyright 2026 The Dwarpal Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Dwarpal: a config-driven API gateway built on the Pingora framework.
+//! Dwarpal: a config-driven API gateway with two engines: its own proxy
+//! core (`fastcore`, the default) and Cloudflare's Pingora framework.
 //!
 //! The crate is split so that every decision the gateway makes (which route,
 //! which key, whether a request is over its limit) lives in plain Rust code
-//! with unit tests, and `proxy` only wires those decisions into Pingora.
+//! with unit tests, and `fastcore` and `proxy` only wire those decisions into
+//! a proxy engine.
 
 pub mod access_log;
 pub mod admin;
 pub mod auth;
 pub mod config;
+pub mod fastcore;
 pub mod proxy;
 pub mod ratelimit;
 pub mod router;

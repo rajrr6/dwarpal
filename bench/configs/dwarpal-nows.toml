@@ -1,9 +1,10 @@
-# Dwarpal with work stealing off: otherwise the same as dwarpal.toml.
+# Dwarpal on the Pingora engine with work stealing off.
 [server]
 listen = "0.0.0.0:8084"
 threads = 2
 access_log = false
 work_stealing = false
+engine = "pingora"
 
 [[upstream]]
 name = "backend"

@@ -1,8 +1,9 @@
 # Dwarpal
 
 **Dwarpal** (द्वारपाल, "gatekeeper") is a config-driven API gateway written in
-Rust and built on [Pingora](https://github.com/cloudflare/pingora), the
-open-source proxy framework from Cloudflare.
+Rust. Requests go through its own proxy core by default, built the way NGINX
+is (one worker per CPU core), with [Pingora](https://github.com/cloudflare/pingora),
+the open-source proxy framework from Cloudflare, as a second engine.
 
 It sits in front of your services and decides, for every request: which
 service it goes to, whether the caller is allowed in, and whether the caller
@@ -17,6 +18,13 @@ controls and payments-grade security built in rather than bolted on.
 - **Routing** by path prefix (whole segments), host (exact or `*.wildcard`) and
   method. Longest, most specific match wins. Optional prefix stripping.
 - **Load balancing** round robin across targets, with **TCP health checks**.
+- **HTTPS, HTTP/2 and HTTP/3 for clients** on a second listener, with your
+  certificate and key (`[server.tls]`). HTTP/2 works on both engines,
+  HTTP/3 (QUIC, over UDP on the same port) on the core engine. Upstreams
+  are spoken to over HTTP/1.1. Benchmarks for each against NGINX are in
+  [bench/](bench/README.md).
+- **TLS to upstreams**, checked against the system's trusted certificates
+  (or `SSL_CERT_FILE`), and **WebSocket** and other upgrades passed through.
 - **API key auth.** Keys are stored only as SHA-256 hashes and compared in
   constant time. Keys can be limited to some routes. The client's key is
   removed before the request reaches your service, which gets the consumer's
@@ -134,7 +142,11 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `grace_period_secs` | after SIGTERM, seconds to keep accepting connections while a load balancer drains (default `0`) |
 | | `shutdown_timeout_secs` | then, seconds in-flight requests get to finish (default `5`) |
 | | `access_log` | one JSON log line per request on stdout (default `true`) |
+| | `engine` | `"core"` (default) or `"pingora"` |
 | | `work_stealing` | let idle threads take queued work from busy ones (default `true`); see [bench](bench/README.md) before turning it off |
+| `[server.tls]` | `listen`, `cert_file`, `key_file` | HTTPS listener (optional): `ip:port`, and PEM files for the certificate chain and private key; the plain `listen` keeps serving HTTP |
+| | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
+| | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback |
 | | `allow_remote` | allow a non-loopback admin address (default `false`) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |

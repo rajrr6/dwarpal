@@ -7,11 +7,16 @@
 #
 #   bench/run.sh                    # all gateways
 #   bench/run.sh dwarpal nginx      # some of them
-#   bench/run.sh dwarpal-nows       # Dwarpal with work stealing off
+#   bench/run.sh dwarpal-nows       # Pingora engine, work stealing off
+#   bench/run.sh dwarpal-pingora    # Dwarpal on the Pingora engine
 #
 # Needs: docker with compose, oha (cargo install oha), python3, taskset.
 # Settings (environment): CONCURRENCY, DURATION, WARMUP, GATEWAY_CPUS,
-# UPSTREAM_CPUS, LOADGEN_CPUS, OUT, DWARPAL_IMAGE (default dwarpal:bench).
+# UPSTREAM_CPUS, LOADGEN_CPUS, OUT, DWARPAL_IMAGE (default dwarpal:bench),
+# NGINX_IMAGE (default nginx:1.29.8, the Debian build), SCHEME (http, https,
+# h2 or h3; all but http cover dwarpal and nginx, with the test certificate
+# from tests/data; h3 uses bench/h3load, built on first use), H2_PARALLEL
+# (streams per connection with SCHEME=h2, default 1).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -24,7 +29,13 @@ export UPSTREAM_CPUS=${UPSTREAM_CPUS:-2}
 LOADGEN_CPUS=${LOADGEN_CPUS:-3}
 OUT=${OUT:-results/$(date -u +%Y%m%dT%H%M%SZ)}
 
-declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084)
+SCHEME=${SCHEME:-http}
+H3LOAD=h3load/target/release/h3load
+if [ "$SCHEME" = h3 ] && [ ! -x "$H3LOAD" ]; then
+    (cd h3load && cargo build --release --quiet)
+fi
+declare -A TLS_PORT=([dwarpal]=8443 [nginx]=8444)
+declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084 [dwarpal-pingora]=8085)
 
 for tool in docker oha python3 taskset curl; do
     command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 1; }
@@ -51,15 +62,36 @@ sample_mem() {
 
 run_load() {
     local name=$1 port=$2 container=${3:-}
-    taskset -c "$LOADGEN_CPUS" oha -z "$WARMUP" -c 64 --no-tui --output-format quiet "http://127.0.0.1:$port/api/" || true
+    local url="http://127.0.0.1:$port/api/" tls=()
+    if [ "$SCHEME" != http ] && [ "$name" != baseline ]; then
+        [ -n "${TLS_PORT[$name]:-}" ] || { echo "$name has no HTTPS setup here" >&2; exit 1; }
+        # The test certificate is for localhost; oha checks nothing with --insecure.
+        url="https://localhost:${TLS_PORT[$name]}/api/" tls=(--insecure)
+        case "$SCHEME" in
+            h2) tls+=(--http2 -p "${H2_PARALLEL:-1}") ;;
+        esac
+    fi
+    # HTTP/3 uses its own small client; see h3load/src/main.rs for why.
+    local h3=""
+    if [ "$SCHEME" = h3 ] && [ "$name" != baseline ]; then h3=1; fi
+    if [ -n "$h3" ]; then
+        taskset -c "$LOADGEN_CPUS" "$H3LOAD" "$url" 64 "$WARMUP" ../tests/data/ca.pem > /dev/null || true
+    else
+        taskset -c "$LOADGEN_CPUS" oha -z "$WARMUP" -c 64 "${tls[@]}" --no-tui --output-format quiet "$url" || true
+    fi
     for c in $CONCURRENCY; do
         local mem="$OUT/$name-c$c.mem" sampler=""
         if [ -n "$container" ]; then
             sample_mem "$container" "$mem" & sampler=$!
         fi
         echo "  $name, $c connections, $DURATION"
-        taskset -c "$LOADGEN_CPUS" oha -z "$DURATION" -c "$c" --no-tui --output-format json \
-            "http://127.0.0.1:$port/api/" > "$OUT/$name-c$c.json"
+        if [ -n "$h3" ]; then
+            taskset -c "$LOADGEN_CPUS" "$H3LOAD" "$url" "$c" "$DURATION" ../tests/data/ca.pem \
+                > "$OUT/$name-c$c.json"
+        else
+            taskset -c "$LOADGEN_CPUS" oha -z "$DURATION" -c "$c" "${tls[@]}" --no-tui --output-format json \
+                "$url" > "$OUT/$name-c$c.json"
+        fi
         if [ -n "$sampler" ]; then kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null || true; fi
     done
 }
@@ -79,6 +111,9 @@ run_load() {
     echo "loadgen_cpus: $LOADGEN_CPUS"
     echo "duration: $DURATION"
     echo "concurrency: $CONCURRENCY"
+    echo "scheme: $SCHEME"
+    if [ "$SCHEME" = h2 ]; then echo "h2_parallel: ${H2_PARALLEL:-1}"; fi
+    if [ "$SCHEME" = h3 ]; then echo "h3_client: bench/h3load (no GREASE frames)"; fi
 } > "$OUT/env.txt"
 
 docker compose down --remove-orphans >/dev/null 2>&1 || true
