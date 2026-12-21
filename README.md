@@ -25,8 +25,11 @@ controls and payments-grade security built in rather than bolted on.
   [bench/](bench/README.md).
 - **Automatic certificates** over ACME (Let's Encrypt or any ACME
   certificate authority), issued and renewed by themselves, and
-  certificate files reloaded when they change, both with no restart (core
-  engine).
+  certificate files reloaded when they change, both with no restart, on
+  both engines.
+- **HTTPS for the admin and metrics listeners** (`[admin.tls]`,
+  `[metrics.tls]`), with their own certificate files or the proxy's own
+  certificate, ACME included.
 - **TLS to upstreams**, checked against the system's trusted certificates
   (or `SSL_CERT_FILE`), and **WebSocket** and other upgrades passed through.
 - **API key auth.** Keys are stored only as SHA-256 hashes and compared in
@@ -119,9 +122,10 @@ Security notes:
 - Saving rewrites the config file and drops its comments. The file keeps its
   permissions (a new one is owner-only) and a symlinked config is written
   through to its target.
-- The admin listener has no TLS yet, so its address must be loopback
-  (`127.0.0.1` or `::1`). To listen elsewhere, behind a trusted private network
-  or a TLS proxy, set `allow_remote = true` in `[admin]`.
+- Over plain HTTP the admin listener must be loopback (`127.0.0.1` or
+  `::1`). Add `[admin.tls]` to serve it over HTTPS on any address, or set
+  `allow_remote = true` in `[admin]` to accept plain HTTP behind a trusted
+  private network or a TLS proxy.
 
 ### Admin API
 
@@ -157,15 +161,18 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `access_log` | one JSON log line per request on stdout (default `true`) |
 | | `engine` | `"core"` (default) or `"pingora"` |
 | | `work_stealing` | let idle threads take queued work from busy ones (default `true`); see [bench](bench/README.md) before turning it off |
-| `[server.tls]` | `listen`, `cert_file`, `key_file` | HTTPS listener (optional): `ip:port`, and PEM files for the certificate chain and private key, reloaded when they change (core engine); the plain `listen` keeps serving HTTP |
-| `[server.tls.acme]` | `domains`, `cache_dir`, `terms_agreed` | get the certificate over ACME instead of from files (core engine): the names on it, a private folder for the keys, and `true` once you accept the certificate authority's terms |
+| `[server.tls]` | `listen`, `cert_file`, `key_file` | HTTPS listener (optional): `ip:port`, and PEM files for the certificate chain and private key, reloaded when they change; the plain `listen` keeps serving HTTP |
+| `[server.tls.acme]` | `domains`, `cache_dir`, `terms_agreed` | get the certificate over ACME instead of from files: the names on it, a private folder for the keys, and `true` once you accept the certificate authority's terms |
 | | `contact`, `directory`, `ca_file` | email addresses for the account, the ACME directory URL (default Let's Encrypt), and extra roots to trust for a private certificate authority |
 | | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
-| `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback |
-| | `allow_remote` | allow a non-loopback admin address (default `false`) |
+| `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
+| | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
+| `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |
+| | `server_certificate` | `true` to use `[server.tls]`'s certificate (files or ACME) instead |
 | `[metrics]` | `listen` | address for `GET /metrics` in Prometheus's text format (optional, no token); must be loopback |
 | | `allow_remote` | allow a non-loopback metrics address, for a private network (default `false`) |
+| `[metrics.tls]` | `cert_file`, `key_file`, `server_certificate` | serve metrics over HTTPS, as for `[admin.tls]`; it adds no token, so a non-loopback address still needs `allow_remote` |
 | `[tracing]` | `endpoint` | OTLP/HTTP traces URL of a collector, for example `http://127.0.0.1:4318/v1/traces` (optional) |
 | | `service_name`, `sample_ratio` | `service.name` on every span (default `dwarpal`), and the share of new traces to record, 0 to 1 (default `1`; a caller's `traceparent` decides for its own trace) |
 | | `headers` | extra headers to the collector, such as an API key |
@@ -223,6 +230,7 @@ is merged:
 |---|---|---:|---:|---:|
 | #16 OpenTelemetry tracing | this build against main, HTTP, median of 3 | +4% | +1% | +6% |
 | #16 OpenTelemetry tracing | every request traced against tracing off | −17% | −1% | −8% |
+| #17 HTTPS for admin and metrics, certificates on Pingora | this build against main, HTTPS, median of 3 (256 run again: the first had a noisy low) | −1% | 0% | −1% |
 
 ## Design
 

@@ -290,7 +290,8 @@ impl Shared {
         cfg.validate()?;
         let old = self.current();
         if cfg.server.listen != old.cfg.server.listen
-            || cfg.admin.as_ref().map(|a| &a.listen) != old.cfg.admin.as_ref().map(|a| &a.listen)
+            || cfg.admin.as_ref().map(|a| (&a.listen, &a.tls))
+                != old.cfg.admin.as_ref().map(|a| (&a.listen, &a.tls))
             || cfg.metrics != old.cfg.metrics
         {
             return Err(ApplyError::NeedsRestart(

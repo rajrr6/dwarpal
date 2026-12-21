@@ -11,10 +11,16 @@ listen = "0.0.0.0:8080"
 # Admin API and dashboard: off unless this section is present.
 # Make a token with `dwarpal new-key`, keep the key line somewhere safe and
 # put the sha256 line here. The address must be loopback (127.0.0.1 or ::1)
-# unless `allow_remote = true` is set: the admin API has no TLS yet.
+# unless [admin.tls] is set (or `allow_remote = true`, for plain HTTP
+# behind a private network or a TLS proxy).
 # [admin]
 # listen = "127.0.0.1:9901"
 # token_sha256 = "<sha256 from dwarpal new-key>"
+# [admin.tls]
+# cert_file = "/etc/dwarpal/admin.pem"
+# key_file = "/etc/dwarpal/admin.key"
+# # or, to use [server.tls]'s certificate (files or ACME):
+# # server_certificate = true
 
 # Prometheus metrics at GET /metrics: off unless this section is present.
 # There is no token, so keep it on loopback unless `allow_remote = true`.

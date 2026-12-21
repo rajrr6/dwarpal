@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dwarpal::admin::AdminApp;
-use dwarpal::config::{Config, Engine};
+use dwarpal::certs::CertResolver;
+use dwarpal::config::{Config, Engine, ListenerTls};
 use dwarpal::runtime::{HealthChecker, Runtime, Shared};
 use dwarpal::{auth, fastcore, proxy};
 use pingora::apps::http_app::HttpServer;
+use pingora::listeners::tls::TlsSettings;
 use pingora::prelude::*;
 use pingora::proxy::http_proxy_service;
 use pingora::services::listening::Service;
@@ -28,6 +30,14 @@ USAGE:
     dwarpal hash-key                   Read an API key on stdin, print its SHA-256
     dwarpal new-key                    Make a random key or admin token and its SHA-256
 ";
+
+/// Pingora TLS settings that take their certificate from `certs`, which
+/// reloads changed files and renews ACME certificates.
+fn tls_settings(certs: Arc<CertResolver>) -> TlsSettings {
+    let mut settings = TlsSettings::intermediate("", "").expect("no files to read");
+    settings.set_cert_resolver(certs);
+    settings
+}
 
 fn config_path(args: &[String]) -> Option<PathBuf> {
     let i = args.iter().position(|a| a == "--config" || a == "-c")?;
@@ -119,7 +129,9 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     let grace_period = cfg.server.grace_period_secs;
     let tls = cfg.server.tls.clone();
     let admin_listen = cfg.admin.as_ref().map(|a| a.listen.clone());
+    let admin_tls = cfg.admin.as_ref().and_then(|a| a.tls.clone());
     let metrics_listen = cfg.metrics.as_ref().map(|m| m.listen.clone());
+    let metrics_tls = cfg.metrics.as_ref().and_then(|m| m.tls.clone());
     let tracing = cfg.tracing.clone();
 
     let mut server = match Server::new(None) {
@@ -162,6 +174,28 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     };
     let shared = Arc::new(Shared::new(runtime, Some(path)));
 
+    // The HTTPS certificate, from files or ACME: one source for the proxy
+    // and for any listener that shares it.
+    let server_certs = match &tls {
+        Some(t) => match dwarpal::certs::resolver_for(t) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    let listener_tls = |section: &str, t: &ListenerTls| -> Result<TlsSettings, String> {
+        let certs = if t.server_certificate {
+            Arc::clone(server_certs.as_ref().expect("validated"))
+        } else {
+            dwarpal::certs::from_files(&t.cert_file, &t.key_file)
+                .map_err(|e| format!("cannot load the {section} certificate: {e}"))?
+        };
+        Ok(tls_settings(certs))
+    };
+
     match engine {
         Engine::Pingora => {
             let mut svc = http_proxy_service(
@@ -169,20 +203,14 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
                 proxy::Gateway::new(Arc::clone(&shared)),
             );
             svc.add_tcp(&listen);
-            if let Some(t) = &tls {
-                match pingora::listeners::tls::TlsSettings::intermediate(&t.cert_file, &t.key_file)
-                {
-                    Ok(mut settings) => {
-                        if t.http2 {
-                            settings.enable_h2();
-                        }
-                        svc.add_tls_with_settings(&t.listen, None, settings);
-                    }
-                    Err(e) => {
-                        eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
-                        return ExitCode::from(1);
-                    }
+            if let (Some(t), Some(certs)) = (&tls, &server_certs) {
+                // The same certificate source as the core engine, so files
+                // are reloaded and ACME works here too.
+                let mut settings = tls_settings(Arc::clone(certs));
+                if t.http2 {
+                    settings.enable_h2();
                 }
+                svc.add_tls_with_settings(&t.listen, None, settings);
             }
             if let Some(t) = threads {
                 svc.threads = Some(t);
@@ -191,21 +219,22 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         }
         Engine::Core => {
             let addr = listen.parse().expect("validated");
-            let tls = match &tls {
-                Some(t) => {
-                    let loaded = dwarpal::certs::resolver_for(t).and_then(|certs| {
+            let tls = match (&tls, &server_certs) {
+                (Some(t), Some(certs)) => {
+                    let certs = Arc::clone(certs);
+                    let loaded = (|| {
                         let tls = fastcore::server_tls_config(Arc::clone(&certs), t.http2)?;
                         let quic = if t.http3 {
                             Some(fastcore::quic_server_config(certs)?)
                         } else {
                             None
                         };
-                        Ok(fastcore::Https {
+                        Ok::<_, std::io::Error>(fastcore::Https {
                             addr: t.listen.parse().expect("validated"),
                             tls,
                             quic,
                         })
-                    });
+                    })();
                     match loaded {
                         Ok(h) => Some(h),
                         Err(e) => {
@@ -214,7 +243,7 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
                         }
                     }
                 }
-                None => None,
+                _ => None,
             };
             if let Err(e) = fastcore::start(Arc::clone(&shared), addr, tls, threads) {
                 eprintln!("dwarpal: cannot listen on {listen}: {e}");
@@ -241,10 +270,25 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
             "admin".to_string(),
             HttpServer::new_app(AdminApp::new(Arc::clone(&shared))),
         );
-        admin.add_tcp(admin_listen);
+        let scheme = match &admin_tls {
+            Some(t) => match listener_tls("admin", t) {
+                Ok(settings) => {
+                    admin.add_tls_with_settings(admin_listen, None, settings);
+                    "https"
+                }
+                Err(e) => {
+                    eprintln!("dwarpal: {e}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => {
+                admin.add_tcp(admin_listen);
+                "http"
+            }
+        };
         admin.threads = Some(1);
         server.add_service(admin);
-        eprintln!("dwarpal admin dashboard on http://{admin_listen}/");
+        eprintln!("dwarpal admin dashboard on {scheme}://{admin_listen}/");
     }
 
     if let Some(metrics_listen) = &metrics_listen {
@@ -260,10 +304,25 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
                 in_flight,
             )),
         );
-        metrics.add_tcp(metrics_listen);
+        let scheme = match &metrics_tls {
+            Some(t) => match listener_tls("metrics", t) {
+                Ok(settings) => {
+                    metrics.add_tls_with_settings(metrics_listen, None, settings);
+                    "https"
+                }
+                Err(e) => {
+                    eprintln!("dwarpal: {e}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => {
+                metrics.add_tcp(metrics_listen);
+                "http"
+            }
+        };
         metrics.threads = Some(1);
         server.add_service(metrics);
-        eprintln!("dwarpal metrics on http://{metrics_listen}/metrics");
+        eprintln!("dwarpal metrics on {scheme}://{metrics_listen}/metrics");
     }
 
     let engine_name = match engine {
