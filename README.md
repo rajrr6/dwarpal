@@ -87,6 +87,9 @@ controls and payments-grade security built in rather than bolted on.
 
 ## Quick start
 
+To try it with Docker in a few minutes, with the dashboard, Prometheus and
+Jaeger, see [docs/QUICKSTART.md](docs/QUICKSTART.md). To build it yourself:
+
 ```sh
 cargo build --release
 ./target/release/dwarpal validate --config examples/gateway.toml
@@ -228,8 +231,9 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[server.tls.acme]` | `domains`, `cache_dir`, `terms_agreed` | get the certificate over ACME instead of from files: the names on it, a private folder for the keys, and `true` once you accept the certificate authority's terms |
 | | `contact`, `directory`, `ca_file` | email addresses for the account, the ACME directory URL (default Let's Encrypt), and extra roots to trust for a private certificate authority |
 | | `challenge` | `"http-01"` (default: the plain listener on port 80), `"tls-alpn-01"` (the HTTPS listener on port 443; core engine) or `"dns-01"` (a TXT record; the only one that gets `*.example.com` wildcards) |
-| `[server.tls.acme.dns]` | `provider` | for `dns-01`: `"cloudflare"` or `"command"` |
-| | `api_token_file` | `cloudflare`: a file holding an API token with DNS edit rights on the zone |
+| `[server.tls.acme.dns]` | `provider` | for `dns-01`: `"cloudflare"`, `"route53"`, `"digitalocean"` or `"command"` |
+| | `api_token_file` | `cloudflare` and `digitalocean`: a file holding an API token with DNS edit rights on the zone |
+| | `hosted_zone_id` | `route53`: the hosted zone to use (default: the public zone that holds the name). Credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary ones, `AWS_SESSION_TOKEN`; they need `route53:ListHostedZonesByName`, `route53:ListResourceRecordSets`, `route53:ChangeResourceRecordSets` and `route53:GetChange` |
 | | `command` | `command`: a program and its arguments, run with `add` or `remove`, the record name and its value; it must exit 0 |
 | | `propagation_secs` | seconds to wait after adding the records before the certificate authority looks (default `30`) |
 | | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
