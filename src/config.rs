@@ -204,16 +204,18 @@ impl AcmeChallenge {
 #[serde(deny_unknown_fields)]
 pub struct DnsConfig {
     pub provider: DnsProvider,
-    /// `cloudflare`: a file holding an API token with DNS edit rights on
-    /// the zone. A file, so the token stays out of the config.
+    /// `cloudflare` and `digitalocean`: a file holding an API token with
+    /// DNS edit rights on the zone. A file, so the token stays out of the
+    /// config. (`route53` reads the usual AWS environment variables.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token_file: Option<String>,
-    /// `cloudflare`: the API base URL, for tests.
-    #[serde(
-        default = "default_cloudflare_api",
-        skip_serializing_if = "is_cloudflare_api"
-    )]
+    /// The provider's API base URL, for tests. Empty: the provider's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_url: String,
+    /// `route53`: the hosted zone to use. Empty: the public zone whose
+    /// name is the longest suffix of the record's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_zone_id: Option<String>,
     /// `command`: a program and its arguments. It is run with `add` or
     /// `remove`, the record name and its value appended, and must exit 0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -229,18 +231,39 @@ pub struct DnsConfig {
 pub enum DnsProvider {
     /// Cloudflare's DNS API.
     Cloudflare,
+    /// AWS Route 53.
+    Route53,
+    /// DigitalOcean's DNS API.
+    Digitalocean,
     /// Any DNS service, through a program of your own.
     Command,
 }
 
-pub const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
-
-fn default_cloudflare_api() -> String {
-    CLOUDFLARE_API.to_string()
+impl DnsProvider {
+    fn as_str(self) -> &'static str {
+        match self {
+            DnsProvider::Cloudflare => "cloudflare",
+            DnsProvider::Route53 => "route53",
+            DnsProvider::Digitalocean => "digitalocean",
+            DnsProvider::Command => "command",
+        }
+    }
 }
 
-fn is_cloudflare_api(v: &str) -> bool {
-    v == CLOUDFLARE_API
+pub const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
+pub const ROUTE53_API: &str = "https://route53.amazonaws.com";
+pub const DIGITALOCEAN_API: &str = "https://api.digitalocean.com/v2";
+
+impl DnsConfig {
+    /// `api_url`, or the provider's own API when it is empty.
+    pub fn api_base(&self) -> &str {
+        match (self.api_url.as_str(), self.provider) {
+            ("", DnsProvider::Cloudflare) => CLOUDFLARE_API,
+            ("", DnsProvider::Route53) => ROUTE53_API,
+            ("", DnsProvider::Digitalocean) => DIGITALOCEAN_API,
+            (url, _) => url,
+        }
+    }
 }
 
 fn default_propagation_secs() -> u64 {
@@ -548,29 +571,46 @@ fn validate_tracing(t: &TracingConfig) -> Result<(), ConfigError> {
 }
 
 fn validate_dns(d: &DnsConfig) -> Result<(), ConfigError> {
-    match d.provider {
-        DnsProvider::Cloudflare => {
-            if d.api_token_file.as_deref().is_none_or(str::is_empty) {
-                return err("server.tls.acme.dns: provider \"cloudflare\" needs api_token_file");
-            }
-            if !d.command.is_empty() {
-                return err("server.tls.acme.dns.command is only for provider \"command\"");
-            }
-            let url = crate::http_client::Url::parse(&d.api_url)
-                .map_err(|e| ConfigError(format!("server.tls.acme.dns.api_url: {e}")))?;
-            if !url.tls && !url.is_loopback() {
-                return err("server.tls.acme.dns.api_url must be https://, except on loopback");
-            }
+    let p = d.provider.as_str();
+    let token_file = matches!(
+        d.provider,
+        DnsProvider::Cloudflare | DnsProvider::Digitalocean
+    );
+    if token_file && d.api_token_file.as_deref().is_none_or(str::is_empty) {
+        return err(format!(
+            "server.tls.acme.dns: provider \"{p}\" needs api_token_file"
+        ));
+    }
+    if !token_file && d.api_token_file.is_some() {
+        return err(
+            "server.tls.acme.dns.api_token_file is only for providers \"cloudflare\" and \"digitalocean\"",
+        );
+    }
+    if d.hosted_zone_id.is_some() && d.provider != DnsProvider::Route53 {
+        return err("server.tls.acme.dns.hosted_zone_id is only for provider \"route53\"");
+    }
+    if let Some(z) = &d.hosted_zone_id
+        && (z.is_empty() || z.len() > 64 || !z.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return err(
+            "server.tls.acme.dns.hosted_zone_id must be letters and digits, like Z0123456789ABC",
+        );
+    }
+    if d.provider == DnsProvider::Command {
+        if d.command.first().is_none_or(|c| c.is_empty()) {
+            return err("server.tls.acme.dns: provider \"command\" needs command");
         }
-        DnsProvider::Command => {
-            if d.command.first().is_none_or(|c| c.is_empty()) {
-                return err("server.tls.acme.dns: provider \"command\" needs command");
-            }
-            if d.api_token_file.is_some() {
-                return err(
-                    "server.tls.acme.dns.api_token_file is only for provider \"cloudflare\"",
-                );
-            }
+        if !d.api_url.is_empty() {
+            return err("server.tls.acme.dns.api_url is not for provider \"command\"");
+        }
+    } else {
+        if !d.command.is_empty() {
+            return err("server.tls.acme.dns.command is only for provider \"command\"");
+        }
+        let url = crate::http_client::Url::parse(d.api_base())
+            .map_err(|e| ConfigError(format!("server.tls.acme.dns.api_url: {e}")))?;
+        if !url.tls && !url.is_loopback() {
+            return err("server.tls.acme.dns.api_url must be https://, except on loopback");
         }
     }
     if d.propagation_secs > 600 {
@@ -1277,6 +1317,57 @@ key_sha256 = "{HASH}"
         }
         let ok = format!("domains = [\"a.example\"]\nchallenge = \"dns-01\"\n{dns_cmd}");
         assert!(cfg("core", &ok).is_ok());
+        // Route 53 and DigitalOcean, and a config written back reads the same.
+        let d01 = "domains = [\"*.example.com\"]\nchallenge = \"dns-01\"\n[server.tls.acme.dns]";
+        for dns in [
+            "provider = \"route53\"",
+            "provider = \"route53\"\nhosted_zone_id = \"Z0123456789ABC\"",
+            "provider = \"digitalocean\"\napi_token_file = \"/t\"",
+        ] {
+            let c = cfg("core", &format!("{d01}\n{dns}")).unwrap();
+            assert_eq!(
+                Config::from_toml(&c.to_toml().unwrap()).unwrap(),
+                c,
+                "{dns}"
+            );
+        }
+        for (acme, want) in [
+            (
+                "provider = \"digitalocean\"",
+                "\"digitalocean\" needs api_token_file",
+            ),
+            (
+                "provider = \"route53\"\napi_token_file = \"/t\"",
+                "only for providers",
+            ),
+            (
+                "provider = \"command\"\ncommand = [\"/h\"]\napi_token_file = \"/t\"",
+                "only for providers",
+            ),
+            (
+                "provider = \"cloudflare\"\napi_token_file = \"/t\"\nhosted_zone_id = \"Z1\"",
+                "only for provider \"route53\"",
+            ),
+            (
+                "provider = \"route53\"\nhosted_zone_id = \"/hostedzone/Z1\"",
+                "letters and digits",
+            ),
+            (
+                "provider = \"route53\"\ncommand = [\"/h\"]",
+                "only for provider \"command\"",
+            ),
+            (
+                "provider = \"command\"\ncommand = [\"/h\"]\napi_url = \"https://x.example\"",
+                "not for provider",
+            ),
+            (
+                "provider = \"route53\"\napi_url = \"http://dns.example\"",
+                "https://",
+            ),
+        ] {
+            let e = cfg("core", &format!("{d01}\n{acme}")).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        }
         assert!(
             cfg(
                 "core",
