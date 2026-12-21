@@ -125,11 +125,12 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     // Pingora otherwise waits 5 minutes after SIGTERM, longer than Docker
     // or systemd wait before killing the process.
     let Some(conf) = Arc::get_mut(&mut server.configuration) else {
-        eprintln!("dwarpal: cannot set the shutdown timeouts");
+        eprintln!("dwarpal: cannot set the server options");
         return ExitCode::from(1);
     };
     conf.grace_period_seconds = Some(cfg.server.grace_period_secs);
     conf.graceful_shutdown_timeout_seconds = Some(cfg.server.shutdown_timeout_secs);
+    conf.work_stealing = cfg.server.work_stealing;
     server.bootstrap();
 
     let runtime = match Runtime::build(cfg) {

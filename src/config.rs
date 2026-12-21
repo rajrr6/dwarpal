@@ -55,6 +55,12 @@ pub struct ServerConfig {
     /// The dashboard's counters work either way.
     #[serde(default = "default_true")]
     pub access_log: bool,
+    /// Let idle worker threads take tasks queued on busy ones. Default true.
+    /// Turning it off gave about 20% more requests per second in our
+    /// benchmark, but load can then sit unevenly on the threads, so measure
+    /// on your own traffic first. Read at start only.
+    #[serde(default = "default_true")]
+    pub work_stealing: bool,
 }
 
 fn default_true() -> bool {
@@ -481,6 +487,7 @@ key_sha256 = "{HASH}"
         assert_eq!(cfg.server.grace_period_secs, 0);
         assert_eq!(cfg.server.shutdown_timeout_secs, 5);
         assert!(cfg.server.access_log);
+        assert!(cfg.server.work_stealing);
         let t = base().replace(
             "[server]\n",
             "[server]\ngrace_period_secs = 3\nshutdown_timeout_secs = 20\n",

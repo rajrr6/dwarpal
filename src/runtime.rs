@@ -296,6 +296,13 @@ impl Shared {
                 "listen addresses changed; restart the gateway to apply them".into(),
             ));
         }
+        if cfg.server.threads != old.cfg.server.threads
+            || cfg.server.work_stealing != old.cfg.server.work_stealing
+        {
+            return Err(ApplyError::NeedsRestart(
+                "server.threads and server.work_stealing apply at start; restart the gateway to change them".into(),
+            ));
+        }
         // Name lookups block, so they run on a blocking thread.
         let (rt, fresh) =
             tokio::task::spawn_blocking(move || Runtime::build_reusing(cfg, Some(&old)))

@@ -133,6 +133,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `consumer_header` | header set for the upstream (default `x-consumer-name`) |
 | | `grace_period_secs` | after SIGTERM, seconds to keep accepting connections while a load balancer drains (default `0`) |
 | | `shutdown_timeout_secs` | then, seconds in-flight requests get to finish (default `5`) |
+| | `access_log` | one JSON log line per request on stdout (default `true`) |
+| | `work_stealing` | let idle threads take queued work from busy ones (default `true`); see [bench](bench/README.md) before turning it off |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback |
 | | `allow_remote` | allow a non-loopback admin address (default `false`) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
