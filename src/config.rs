@@ -17,6 +17,9 @@ pub struct Config {
     /// Admin API and dashboard. Off when this section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<AdminConfig>,
+    /// Prometheus metrics endpoint. Off when this section is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<MetricsConfig>,
     #[serde(default, rename = "upstream")]
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default, rename = "route")]
@@ -76,8 +79,12 @@ pub struct ServerTls {
     /// Address for HTTPS, for example `0.0.0.0:8443`.
     pub listen: String,
     /// PEM file with the certificate chain, server certificate first.
+    /// Checked every 10 seconds; a changed pair is used from the next
+    /// connection on (core engine). Leave out with `acme`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert_file: String,
     /// PEM file with the private key (PKCS#8, PKCS#1 or SEC1).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key_file: String,
     /// Offer HTTP/2 to clients as well as HTTP/1.1 (default `true`).
     #[serde(default = "default_true")]
@@ -86,6 +93,46 @@ pub struct ServerTls {
     /// `false`). Core engine only.
     #[serde(default)]
     pub http3: bool,
+    /// Get the certificate over ACME instead of from files. Core engine
+    /// only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acme: Option<AcmeConfig>,
+}
+
+/// The default ACME directory: Let's Encrypt's production service.
+pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
+
+fn default_acme_directory() -> String {
+    LETS_ENCRYPT.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeConfig {
+    /// The names on the certificate, for example `["api.example.com"]`.
+    /// Each must resolve to this gateway, whose plain HTTP listener must be
+    /// reachable on port 80 for the HTTP-01 challenge.
+    pub domains: Vec<String>,
+    /// Email addresses the certificate authority may write to about the
+    /// account, such as expiry warnings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contact: Vec<String>,
+    /// The ACME directory URL (default: Let's Encrypt). Let's Encrypt's
+    /// staging service, for trying things out, is
+    /// `https://acme-staging-v02.api.letsencrypt.org/directory`.
+    #[serde(default = "default_acme_directory")]
+    pub directory: String,
+    /// Folder for the account key and the certificate, so restarts reuse
+    /// them. Keep it private: it holds private keys.
+    pub cache_dir: String,
+    /// Must be `true`: you agree to the certificate authority's terms of
+    /// service (for Let's Encrypt, its Subscriber Agreement).
+    #[serde(default)]
+    pub terms_agreed: bool,
+    /// A PEM file of extra roots to trust for the ACME directory itself,
+    /// for a private certificate authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -212,6 +259,66 @@ pub struct AdminConfig {
     pub allow_remote: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// Address for `GET /metrics` in Prometheus's text format, for example
+    /// `127.0.0.1:9464`. Read at start only.
+    pub listen: String,
+    /// Allow a listen address other than loopback. The endpoint needs no
+    /// token, so anyone who can reach it can read route names and traffic.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_remote: bool,
+}
+
+fn validate_acme(a: &AcmeConfig, engine: Engine) -> Result<(), ConfigError> {
+    if engine == Engine::Pingora {
+        return err("server.tls.acme needs the core engine");
+    }
+    if a.domains.is_empty() {
+        return err("server.tls.acme.domains needs at least one name");
+    }
+    for d in &a.domains {
+        let ok = !d.is_empty()
+            && d.len() <= 253
+            && d.contains('.')
+            && d.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !ok {
+            return err(format!(
+                "server.tls.acme.domains: '{d}' is not a DNS name (wildcards need DNS challenges, which Dwarpal does not do yet)"
+            ));
+        }
+    }
+    for c in &a.contact {
+        if !c.contains('@') || c.contains(char::is_whitespace) || c.starts_with("mailto:") {
+            return err(format!(
+                "server.tls.acme.contact: '{c}' is not an email address"
+            ));
+        }
+    }
+    if !a.directory.starts_with("https://") {
+        return err("server.tls.acme.directory must be an https:// URL");
+    }
+    if a.cache_dir.is_empty() {
+        return err("server.tls.acme needs cache_dir");
+    }
+    if !a.terms_agreed {
+        return err(
+            "server.tls.acme.terms_agreed must be true: read the certificate authority's terms of \
+             service (for Let's Encrypt, https://letsencrypt.org/repository/) and set it if you agree",
+        );
+    }
+    Ok(())
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -283,6 +390,33 @@ impl Config {
                 return err("admin.token_sha256 must be 64 hex characters");
             }
         }
+        if let Some(m) = &self.metrics {
+            let taken = |addr: SocketAddr| {
+                [
+                    Some(self.server.listen.as_str()),
+                    self.admin.as_ref().map(|a| a.listen.as_str()),
+                ]
+                .into_iter()
+                .chain([self.server.tls.as_ref().map(|t| t.listen.as_str())])
+                .flatten()
+                .any(|l| l.parse::<SocketAddr>().ok() == Some(addr))
+            };
+            match m.listen.parse::<SocketAddr>() {
+                Err(_) => return err(format!("metrics.listen '{}' is not ip:port", m.listen)),
+                Ok(addr) if taken(addr) => {
+                    return err("metrics.listen must differ from the other listen addresses");
+                }
+                Ok(addr) if !addr.ip().is_loopback() && !m.allow_remote => {
+                    return err(format!(
+                        "metrics.listen '{}' is not a loopback address; the metrics endpoint \
+                         needs no token, so keep it on 127.0.0.1 or ::1, or set \
+                         metrics.allow_remote = true for a private network",
+                        m.listen
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
         if let Some(t) = &self.server.tls {
             match t.listen.parse::<SocketAddr>() {
                 Err(_) => return err(format!("server.tls.listen '{}' is not ip:port", t.listen)),
@@ -299,8 +433,15 @@ impl Config {
                 }
                 Ok(_) => {}
             }
-            if t.cert_file.is_empty() || t.key_file.is_empty() {
-                return err("server.tls needs cert_file and key_file");
+            match &t.acme {
+                None if t.cert_file.is_empty() || t.key_file.is_empty() => {
+                    return err("server.tls needs cert_file and key_file, or an acme section");
+                }
+                None => {}
+                Some(_) if !t.cert_file.is_empty() || !t.key_file.is_empty() => {
+                    return err("server.tls takes cert_file and key_file or acme, not both");
+                }
+                Some(a) => validate_acme(a, self.server.engine)?,
             }
             if t.http3 && self.server.engine == Engine::Pingora {
                 return err("server.tls.http3 needs the core engine");
@@ -542,6 +683,71 @@ key_sha256 = "{HASH}"
             let e = Config::from_toml(&with(tls)).unwrap_err();
             assert!(e.0.contains(want), "{e}");
         }
+    }
+
+    #[test]
+    fn checks_acme_settings() {
+        let with = |acme: &str| {
+            base().replace(
+                "listen = \"127.0.0.1:8080\"\n",
+                &format!(
+                    "listen = \"127.0.0.1:8080\"\n\n[server.tls]\nlisten = \"127.0.0.1:8443\"\n\n[server.tls.acme]\n{acme}\n"
+                ),
+            )
+        };
+        let good = "domains = [\"api.example.com\"]\ncache_dir = \"/var/lib/dwarpal\"\nterms_agreed = true";
+        let cfg = Config::from_toml(&with(good)).unwrap();
+        let acme = cfg.server.tls.unwrap().acme.unwrap();
+        assert_eq!(acme.directory, LETS_ENCRYPT);
+        for (acme, want) in [
+            (
+                "domains = [\"api.example.com\"]\ncache_dir = \"/x\"",
+                "terms_agreed must be true",
+            ),
+            (
+                "domains = []\ncache_dir = \"/x\"\nterms_agreed = true",
+                "at least one name",
+            ),
+            (
+                "domains = [\"*.example.com\"]\ncache_dir = \"/x\"\nterms_agreed = true",
+                "not a DNS name",
+            ),
+            (
+                "domains = [\"localhost\"]\ncache_dir = \"/x\"\nterms_agreed = true",
+                "not a DNS name",
+            ),
+            (
+                "domains = [\"a.example\"]\ncache_dir = \"\"\nterms_agreed = true",
+                "needs cache_dir",
+            ),
+            (
+                "domains = [\"a.example\"]\ncache_dir = \"/x\"\nterms_agreed = true\ndirectory = \"http://ca\"",
+                "https://",
+            ),
+            (
+                "domains = [\"a.example\"]\ncache_dir = \"/x\"\nterms_agreed = true\ncontact = [\"mailto:a@b.c\"]",
+                "not an email",
+            ),
+        ] {
+            let e = Config::from_toml(&with(acme)).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        }
+        // Files and ACME together, and ACME on the Pingora engine, are refused.
+        let both = with(good).replace(
+            "listen = \"127.0.0.1:8443\"\n",
+            "listen = \"127.0.0.1:8443\"\ncert_file = \"c\"\nkey_file = \"k\"\n",
+        );
+        assert!(Config::from_toml(&both).unwrap_err().0.contains("not both"));
+        let pingora = with(good).replace("[server.tls]", "engine = \"pingora\"\n\n[server.tls]");
+        assert!(
+            Config::from_toml(&pingora)
+                .unwrap_err()
+                .0
+                .contains("core engine")
+        );
+        // Neither is refused too.
+        let neither = with(good).replace("[server.tls.acme]", "[unused]");
+        assert!(Config::from_toml(&neither).is_err());
     }
 
     #[test]
