@@ -222,12 +222,58 @@ impl Shared {
 
 /// Writes a sibling temp file, then renames it over the target, so a crash
 /// never leaves a half-written config.
+///
+/// The config holds the admin token hash and key hashes, so the new file
+/// keeps the old file's permissions (owner-only, 0600, for a new file), and
+/// a symlinked config is written through to its real file instead of being
+/// replaced by a plain one. The data and the rename are flushed to disk.
 fn write_atomically(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let path = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let old_perms = std::fs::metadata(&path).ok().map(|m| m.permissions());
+
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    // A stale temp file (or something planted at its name) is never reused.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        if let Some(p) = old_perms {
+            f.set_permissions(p)?;
+        }
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            // Flush the rename itself; not every platform can open a directory.
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Background service that runs each upstream's health check on its own
@@ -330,6 +376,43 @@ upstream = "u"
             .unwrap_err();
         assert!(matches!(e, ApplyError::NeedsRestart(_)));
         assert_eq!(shared.current().cfg.routes[0].upstream, "u");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let real = temp_path("perms");
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = temp_path("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        write_atomically(&link, "new").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let mut tmp = real.as_os_str().to_owned();
+        tmp.push(".tmp");
+        assert!(!PathBuf::from(tmp).exists());
+
+        // A new file is owner-only.
+        let fresh = temp_path("fresh");
+        write_atomically(&fresh, "x").unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        for p in [&real, &link, &fresh] {
+            std::fs::remove_file(p).ok();
+        }
     }
 
     #[tokio::test]
