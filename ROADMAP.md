@@ -16,10 +16,16 @@ and to prove each claim with numbers anyone can reproduce.
   switch (about 20% more again, with less even load).
 - **v0.5:** Dwarpal's own proxy core, now the default engine:
   one worker per CPU core like NGINX, 2.3 to 2.7 times the Pingora engine and
-  between 6% behind and 11% ahead of NGINX on the benchmark machine. Pingora stays
+  between 6% behind and 11% ahead of NGINX on Alpine on the benchmark machine
+  (within about 8% either way of NGINX on Debian, v0.7). Pingora stays
   as the `pingora` engine.
-- **v0.6 (this round):** TLS to upstreams and WebSocket upgrades in the core
+- **v0.6:** TLS to upstreams and WebSocket upgrades in the core
   engine, so it covers everything the Pingora engine did.
+- **v0.7:** HTTPS listeners (`[server.tls]`) on both engines,
+  and HTTPS benchmarks against NGINX.
+- **v0.8:** HTTP/2 for clients on the HTTPS listener, on both
+  engines, and HTTP/2 benchmarks against NGINX.
+- **v0.9 (this round):** HTTP/3 over QUIC for clients in the core engine.
 
 ## Where Dwarpal can win
 
@@ -29,7 +35,7 @@ and to prove each claim with numbers anyone can reproduce.
 | 2 | Connection reuse | Each worker process keeps its own upstream keep-alive pool | Pingora shares one pool across threads. Cloudflare reported large CPU and memory savings from this when it replaced NGINX with Pingora; measure it for Dwarpal |
 | 3 | Safe plugins | Extensions are C modules, njs or Lua (via OpenResty) | WebAssembly plugins: sandboxed, any language, hot-loaded |
 | 4 | Built-in observability | Basic status page; tracing and metrics need extra modules | OpenTelemetry traces and Prometheus metrics on by default |
-| 5 | Automatic HTTPS | ACME certificates need a separate module or tool | Certificates issued and renewed by themselves, plus HTTP/3 to match NGINX |
+| 5 | Automatic HTTPS | ACME certificates need a separate module or tool | Certificates issued and renewed by themselves (HTTP/3 is already in) |
 | 6 | AI and fintech traffic | Not built in | Token-based limits and LLM provider routing; mTLS, request signing, JWT |
 
 ## Proof
@@ -48,8 +54,8 @@ and to prove each claim with numbers anyone can reproduce.
    dedicated hardware with 8 or more cores and a faster upstream, with
    several runs, before any claim of beating NGINX.
 2. Prometheus metrics and OpenTelemetry tracing.
-3. TLS on all listeners, then HTTP/2 for clients, automatic certificates and
-   live certificate reload.
+3. Automatic certificates and live
+   certificate reload, and TLS for the admin listener.
 4. WebAssembly plugins.
 5. AI-aware limits and LLM routing.
 6. mTLS, request signing, JWT; fuzzing and security review.

@@ -1,0 +1,53 @@
+name: Benchmark
+
+# Started by hand from the Actions tab ("Run workflow"). GitHub's hosted
+# runners are shared virtual machines too, so treat these numbers as a
+# second opinion, not dedicated hardware.
+on:
+  workflow_dispatch:
+    inputs:
+      gateways:
+        description: "Targets to compare (any of: dwarpal nginx kong dwarpal-pingora)"
+        default: "dwarpal nginx"
+      runs:
+        description: "How many times to repeat the whole benchmark"
+        default: "5"
+      duration:
+        description: "Load per run and concurrency level"
+        default: "20s"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install oha and taskset
+        run: |
+          cargo install oha --locked --version 1.17.0
+          sudo apt-get install -y util-linux
+      - name: Check the runner
+        run: |
+          nproc
+          if [ "$(nproc)" -lt 4 ]; then echo "needs at least 4 CPUs" >&2; exit 1; fi
+      - name: Build the Dwarpal image
+        run: docker build -t dwarpal:bench .
+      - name: Run the benchmark
+        env:
+          RUNS: ${{ inputs.runs }}
+          DURATION: ${{ inputs.duration }}
+          GATEWAYS: ${{ inputs.gateways }}
+          OUT: results/actions-${{ github.run_id }}
+        run: bench/repeat.sh $GATEWAYS
+      - name: Show the summary
+        if: always()
+        run: cat bench/results/actions-${{ github.run_id }}/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-results
+          path: bench/results/actions-${{ github.run_id }}
