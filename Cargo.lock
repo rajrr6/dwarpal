@@ -588,19 +588,23 @@ dependencies = [
 
 [[package]]
 name = "dwarpal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "bytes",
  "dashmap 6.2.1",
  "env_logger",
+ "getrandom 0.4.4",
  "hex",
+ "http",
  "log",
  "pingora",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
+ "tokio",
  "toml",
  "uuid",
 ]

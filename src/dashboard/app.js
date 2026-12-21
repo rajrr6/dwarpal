@@ -1,0 +1,324 @@
+// Copyright 2026 The Dwarpal Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Dwarpal admin dashboard. Plain JavaScript, no build step, no third-party
+// code. All data is written with textContent, never as HTML.
+"use strict";
+
+const state = { token: sessionStorage.getItem("dwarpal-token") || "", config: null, last: null, timer: null };
+const $ = (sel) => document.querySelector(sel);
+// Form fields by name. (form.name would clash with the form's own name property.)
+const el = (form, name) => form.elements.namedItem(name);
+
+async function api(method, path, body) {
+  const res = await fetch("/api/" + path, {
+    method,
+    headers: Object.assign({ authorization: "Bearer " + state.token },
+      body === undefined ? {} : { "content-type": "application/json" }),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = {};
+  try { data = await res.json(); } catch (_) { /* empty body */ }
+  if (res.status === 401) { signOut("Your admin token was not accepted."); throw new Error("unauthorized"); }
+  if (!res.ok) throw new Error(data.message || ("HTTP " + res.status));
+  return data;
+}
+
+function toast(msg, bad) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = "toast" + (bad ? " bad" : "");
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { t.hidden = true; }, 4000);
+}
+
+function cell(tr, text, cls) {
+  const td = document.createElement("td");
+  td.textContent = text === null || text === undefined ? "" : String(text);
+  if (cls) td.className = cls;
+  tr.appendChild(td);
+  return td;
+}
+
+function button(td, label, cls, onClick) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = label;
+  b.className = cls;
+  b.addEventListener("click", onClick);
+  td.appendChild(b);
+  td.appendChild(document.createTextNode(" "));
+}
+
+function fill(tbody, rows, render) {
+  tbody.replaceChildren();
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    render(tr, r);
+    tbody.appendChild(tr);
+  }
+}
+
+const limitText = (l) => (l ? l.requests_per_second + "/s, burst " + l.burst : "");
+const list = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
+function limitFrom(form) {
+  const rps = el(form, "rps").value.trim();
+  if (rps === "") return null;
+  return { requests_per_second: Number(rps), burst: Number(el(form, "burst").value || 1) };
+}
+
+// ---- sign in -------------------------------------------------------------
+
+function signOut(msg) {
+  state.token = "";
+  sessionStorage.removeItem("dwarpal-token");
+  clearInterval(state.timer);
+  $("#tabs").hidden = true;
+  document.querySelectorAll(".tab").forEach((s) => (s.hidden = true));
+  $("#login").hidden = false;
+  $("#login-error").textContent = msg || "";
+}
+
+async function signIn() {
+  try {
+    await api("GET", "status");
+  } catch (e) {
+    if (e.message !== "unauthorized") $("#login-error").textContent = e.message;
+    return;
+  }
+  sessionStorage.setItem("dwarpal-token", state.token);
+  $("#login").hidden = true;
+  $("#tabs").hidden = false;
+  show("overview");
+  await loadConfig();
+  await refresh();
+  state.timer = setInterval(refresh, 2000);
+}
+
+$("#login-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  state.token = $("#token").value;
+  $("#token").value = "";
+  signIn();
+});
+$("#logout").addEventListener("click", () => signOut());
+
+// ---- tabs ------------------------------------------------------------------
+
+function show(tab) {
+  document.querySelectorAll(".tab").forEach((s) => (s.hidden = s.id !== tab));
+  document.querySelectorAll("#tabs button[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  if (tab === "settings") loadStatus();
+}
+document.querySelectorAll("#tabs button[data-tab]").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
+
+// ---- overview ----------------------------------------------------------------
+
+async function refresh() {
+  if ($("#pause").checked) return;
+  let stats, health;
+  try {
+    [stats, health] = await Promise.all([api("GET", "stats"), api("GET", "health")]);
+  } catch (e) { return; }
+  const now = Date.now();
+  const sum = (k) => stats.routes.reduce((a, r) => a + r[k], 0);
+  $("#c-total").textContent = stats.total_requests;
+  if (state.last) {
+    const dt = (now - state.last.at) / 1000;
+    $("#c-rps").textContent = Math.max(0, (stats.total_requests - state.last.total) / dt).toFixed(1);
+  }
+  state.last = { at: now, total: stats.total_requests };
+  const errs = sum("status_5xx");
+  $("#c-err").textContent = stats.total_requests ? ((100 * errs) / stats.total_requests).toFixed(1) + "%" : "0%";
+  $("#c-rl").textContent = sum("rate_limited");
+  $("#c-auth").textContent = sum("auth_failed");
+  const up = stats.uptime_secs;
+  $("#c-up").textContent = up >= 3600 ? Math.floor(up / 3600) + "h " + Math.floor((up % 3600) / 60) + "m" : up >= 60 ? Math.floor(up / 60) + "m" : up + "s";
+
+  fill($("#t-routes tbody"), stats.routes, (tr, r) => {
+    cell(tr, r.route);
+    for (const k of ["requests", "status_2xx", "status_4xx", "status_5xx", "rate_limited", "auth_failed", "upstream_errors"]) cell(tr, r[k], "num");
+    cell(tr, r.avg_ms.toFixed(1), "num");
+  });
+  const targets = [];
+  for (const u of health) for (const t of u.targets) targets.push({ u: u.upstream, t: t.address, ok: t.healthy, checks: u.checks_enabled });
+  fill($("#t-health tbody"), targets, (tr, r) => {
+    cell(tr, r.u);
+    cell(tr, r.t);
+    cell(tr, r.checks ? (r.ok ? "healthy" : "down") : "not checked", r.checks ? (r.ok ? "ok" : "bad") : "muted");
+  });
+  fill($("#t-recent tbody"), stats.recent.slice(0, 50), (tr, r) => {
+    cell(tr, r.ts.slice(11, 23));
+    cell(tr, r.method);
+    cell(tr, r.path);
+    cell(tr, r.route || "");
+    cell(tr, r.consumer || "");
+    cell(tr, r.status, r.status >= 500 ? "num bad" : r.status >= 400 ? "num" : "num ok");
+    cell(tr, r.duration_ms.toFixed(1), "num");
+    cell(tr, r.outcome);
+  });
+}
+
+// ---- config tables -------------------------------------------------------------
+
+async function loadConfig() {
+  state.config = await api("GET", "config");
+  const c = state.config;
+
+  fill($("#t-route-list tbody"), c.routes, (tr, r) => {
+    cell(tr, r.name);
+    cell(tr, r.host || "any");
+    cell(tr, r.path_prefix + (r.strip_prefix ? " (stripped)" : ""));
+    cell(tr, r.methods.length ? r.methods.join(", ") : "any");
+    cell(tr, r.upstream);
+    cell(tr, r.auth);
+    cell(tr, limitText(r.rate_limit));
+    const td = cell(tr, "");
+    button(td, "Edit", "secondary", () => editRoute(r));
+    button(td, "Delete", "danger", () => remove("routes", r.name));
+  });
+  const sel = el($("#route-form"), "upstream");
+  sel.replaceChildren();
+  for (const u of c.upstreams) {
+    const o = document.createElement("option");
+    o.value = u.name;
+    o.textContent = u.name;
+    sel.appendChild(o);
+  }
+
+  fill($("#t-up-list tbody"), c.upstreams, (tr, u) => {
+    cell(tr, u.name);
+    cell(tr, u.targets.join(", "));
+    cell(tr, u.tls ? "on (" + u.sni + ")" : "off");
+    cell(tr, u.health_check_interval_secs ? u.health_check_interval_secs + "s" : "off");
+    const td = cell(tr, "");
+    button(td, "Edit", "secondary", () => editUpstream(u));
+    button(td, "Delete", "danger", () => remove("upstreams", u.name));
+  });
+
+  fill($("#t-key-list tbody"), c.api_keys, (tr, k) => {
+    cell(tr, k.name);
+    cell(tr, k.routes.length ? k.routes.join(", ") : "all key routes");
+    cell(tr, limitText(k.rate_limit) || "route's limit");
+    const td = cell(tr, "");
+    button(td, "Delete", "danger", () => remove("keys", k.name));
+  });
+}
+
+async function remove(kind, name) {
+  if (!confirm("Delete " + kind.replace(/s$/, "") + " '" + name + "'? This takes effect at once.")) return;
+  try {
+    await api("DELETE", kind + "/" + encodeURIComponent(name));
+    toast("Deleted " + name + ".");
+    await loadConfig();
+  } catch (e) { toast(e.message, true); }
+}
+
+function editRoute(r) {
+  const f = $("#route-form");
+  el(f, "name").value = r.name;
+  el(f, "path_prefix").value = r.path_prefix;
+  el(f, "host").value = r.host || "";
+  el(f, "methods").value = r.methods.join(", ");
+  el(f, "upstream").value = r.upstream;
+  el(f, "auth").value = r.auth;
+  el(f, "rps").value = r.rate_limit ? r.rate_limit.requests_per_second : "";
+  el(f, "burst").value = r.rate_limit ? r.rate_limit.burst : "";
+  el(f, "strip_prefix").checked = r.strip_prefix;
+  f.scrollIntoView({ behavior: "smooth" });
+}
+
+$("#route-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const route = {
+    name: el(f, "name").value.trim(),
+    path_prefix: el(f, "path_prefix").value.trim(),
+    methods: list(el(f, "methods").value).map((m) => m.toUpperCase()),
+    upstream: el(f, "upstream").value,
+    strip_prefix: el(f, "strip_prefix").checked,
+    auth: el(f, "auth").value,
+  };
+  if (el(f, "host").value.trim()) route.host = el(f, "host").value.trim();
+  const l = limitFrom(f);
+  if (l) route.rate_limit = l;
+  try {
+    await api("PUT", "routes/" + encodeURIComponent(route.name), route);
+    toast("Saved route " + route.name + ". It is live now.");
+    f.reset();
+    await loadConfig();
+  } catch (err) { toast(err.message, true); }
+});
+
+function editUpstream(u) {
+  const f = $("#up-form");
+  el(f, "name").value = u.name;
+  el(f, "targets").value = u.targets.join(", ");
+  el(f, "interval").value = u.health_check_interval_secs;
+  el(f, "sni").value = u.sni;
+  el(f, "tls").checked = u.tls;
+  f.scrollIntoView({ behavior: "smooth" });
+}
+
+$("#up-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const up = {
+    name: el(f, "name").value.trim(),
+    targets: list(el(f, "targets").value),
+    tls: el(f, "tls").checked,
+    sni: el(f, "sni").value.trim(),
+    health_check_interval_secs: Number(el(f, "interval").value || 0),
+  };
+  try {
+    await api("PUT", "upstreams/" + encodeURIComponent(up.name), up);
+    toast("Saved upstream " + up.name + ".");
+    f.reset();
+    await loadConfig();
+  } catch (err) { toast(err.message, true); }
+});
+
+$("#key-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const body = { name: el(f, "name").value.trim(), routes: list(el(f, "routes").value) };
+  const l = limitFrom(f);
+  if (l) body.rate_limit = l;
+  try {
+    const r = await api("POST", "keys", body);
+    $("#new-key-name").textContent = r.name;
+    $("#new-key-value").textContent = r.key;
+    $("#new-key").hidden = false;
+    f.reset();
+    await loadConfig();
+  } catch (err) { toast(err.message, true); }
+});
+
+// ---- settings -------------------------------------------------------------------
+
+async function loadStatus() {
+  try {
+    const s = await api("GET", "status");
+    const dl = $("#status");
+    dl.replaceChildren();
+    const rows = [["Version", s.version], ["Proxy listens on", s.listen], ["Config file", s.config_file || "none (changes kept in memory)"],
+      ["Routes", s.counts.routes], ["Upstreams", s.counts.upstreams], ["API keys", s.counts.api_keys]];
+    for (const [k, v] of rows) {
+      const dt = document.createElement("dt"); dt.textContent = k;
+      const dd = document.createElement("dd"); dd.textContent = v;
+      dl.append(dt, dd);
+    }
+  } catch (_) { /* shown by api() */ }
+}
+
+$("#reload").addEventListener("click", async () => {
+  try {
+    await api("POST", "reload");
+    toast("Reloaded the config file.");
+    await loadConfig();
+    await loadStatus();
+  } catch (err) { toast(err.message, true); }
+});
+
+if (state.token) signIn();

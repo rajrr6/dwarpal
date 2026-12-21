@@ -8,8 +8,11 @@
 //! with unit tests, and `proxy` only wires those decisions into Pingora.
 
 pub mod access_log;
+pub mod admin;
 pub mod auth;
 pub mod config;
 pub mod proxy;
 pub mod ratelimit;
 pub mod router;
+pub mod runtime;
+pub mod stats;

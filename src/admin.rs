@@ -1,0 +1,745 @@
+// Copyright 2026 The Dwarpal Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Admin API and web dashboard, served on their own listener.
+//!
+//! Every `/api` call needs `Authorization: Bearer <admin token>`; the token
+//! is stored only as a SHA-256 hash in the config. The dashboard's static
+//! files are public, but they hold no data: the browser fetches everything
+//! through the API with the token the operator types in.
+//!
+//! Each change to routes, upstreams or keys is validated, applied without a
+//! restart, saved to the config file and written to the audit log.
+
+use crate::access_log;
+use crate::auth;
+use crate::config::{
+    ApiKeyConfig, Config, RateLimitConfig, RouteConfig, UpstreamConfig, valid_name,
+};
+use crate::runtime::{ApplyError, Runtime, Shared};
+use async_trait::async_trait;
+use http::Response;
+use pingora::apps::http_app::ServeHttp;
+use pingora::protocols::http::ServerSession;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::sync::Arc;
+use subtle::ConstantTimeEq;
+
+const INDEX_HTML: &str = include_str!("dashboard/index.html");
+const APP_JS: &str = include_str!("dashboard/app.js");
+const APP_CSS: &str = include_str!("dashboard/app.css");
+
+/// Largest request body the admin API reads.
+const MAX_BODY: usize = 1024 * 1024;
+
+/// Failed admin logins allowed per client IP: a burst of 10, then one
+/// every 6 seconds.
+const LOGIN_LIMIT: crate::config::RateLimitConfig = crate::config::RateLimitConfig {
+    requests_per_second: 1.0 / 6.0,
+    burst: 10,
+};
+
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+                   img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+pub struct AdminApp {
+    shared: Arc<Shared>,
+}
+
+impl AdminApp {
+    pub fn new(shared: Arc<Shared>) -> AdminApp {
+        AdminApp { shared }
+    }
+}
+
+/// A plain request, so routing can be unit tested without a socket.
+pub struct AdminRequest {
+    pub method: String,
+    pub path: String,
+    pub authorization: Option<String>,
+    pub client_ip: String,
+    pub body: Vec<u8>,
+}
+
+pub struct AdminResponse {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+fn json_response(status: u16, v: Value) -> AdminResponse {
+    AdminResponse {
+        status,
+        content_type: "application/json",
+        body: v.to_string().into_bytes(),
+    }
+}
+
+fn error_response(status: u16, error: &str, message: impl Into<String>) -> AdminResponse {
+    json_response(status, json!({ "error": error, "message": message.into() }))
+}
+
+fn apply_error(e: ApplyError) -> AdminResponse {
+    match e {
+        ApplyError::Invalid(m) => error_response(400, "invalid_config", m),
+        ApplyError::NeedsRestart(m) => error_response(409, "needs_restart", m),
+        ApplyError::Io(m) => error_response(500, "io_error", m),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewKey {
+    name: String,
+    #[serde(default)]
+    routes: Vec<String>,
+    #[serde(default)]
+    rate_limit: Option<RateLimitConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyUpdate {
+    #[serde(default)]
+    routes: Vec<String>,
+    #[serde(default)]
+    rate_limit: Option<RateLimitConfig>,
+}
+
+/// A config view for the dashboard. Key hashes are left out: they are not
+/// needed to manage keys, and there is no reason to hand them out.
+fn public_config(cfg: &Config) -> Value {
+    json!({
+        "server": cfg.server,
+        "admin": cfg.admin.as_ref().map(|a| json!({ "listen": a.listen })),
+        "upstreams": cfg.upstreams,
+        "routes": cfg.routes,
+        "api_keys": cfg.api_keys.iter().map(|k| json!({
+            "name": k.name,
+            "routes": k.routes,
+            "rate_limit": k.rate_limit,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn summary(rt: &Runtime) -> Value {
+    json!({
+        "upstreams": rt.cfg.upstreams.len(),
+        "routes": rt.cfg.routes.len(),
+        "api_keys": rt.cfg.api_keys.len(),
+    })
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, AdminResponse> {
+    serde_json::from_slice(body).map_err(|e| error_response(400, "invalid_json", e.to_string()))
+}
+
+/// A new API key: `dwp_` and 64 hex characters (256 random bits).
+fn generate_key() -> Result<String, AdminResponse> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).map_err(|_| error_response(500, "rng_error", "no random source"))?;
+    Ok(format!("dwp_{}", hex::encode(b)))
+}
+
+fn audit(client_ip: &str, action: &str, target: &str, ok: bool, detail: &str) {
+    let line = json!({
+        "ts": access_log::now_rfc3339(),
+        "kind": "admin_audit",
+        "client_ip": client_ip,
+        "action": action,
+        "target": target,
+        "ok": ok,
+        "detail": detail,
+    });
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+}
+
+impl AdminApp {
+    fn authorized(&self, rt: &Runtime, header: Option<&str>) -> bool {
+        let Some(admin) = &rt.cfg.admin else {
+            return false;
+        };
+        let Some(token) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
+            return false;
+        };
+        let Ok(want) = hex::decode(admin.token_sha256.to_ascii_lowercase()) else {
+            return false;
+        };
+        let got = auth::hash_key(token.trim());
+        want.len() == 32 && bool::from(got.ct_eq(want.as_slice()))
+    }
+
+    /// Routes one admin request. Public so tests can call it directly.
+    pub async fn handle(&self, req: AdminRequest) -> AdminResponse {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/") | ("GET", "/index.html") => {
+                return AdminResponse {
+                    status: 200,
+                    content_type: "text/html; charset=utf-8",
+                    body: INDEX_HTML.into(),
+                };
+            }
+            ("GET", "/app.js") => {
+                return AdminResponse {
+                    status: 200,
+                    content_type: "text/javascript; charset=utf-8",
+                    body: APP_JS.into(),
+                };
+            }
+            ("GET", "/app.css") => {
+                return AdminResponse {
+                    status: 200,
+                    content_type: "text/css; charset=utf-8",
+                    body: APP_CSS.into(),
+                };
+            }
+            _ => {}
+        }
+        if !req.path.starts_with("/api/") {
+            return error_response(404, "not_found", "no such page");
+        }
+
+        let rt = self.shared.current();
+        let throttle_key = format!("admin-login|{}", req.client_ip);
+        if !self.shared.limiter.has_token(&throttle_key, &LOGIN_LIMIT) {
+            return error_response(
+                429,
+                "too_many_attempts",
+                "too many failed logins; wait and try again",
+            );
+        }
+        if !self.authorized(&rt, req.authorization.as_deref()) {
+            self.shared.limiter.check(&throttle_key, &LOGIN_LIMIT);
+            audit(
+                &req.client_ip,
+                "login",
+                "",
+                false,
+                "bad or missing admin token",
+            );
+            return error_response(401, "unauthorized", "missing or invalid admin token");
+        }
+
+        let segments: Vec<&str> = req.path.trim_start_matches("/api/").split('/').collect();
+        let method = req.method.as_str();
+        let ip = req.client_ip.as_str();
+        match (method, segments.as_slice()) {
+            ("GET", ["status"]) => json_response(
+                200,
+                json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "config_file": self.shared.config_path.as_ref().map(|p| p.display().to_string()),
+                    "listen": rt.cfg.server.listen,
+                    "counts": summary(&rt),
+                }),
+            ),
+            ("GET", ["config"]) => json_response(200, public_config(&rt.cfg)),
+            ("GET", ["stats"]) => json_response(200, json!(self.shared.stats.snapshot())),
+            ("GET", ["health"]) => json_response(200, json!(rt.health())),
+            ("POST", ["reload"]) => {
+                let r = self.shared.reload_from_file().await;
+                audit(
+                    ip,
+                    "reload",
+                    "",
+                    r.is_ok(),
+                    &r.as_ref().err().map(|e| e.to_string()).unwrap_or_default(),
+                );
+                match r {
+                    Ok(rt) => {
+                        json_response(200, json!({ "reloaded": true, "counts": summary(&rt) }))
+                    }
+                    Err(e) => apply_error(e),
+                }
+            }
+
+            ("PUT", ["routes", name]) => {
+                let route: RouteConfig = match parse(&req.body) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                if route.name != *name {
+                    return error_response(
+                        400,
+                        "name_mismatch",
+                        "name in the body must match the URL",
+                    );
+                }
+                let name = name.to_string();
+                self.change(ip, "put_route", &name, move |c| {
+                    match c.routes.iter_mut().find(|r| r.name == route.name) {
+                        Some(r) => *r = route,
+                        None => c.routes.push(route),
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("DELETE", ["routes", name]) => {
+                let name = name.to_string();
+                self.change(ip, "delete_route", &name.clone(), move |c| {
+                    let before = c.routes.len();
+                    c.routes.retain(|r| r.name != name);
+                    if c.routes.len() == before {
+                        return Err(ApplyError::Invalid(format!("no route named '{name}'")));
+                    }
+                    // Keys scoped to this route lose the scope entry.
+                    for k in &mut c.api_keys {
+                        k.routes.retain(|r| r != &name);
+                    }
+                    Ok(())
+                })
+                .await
+            }
+
+            ("PUT", ["upstreams", name]) => {
+                let up: UpstreamConfig = match parse(&req.body) {
+                    Ok(u) => u,
+                    Err(e) => return e,
+                };
+                if up.name != *name {
+                    return error_response(
+                        400,
+                        "name_mismatch",
+                        "name in the body must match the URL",
+                    );
+                }
+                let name = name.to_string();
+                self.change(ip, "put_upstream", &name, move |c| {
+                    match c.upstreams.iter_mut().find(|u| u.name == up.name) {
+                        Some(u) => *u = up,
+                        None => c.upstreams.push(up),
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("DELETE", ["upstreams", name]) => {
+                let name = name.to_string();
+                self.change(ip, "delete_upstream", &name.clone(), move |c| {
+                    if let Some(r) = c.routes.iter().find(|r| r.upstream == name) {
+                        return Err(ApplyError::Invalid(format!(
+                            "route '{}' still uses upstream '{name}'",
+                            r.name
+                        )));
+                    }
+                    let before = c.upstreams.len();
+                    c.upstreams.retain(|u| u.name != name);
+                    if c.upstreams.len() == before {
+                        return Err(ApplyError::Invalid(format!("no upstream named '{name}'")));
+                    }
+                    Ok(())
+                })
+                .await
+            }
+
+            ("POST", ["keys"]) => {
+                let new: NewKey = match parse(&req.body) {
+                    Ok(k) => k,
+                    Err(e) => return e,
+                };
+                if !valid_name(&new.name) {
+                    return error_response(
+                        400,
+                        "invalid_name",
+                        "names may use only letters, digits, - _ .",
+                    );
+                }
+                let key = match generate_key() {
+                    Ok(k) => k,
+                    Err(e) => return e,
+                };
+                let entry = ApiKeyConfig {
+                    name: new.name.clone(),
+                    key_sha256: auth::hash_key_hex(&key),
+                    rate_limit: new.rate_limit,
+                    routes: new.routes,
+                };
+                let name = new.name.clone();
+                let resp = self
+                    .change(ip, "create_key", &name.clone(), move |c| {
+                        if c.api_keys.iter().any(|k| k.name == name) {
+                            return Err(ApplyError::Invalid(format!(
+                                "a key named '{name}' already exists"
+                            )));
+                        }
+                        c.api_keys.push(entry);
+                        Ok(())
+                    })
+                    .await;
+                if resp.status != 200 {
+                    return resp;
+                }
+                json_response(
+                    200,
+                    json!({
+                        "name": new.name,
+                        "key": key,
+                        "note": "This is the only time the key is shown. Store it now.",
+                    }),
+                )
+            }
+            ("PUT", ["keys", name]) => {
+                let upd: KeyUpdate = match parse(&req.body) {
+                    Ok(k) => k,
+                    Err(e) => return e,
+                };
+                let name = name.to_string();
+                self.change(ip, "update_key", &name.clone(), move |c| {
+                    let k = c
+                        .api_keys
+                        .iter_mut()
+                        .find(|k| k.name == name)
+                        .ok_or_else(|| ApplyError::Invalid(format!("no key named '{name}'")))?;
+                    k.routes = upd.routes;
+                    k.rate_limit = upd.rate_limit;
+                    Ok(())
+                })
+                .await
+            }
+            ("DELETE", ["keys", name]) => {
+                let name = name.to_string();
+                self.change(ip, "delete_key", &name.clone(), move |c| {
+                    let before = c.api_keys.len();
+                    c.api_keys.retain(|k| k.name != name);
+                    if c.api_keys.len() == before {
+                        return Err(ApplyError::Invalid(format!("no key named '{name}'")));
+                    }
+                    Ok(())
+                })
+                .await
+            }
+
+            _ => error_response(404, "not_found", "no such API endpoint"),
+        }
+    }
+
+    async fn change<F>(&self, ip: &str, action: &str, target: &str, f: F) -> AdminResponse
+    where
+        F: FnOnce(&mut Config) -> Result<(), ApplyError>,
+    {
+        let r = self.shared.apply(f).await;
+        audit(
+            ip,
+            action,
+            target,
+            r.is_ok(),
+            &r.as_ref().err().map(|e| e.to_string()).unwrap_or_default(),
+        );
+        match r {
+            Ok(rt) => json_response(200, json!({ "ok": true, "counts": summary(&rt) })),
+            Err(e) => apply_error(e),
+        }
+    }
+}
+
+#[async_trait]
+impl ServeHttp for AdminApp {
+    async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
+        let header = session.req_header();
+        let method = header.method.as_str().to_string();
+        let path = header.uri.path().to_string();
+        let authorization = header
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let client_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.ip().to_string())
+            .unwrap_or_default();
+
+        let mut body = Vec::new();
+        let mut too_big = false;
+        loop {
+            match session.read_request_body().await {
+                Ok(Some(chunk)) => {
+                    if body.len() + chunk.len() > MAX_BODY {
+                        too_big = true;
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    too_big = true;
+                    break;
+                }
+            }
+        }
+
+        let resp = if too_big {
+            session.set_keepalive(None);
+            error_response(
+                413,
+                "body_too_large",
+                "request body is over 1 MiB or unreadable",
+            )
+        } else {
+            self.handle(AdminRequest {
+                method,
+                path,
+                authorization,
+                client_ip,
+                body,
+            })
+            .await
+        };
+
+        let mut b = Response::builder()
+            .status(resp.status)
+            .header("content-type", resp.content_type)
+            .header("content-length", resp.body.len().to_string())
+            .header("cache-control", "no-store")
+            .header("x-content-type-options", "nosniff")
+            .header("x-frame-options", "DENY")
+            .header("referrer-policy", "no-referrer");
+        if resp.content_type.starts_with("text/html") {
+            b = b.header("content-security-policy", CSP);
+        }
+        b.body(resp.body)
+            .unwrap_or_else(|_| Response::new(Vec::new()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::Runtime;
+
+    const TOKEN: &str = "admin-token-for-tests";
+
+    fn app() -> AdminApp {
+        let cfg = Config::from_toml(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:1"
+[admin]
+listen = "127.0.0.1:2"
+token_sha256 = "{}"
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:9"]
+health_check_interval_secs = 0
+[[route]]
+name = "r"
+path_prefix = "/r"
+upstream = "u"
+auth = "api_key"
+[[api_key]]
+name = "k"
+key_sha256 = "{}"
+"#,
+            auth::hash_key_hex(TOKEN),
+            auth::hash_key_hex("k")
+        ))
+        .unwrap();
+        AdminApp::new(Arc::new(Shared::new(Runtime::build(cfg).unwrap(), None)))
+    }
+
+    fn req(method: &str, path: &str, body: &str, token: Option<&str>, ip: &str) -> AdminRequest {
+        AdminRequest {
+            method: method.into(),
+            path: path.into(),
+            authorization: token.map(|t| format!("Bearer {t}")),
+            client_ip: ip.into(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn body(r: &AdminResponse) -> Value {
+        serde_json::from_slice(&r.body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dashboard_is_public_api_is_not() {
+        let a = app();
+        assert_eq!(
+            a.handle(req("GET", "/", "", None, "1.1.1.1")).await.status,
+            200
+        );
+        assert_eq!(
+            a.handle(req("GET", "/api/config", "", None, "1.1.1.1"))
+                .await
+                .status,
+            401
+        );
+        assert_eq!(
+            a.handle(req("GET", "/api/config", "", Some("nope"), "1.1.1.1"))
+                .await
+                .status,
+            401
+        );
+        let ok = a
+            .handle(req("GET", "/api/config", "", Some(TOKEN), "1.1.1.1"))
+            .await;
+        assert_eq!(ok.status, 200);
+        assert!(
+            !String::from_utf8_lossy(&ok.body).contains("key_sha256"),
+            "hashes must not be served"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_logins_are_throttled_per_ip() {
+        let a = app();
+        for _ in 0..10 {
+            assert_eq!(
+                a.handle(req("GET", "/api/stats", "", Some("bad"), "2.2.2.2"))
+                    .await
+                    .status,
+                401
+            );
+        }
+        // Even the right token waits once the IP is over its limit.
+        assert_eq!(
+            a.handle(req("GET", "/api/stats", "", Some(TOKEN), "2.2.2.2"))
+                .await
+                .status,
+            429
+        );
+        assert_eq!(
+            a.handle(req("GET", "/api/stats", "", Some(TOKEN), "3.3.3.3"))
+                .await
+                .status,
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn create_use_and_delete_a_key() {
+        let a = app();
+        let r = a
+            .handle(req(
+                "POST",
+                "/api/keys",
+                r#"{"name":"m","routes":["r"]}"#,
+                Some(TOKEN),
+                "1.1.1.1",
+            ))
+            .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let key = body(&r)["key"].as_str().unwrap().to_string();
+        assert!(key.starts_with("dwp_") && key.len() == 68);
+        let rt = a.shared.current();
+        assert_eq!(rt.keys.authenticate(&key).unwrap().name, "m");
+
+        let dup = a
+            .handle(req(
+                "POST",
+                "/api/keys",
+                r#"{"name":"m"}"#,
+                Some(TOKEN),
+                "1.1.1.1",
+            ))
+            .await;
+        assert_eq!(dup.status, 400);
+
+        let d = a
+            .handle(req("DELETE", "/api/keys/m", "", Some(TOKEN), "1.1.1.1"))
+            .await;
+        assert_eq!(d.status, 200);
+        assert!(a.shared.current().keys.authenticate(&key).is_none());
+    }
+
+    #[tokio::test]
+    async fn routes_and_upstreams_crud() {
+        let a = app();
+        let up = r#"{"name":"v","targets":["127.0.0.1:10"],"health_check_interval_secs":0}"#;
+        assert_eq!(
+            a.handle(req("PUT", "/api/upstreams/v", up, Some(TOKEN), "1.1.1.1"))
+                .await
+                .status,
+            200
+        );
+        let route = r#"{"name":"s","path_prefix":"/s","upstream":"v"}"#;
+        assert_eq!(
+            a.handle(req("PUT", "/api/routes/s", route, Some(TOKEN), "1.1.1.1"))
+                .await
+                .status,
+            200
+        );
+        assert_eq!(a.shared.current().cfg.routes.len(), 2);
+
+        // An upstream in use can't be deleted.
+        let r = a
+            .handle(req(
+                "DELETE",
+                "/api/upstreams/v",
+                "",
+                Some(TOKEN),
+                "1.1.1.1",
+            ))
+            .await;
+        assert_eq!(r.status, 400);
+        assert!(body(&r)["message"].as_str().unwrap().contains("still uses"));
+
+        // A route to an unknown upstream is refused and changes nothing.
+        let bad = r#"{"name":"t","path_prefix":"/t","upstream":"nope"}"#;
+        assert_eq!(
+            a.handle(req("PUT", "/api/routes/t", bad, Some(TOKEN), "1.1.1.1"))
+                .await
+                .status,
+            400
+        );
+        assert_eq!(a.shared.current().cfg.routes.len(), 2);
+
+        // Name in the URL and body must agree.
+        assert_eq!(
+            a.handle(req("PUT", "/api/routes/x", route, Some(TOKEN), "1.1.1.1"))
+                .await
+                .status,
+            400
+        );
+
+        assert_eq!(
+            a.handle(req("DELETE", "/api/routes/s", "", Some(TOKEN), "1.1.1.1"))
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            a.handle(req(
+                "DELETE",
+                "/api/upstreams/v",
+                "",
+                Some(TOKEN),
+                "1.1.1.1"
+            ))
+            .await
+            .status,
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_json_and_unknown_endpoints() {
+        let a = app();
+        assert_eq!(
+            a.handle(req("PUT", "/api/routes/r", "{", Some(TOKEN), "1.1.1.1"))
+                .await
+                .status,
+            400
+        );
+        assert_eq!(
+            a.handle(req("GET", "/api/nothing", "", Some(TOKEN), "1.1.1.1"))
+                .await
+                .status,
+            404
+        );
+        assert_eq!(
+            a.handle(req("GET", "/secret", "", None, "1.1.1.1"))
+                .await
+                .status,
+            404
+        );
+        let r = a
+            .handle(req("POST", "/api/reload", "", Some(TOKEN), "1.1.1.1"))
+            .await;
+        assert_eq!(r.status, 500, "no config file in this test");
+    }
+}

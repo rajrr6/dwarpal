@@ -12,7 +12,7 @@
 - **Room to grow** into AI-aware traffic control and payments-grade security
   without a rewrite.
 
-Non-goals for v0.1: a database, an admin API, a UI, or clustering.
+Non-goals so far: a database or clustering. Config stays one file.
 
 ## Why Pingora
 
@@ -44,8 +44,33 @@ client ──▶ Pingora HTTP service ──▶ Gateway (ProxyHttp)
                                      └─ logging
                                           one JSON access log line
 
-background services: one TCP health check per upstream
+background service: health checker (each upstream on its own interval)
+admin service (own listener): dashboard + /api, behind the admin token
 ```
+
+### Live config and reload
+
+Everything built from one config (router, key store, a load balancer per
+upstream) lives in a `Runtime`. The current runtime sits in an `ArcSwap`;
+each request takes one `Arc` when it starts, so a change never alters the
+rules halfway through a request, and in-flight requests finish on the old
+runtime.
+
+A change (from the admin API or a file reload) runs under one lock:
+copy the config, apply the change, validate it fully, refuse it if the
+listen addresses changed, build the new runtime (resolving targets), run
+one health check, save the file (temp file, then rename), then swap. Any
+failure leaves the running gateway untouched. Rate-limit buckets and
+traffic counters live outside the runtime, so they survive changes.
+
+### Admin
+
+The admin service is a separate Pingora HTTP service on its own address.
+Static dashboard files need no token and hold no data. `/api` needs the
+admin token (hashed in config, compared in constant time); failed attempts
+are throttled per client IP with the same token buckets as the proxy. Each
+change writes an `admin_audit` JSON line. The dashboard is dependency-free
+JavaScript under a CSP that allows only its own files.
 
 | Module | Job |
 |---|---|
@@ -55,6 +80,9 @@ background services: one TCP health check per upstream
 | `ratelimit` | token buckets in a concurrent map, bounded memory |
 | `proxy` | the Pingora `ProxyHttp` implementation |
 | `access_log` | JSON log lines |
+| `runtime` | live config, atomic swap, saving, health checker |
+| `stats` | per-route counters and recent requests |
+| `admin` | admin API, dashboard files, audit log |
 
 ### Routing
 
@@ -82,8 +110,9 @@ dropped. Shared state across instances (for example Redis) is planned.
 
 | Round | Scope |
 |---|---|
-| 1 (this) | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
-| 2 | TLS listener, hot reload, Prometheus metrics, timeouts and retries, HTTP health checks |
+| 1 | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
+| 2 (this) | admin dashboard and API, hot reload, live stats, audit log |
+| next | developer portal; TLS listeners, Prometheus metrics, timeouts and retries, HTTP health checks |
 | 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, PII redaction |
 | 4 | Security: mTLS, HMAC request signing, JWT, IP allow lists, audit log |
 | 5 | WebAssembly plugins, shared rate-limit store |

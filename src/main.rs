@@ -1,12 +1,17 @@
 // Copyright 2026 The Dwarpal Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use dwarpal::admin::AdminApp;
+use dwarpal::runtime::{HealthChecker, Runtime, Shared};
 use dwarpal::{auth, config::Config, proxy};
+use pingora::apps::http_app::HttpServer;
 use pingora::prelude::*;
 use pingora::proxy::http_proxy_service;
+use pingora::services::listening::Service;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 const USAGE: &str = "\
 dwarpal: a config-driven API gateway built on Pingora
@@ -31,7 +36,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             match Config::from_file(&path) {
-                Ok(cfg) => run(cfg),
+                Ok(cfg) => run(cfg, path),
                 Err(e) => {
                     eprintln!("dwarpal: {e}");
                     ExitCode::from(1)
@@ -80,11 +85,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cfg: Config) -> ExitCode {
+fn run(cfg: Config, path: PathBuf) -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let listen = cfg.server.listen.clone();
     let threads = cfg.server.threads;
+    let admin_listen = cfg.admin.as_ref().map(|a| a.listen.clone());
 
     let mut server = match Server::new(None) {
         Ok(s) => s,
@@ -95,22 +101,42 @@ fn run(cfg: Config) -> ExitCode {
     };
     server.bootstrap();
 
-    let (gateway, health_checks) = match proxy::build(cfg) {
-        Ok(v) => v,
+    let runtime = match Runtime::build(cfg) {
+        Ok(rt) => rt,
         Err(e) => {
             eprintln!("dwarpal: cannot resolve upstream targets: {e}");
             return ExitCode::from(1);
         }
     };
-    let mut svc = http_proxy_service(&server.configuration, gateway);
+    let shared = Arc::new(Shared::new(runtime, Some(path)));
+
+    let mut svc = http_proxy_service(
+        &server.configuration,
+        proxy::Gateway::new(Arc::clone(&shared)),
+    );
     svc.add_tcp(&listen);
     if let Some(t) = threads {
         svc.threads = Some(t);
     }
     server.add_service(svc);
-    for hc in health_checks {
-        server.add_service(hc);
+    server.add_service(background_service(
+        "health checks",
+        HealthChecker {
+            shared: Arc::clone(&shared),
+        },
+    ));
+
+    if let Some(admin_listen) = &admin_listen {
+        let mut admin = Service::new(
+            "admin".to_string(),
+            HttpServer::new_app(AdminApp::new(Arc::clone(&shared))),
+        );
+        admin.add_tcp(admin_listen);
+        admin.threads = Some(1);
+        server.add_service(admin);
+        eprintln!("dwarpal admin dashboard on http://{admin_listen}/");
     }
+
     eprintln!("dwarpal listening on {listen}");
     server.run_forever()
 }
