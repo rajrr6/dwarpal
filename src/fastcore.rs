@@ -13,8 +13,10 @@
 //! `Content-Length` and chunked bodies in both directions, and rejects the
 //! header combinations used for request smuggling. It connects to
 //! upstreams over plain TCP or TLS (rustls, with the system's trusted
-//! certificates) and passes WebSocket and other upgrades through. Not yet:
-//! HTTP/2.
+//! certificates) and passes WebSocket and other upgrades through. On the
+//! HTTPS listener it also speaks HTTP/2 to clients (negotiated with ALPN)
+//! and, when turned on, HTTP/3 over QUIC; upstreams are always spoken to
+//! over HTTP/1.1.
 
 use crate::access_log::{self, AccessLog};
 use crate::config::AuthMode;
@@ -22,7 +24,7 @@ use crate::ratelimit::Decision;
 use crate::router::{self, RouteMatch};
 use crate::runtime::{Runtime, Shared};
 use crate::stats::Event;
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -212,11 +214,25 @@ impl pingora::services::background::BackgroundService for Drain {
 
 /// Starts one worker thread per configured thread (default: one per CPU)
 /// on `listen`. The threads run until the process exits.
+/// The HTTPS side of the core engine: TCP with TLS (HTTP/1.1 and HTTP/2)
+/// and, when `quic` is set, HTTP/3 over QUIC on the same address.
+pub struct Https {
+    pub addr: SocketAddr,
+    pub tls: Arc<rustls::ServerConfig>,
+    pub quic: Option<quinn::ServerConfig>,
+}
+
 pub fn start(
     shared: Arc<Shared>,
     listen: SocketAddr,
+    https: Option<Https>,
     threads: Option<usize>,
 ) -> io::Result<Vec<std::thread::JoinHandle<()>>> {
+    if let Some(h) = &https
+        && h.quic.is_some()
+    {
+        let _ = ALT_SVC.set(format!("h3=\":{}\"; ma=86400", h.addr.port()));
+    }
     let threads = threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -229,10 +245,25 @@ pub fn start(
         // them. A single shared socket measured slower, with most
         // connections landing on one worker.
         let listener = bind(listen)?;
+        let tls_listener = match &https {
+            Some(h) => Some((bind(h.addr)?, Arc::clone(&h.tls))),
+            None => None,
+        };
+        // QUIC too gets one UDP socket per worker. The kernel sends all
+        // packets from one client address to the same socket, so a
+        // connection stays on one worker (connection migration is off).
+        let quic = match &https {
+            Some(Https {
+                addr,
+                quic: Some(q),
+                ..
+            }) => Some((bind_udp(*addr)?, q.clone())),
+            _ => None,
+        };
         handles.push(
             std::thread::Builder::new()
                 .name(format!("dwarpal-core-{i}"))
-                .spawn(move || worker_main(shared, listener))?,
+                .spawn(move || worker_main(shared, listener, tls_listener, quic))?,
         );
     }
     Ok(handles)
@@ -249,7 +280,100 @@ fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     Ok(socket.into())
 }
 
-fn worker_main(shared: Arc<Shared>, listener: std::net::TcpListener) {
+fn bind_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+type CertAndKey = (
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+);
+
+fn load_cert_and_key(cert_file: &str, key_file: &str) -> io::Result<CertAndKey> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_file)
+        .and_then(|i| i.collect::<Result<_, _>>())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{cert_file}: {e}")))?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{cert_file}: no certificate found"),
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_file(key_file)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{key_file}: {e}")))?;
+    Ok((certs, key))
+}
+
+/// Reads a certificate chain and private key for the HTTPS listener.
+/// With `http2`, clients may pick HTTP/2 as well as HTTP/1.1.
+pub fn server_tls_config(
+    cert_file: &str,
+    key_file: &str,
+    http2: bool,
+) -> io::Result<Arc<rustls::ServerConfig>> {
+    let (certs, key) = load_cert_and_key(cert_file, key_file)?;
+    // The same crypto provider as for upstream TLS; see `tls_config`.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    config.alpn_protocols = if http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
+    Ok(Arc::new(config))
+}
+
+/// The QUIC side of the HTTPS listener, for HTTP/3: TLS 1.3 only, as QUIC
+/// requires.
+pub fn quic_server_config(cert_file: &str, key_file: &str) -> io::Result<quinn::ServerConfig> {
+    let (certs, key) = load_cert_and_key(cert_file, key_file)?;
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto =
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(H2_STREAMS))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(8))
+        .max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(CLIENT_IDLE).map_err(io::Error::other)?,
+        ));
+    config.transport_config(Arc::new(transport));
+    config.migration(false);
+    Ok(config)
+}
+
+/// How long a client gets to finish the TLS handshake.
+const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
+
+fn worker_main(
+    shared: Arc<Shared>,
+    listener: std::net::TcpListener,
+    tls: Option<(std::net::TcpListener, Arc<rustls::ServerConfig>)>,
+    quic: Option<(std::net::UdpSocket, quinn::ServerConfig)>,
+) {
     // Checking for I/O every 31 tasks instead of tokio's default 61
     // measured 5 to 10% faster here.
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -264,10 +388,40 @@ fn worker_main(shared: Arc<Shared>, listener: std::net::TcpListener) {
     });
     local.block_on(&rt, async move {
         let listener = TcpListener::from_std(listener).expect("listener");
+        if let Some((socket, config)) = quic {
+            match quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(config),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            ) {
+                Ok(endpoint) => {
+                    tokio::task::spawn_local(serve_quic(
+                        endpoint,
+                        Arc::clone(&shared),
+                        Rc::clone(&worker),
+                    ));
+                }
+                Err(e) => log::error!("cannot start HTTP/3: {e}"),
+            }
+        }
+        let (tls_listener, acceptor) = match tls {
+            Some((l, config)) => (
+                Some(TcpListener::from_std(l).expect("TLS listener")),
+                Some(tokio_rustls::TlsAcceptor::from(config)),
+            ),
+            None => (None, None),
+        };
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         while !STOPPING.load(Ordering::Relaxed) {
-            let accepted = tokio::select! {
-                a = listener.accept() => a,
+            let (accepted, https) = tokio::select! {
+                a = listener.accept() => (a, false),
+                a = async {
+                    match &tls_listener {
+                        Some(l) => l.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => (a, true),
                 _ = tick.tick() => continue,
             };
             let (stream, peer) = match accepted {
@@ -282,13 +436,27 @@ fn worker_main(shared: Arc<Shared>, listener: std::net::TcpListener) {
             let _ = stream.set_nodelay(true);
             let shared = Arc::clone(&shared);
             let worker = Rc::clone(&worker);
-            tokio::task::spawn_local(async move {
-                let _ = serve(stream, peer, &shared, &worker).await;
-            });
+            if https {
+                let acceptor = acceptor.clone().expect("acceptor with TLS listener");
+                tokio::task::spawn_local(async move {
+                    if let Ok(Ok(tls)) = timeout(TLS_HANDSHAKE, acceptor.accept(stream)).await {
+                        if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                            let _ = serve_h2(tls, peer, shared, worker).await;
+                        } else {
+                            let _ = serve(tls, peer, true, &shared, &worker).await;
+                        }
+                    }
+                });
+            } else {
+                tokio::task::spawn_local(async move {
+                    let _ = serve(stream, peer, false, &shared, &worker).await;
+                });
+            }
         }
-        // Close the socket so the kernel stops queueing connections for this
+        // Close the sockets so the kernel stops queueing connections for this
         // worker, and let the connections still open finish.
         drop(listener);
+        drop(tls_listener);
         std::future::pending::<()>().await;
     });
 }
@@ -447,6 +615,15 @@ impl Chunked {
     /// Returns how many bytes of `data` belong to the body; the body is
     /// complete when `done()` turns true.
     fn advance(&mut self, data: &[u8]) -> Result<usize, &'static str> {
+        self.decode(data, &mut |_| {})
+    }
+
+    /// Like `advance`, and hands each piece of chunk data to `on_data`.
+    fn decode(
+        &mut self,
+        data: &[u8],
+        on_data: &mut dyn FnMut(&[u8]),
+    ) -> Result<usize, &'static str> {
         use ChunkState::*;
         let mut i = 0;
         while i < data.len() && self.state != Done {
@@ -477,6 +654,7 @@ impl Chunked {
                 }
                 Data => {
                     let take = (self.size.min((data.len() - i) as u64)) as usize;
+                    on_data(&data[i..i + take]);
                     self.size -= take as u64;
                     i += take;
                     if self.size == 0 {
@@ -721,8 +899,8 @@ fn reason(status: u16) -> &'static str {
 /// Writes a JSON error response, like the Pingora engine's, and notes it
 /// in the request's log.
 #[allow(clippy::too_many_arguments)]
-async fn respond_error(
-    client: &mut TcpStream,
+async fn respond_error<C: AsyncWrite + Unpin>(
+    client: &mut C,
     log: &mut ReqLog,
     status: u16,
     error: &'static str,
@@ -732,12 +910,7 @@ async fn respond_error(
 ) -> io::Result<()> {
     log.status = status;
     log.outcome = error;
-    let body = serde_json::json!({
-        "error": error,
-        "message": message,
-        "request_id": log.request_id,
-    })
-    .to_string();
+    let body = error_body(error, message, &log.request_id);
     let mut out = Vec::with_capacity(256 + body.len());
     let _ = write!(
         out,
@@ -784,11 +957,14 @@ struct Conn {
     out: Vec<u8>,
     hdrs: Vec<Hdr>,
     client_ip: String,
+    /// The client came in over TLS.
+    https: bool,
 }
 
-async fn serve(
-    mut client: TcpStream,
+async fn serve<C: AsyncRead + AsyncWrite + Unpin>(
+    mut client: C,
     peer: SocketAddr,
+    https: bool,
     shared: &Shared,
     worker: &Worker,
 ) -> io::Result<()> {
@@ -798,6 +974,7 @@ async fn serve(
         out: Vec::with_capacity(1024),
         hdrs: Vec::with_capacity(32),
         client_ip: peer.ip().to_string(),
+        https,
     };
     let mut log = ReqLog::new();
     loop {
@@ -862,15 +1039,17 @@ async fn serve(
     }
 }
 
-async fn handle(
-    client: &mut TcpStream,
+/// Checks one request against the live config: routing, API key, rate
+/// limit and a healthy target. Either the gateway answers it itself, or the
+/// upstream request head is left in `c.out`. The request is not consumed
+/// from `c.buf`.
+fn prepare<'r>(
     c: &mut Conn,
     head: &ReqHead,
     log: &mut ReqLog,
-    rt: &Runtime,
+    rt: &'r Runtime,
     shared: &Shared,
-    worker: &Worker,
-) -> io::Result<Next> {
+) -> Plan<'r> {
     let b: &[u8] = &c.buf;
     let method = slice(b, head.method);
     let target = slice(b, head.target);
@@ -917,37 +1096,34 @@ async fn handle(
     let framing = match body_framing(b, &head.hdrs) {
         Ok(f) => f,
         Err(e) => {
-            respond_error(client, log, 400, "bad_request", e, &[], false).await?;
-            return Ok(Next::Close);
+            return Plan::Answer(Answer::Error {
+                status: 400,
+                error: "bad_request",
+                message: e,
+                extra: Vec::new(),
+                reuse: false,
+            });
         }
     };
     if (head.minor == 1 && host_count != 1) || host_count > 1 {
-        respond_error(
-            client,
-            log,
-            400,
-            "bad_request",
-            "a request needs exactly one host header",
-            &[],
-            false,
-        )
-        .await?;
-        return Ok(Next::Close);
+        return Plan::Answer(Answer::Error {
+            status: 400,
+            error: "bad_request",
+            message: "a request needs exactly one host header",
+            extra: Vec::new(),
+            reuse: false,
+        });
     }
     // An upgrade (WebSocket and the like) needs both headers.
     let upgrade_to = if upgrade { upgrade_to } else { None };
     if !target_str.starts_with('/') || std::str::from_utf8(method).is_err() {
-        respond_error(
-            client,
-            log,
-            400,
-            "bad_request",
-            "the request could not be read",
-            &[],
-            false,
-        )
-        .await?;
-        return Ok(Next::Close);
+        return Plan::Answer(Answer::Error {
+            status: 400,
+            error: "bad_request",
+            message: "the request could not be read",
+            extra: Vec::new(),
+            reuse: false,
+        });
     }
     let method_str = std::str::from_utf8(method).unwrap_or("");
     let path = target_str.split('?').next().unwrap_or("/");
@@ -956,65 +1132,30 @@ async fn handle(
     // When the gateway answers itself, the request's body (if any) has not
     // been read, so the connection stays open only without one.
     let can_reuse = keepalive && framing == Framing::None;
-    let answered = |next_ok: bool| {
-        if next_ok {
-            Next::KeepAlive
-        } else {
-            Next::Close
-        }
-    };
 
     if path == rt.cfg.server.health_path {
-        log.status = 200;
-        log.outcome = "health";
-        let body = b"{\"status\":\"ok\"}";
-        c.out.clear();
-        let _ = write!(
-            c.out,
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-request-id: {}\r\n{}\r\n",
-            body.len(),
-            log.request_id,
-            if can_reuse {
-                ""
-            } else {
-                "connection: close\r\n"
-            }
-        );
-        c.out.extend_from_slice(body);
-        client.write_all(&c.out).await?;
-        c.buf.advance(head.len);
-        return Ok(answered(can_reuse));
+        return Plan::Answer(Answer::Health { reuse: can_reuse });
     }
 
     let route_idx = match rt.router.find(host_str, method_str, path) {
         RouteMatch::Found(i) => i,
         RouteMatch::MethodNotAllowed => {
-            respond_error(
-                client,
-                log,
-                405,
-                "method_not_allowed",
-                "method not allowed on this route",
-                &[],
-                can_reuse,
-            )
-            .await?;
-            c.buf.advance(head.len);
-            return Ok(answered(can_reuse));
+            return Plan::Answer(Answer::Error {
+                status: 405,
+                error: "method_not_allowed",
+                message: "method not allowed on this route",
+                extra: Vec::new(),
+                reuse: can_reuse,
+            });
         }
         RouteMatch::NotFound => {
-            respond_error(
-                client,
-                log,
-                404,
-                "no_route",
-                "no route matches this request",
-                &[],
-                can_reuse,
-            )
-            .await?;
-            c.buf.advance(head.len);
-            return Ok(answered(can_reuse));
+            return Plan::Answer(Answer::Error {
+                status: 404,
+                error: "no_route",
+                message: "no route matches this request",
+                extra: Vec::new(),
+                reuse: can_reuse,
+            });
         }
     };
     log.route = Some(route_idx);
@@ -1032,33 +1173,23 @@ async fn handle(
             .unwrap_or("");
         match rt.keys.authenticate(presented) {
             None => {
-                respond_error(
-                    client,
-                    log,
-                    401,
-                    "unauthorized",
-                    "missing or invalid API key",
-                    &[],
-                    can_reuse,
-                )
-                .await?;
-                c.buf.advance(head.len);
-                return Ok(answered(can_reuse));
+                return Plan::Answer(Answer::Error {
+                    status: 401,
+                    error: "unauthorized",
+                    message: "missing or invalid API key",
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
             }
             Some(k) if !k.may_call(&route.name) => {
                 log.consumer = Some(k.name.clone());
-                respond_error(
-                    client,
-                    log,
-                    403,
-                    "forbidden",
-                    "this key may not call this route",
-                    &[],
-                    can_reuse,
-                )
-                .await?;
-                c.buf.advance(head.len);
-                return Ok(answered(can_reuse));
+                return Plan::Answer(Answer::Error {
+                    status: 403,
+                    error: "forbidden",
+                    message: "this key may not call this route",
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
             }
             Some(k) => {
                 log.consumer = Some(k.name.clone());
@@ -1079,18 +1210,13 @@ async fn handle(
                 ("ratelimit-limit", d.limit.to_string()),
                 ("ratelimit-remaining", "0".to_string()),
             ];
-            respond_error(
-                client,
-                log,
-                429,
-                "rate_limited",
-                "too many requests",
-                &extra,
-                can_reuse,
-            )
-            .await?;
-            c.buf.advance(head.len);
-            return Ok(answered(can_reuse));
+            return Plan::Answer(Answer::Error {
+                status: 429,
+                error: "rate_limited",
+                message: "too many requests",
+                extra: extra.to_vec(),
+                reuse: can_reuse,
+            });
         }
         rate = Some(d);
     }
@@ -1107,17 +1233,13 @@ async fn handle(
         .and_then(|lb| lb.select(b"", 256))
         .and_then(|backend| backend.addr.as_inet().copied())
     else {
-        respond_error(
-            client,
-            log,
-            503,
-            "no_healthy_upstream",
-            "no healthy upstream target",
-            &[],
-            false,
-        )
-        .await?;
-        return Ok(Next::Close);
+        return Plan::Answer(Answer::Error {
+            status: 503,
+            error: "no_healthy_upstream",
+            message: "no healthy upstream target",
+            extra: Vec::new(),
+            reuse: false,
+        });
     };
 
     // Build the upstream request head. An HTTP/1.0 client's request goes
@@ -1177,8 +1299,188 @@ async fn handle(
             let _ = write!(out, "x-forwarded-for: {}\r\n", c.client_ip);
         }
     }
-    out.extend_from_slice(b"x-forwarded-proto: http\r\n\r\n");
-    let is_head = method == b"HEAD";
+    out.extend_from_slice(if c.https {
+        b"x-forwarded-proto: https\r\n\r\n"
+    } else {
+        b"x-forwarded-proto: http\r\n\r\n"
+    });
+    Plan::Forward(Forward {
+        rate,
+        target: target_addr,
+        sni,
+        upgrade_to,
+        keepalive,
+        framing,
+        is_head: method == b"HEAD",
+    })
+}
+
+/// What `prepare` decided for one request.
+enum Plan<'r> {
+    Answer(Answer),
+    Forward(Forward<'r>),
+}
+
+/// A request the gateway answers itself.
+enum Answer {
+    Health {
+        reuse: bool,
+    },
+    Error {
+        status: u16,
+        error: &'static str,
+        message: &'static str,
+        extra: Vec<(&'static str, String)>,
+        reuse: bool,
+    },
+}
+
+impl Answer {
+    fn upstream_failure(e: &io::Error) -> Answer {
+        let message = if e.kind() == io::ErrorKind::TimedOut {
+            "the upstream service did not answer in time"
+        } else {
+            "the upstream service failed to answer"
+        };
+        Answer::Error {
+            status: if e.kind() == io::ErrorKind::TimedOut {
+                504
+            } else {
+                502
+            },
+            error: "upstream_error",
+            message,
+            extra: Vec::new(),
+            reuse: false,
+        }
+    }
+
+    fn bad_upstream() -> Answer {
+        Answer::Error {
+            status: 502,
+            error: "upstream_error",
+            message: "the upstream service failed to answer",
+            extra: Vec::new(),
+            reuse: false,
+        }
+    }
+
+    fn reuse(&self) -> bool {
+        match self {
+            Answer::Health { reuse } | Answer::Error { reuse, .. } => *reuse,
+        }
+    }
+}
+
+/// A request to send upstream; its head is in `Conn::out`.
+struct Forward<'r> {
+    rate: Option<Decision>,
+    target: SocketAddr,
+    sni: Option<&'r str>,
+    upgrade_to: Option<(usize, usize)>,
+    keepalive: bool,
+    framing: Framing,
+    is_head: bool,
+}
+
+const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
+
+async fn answer_h1<C: AsyncWrite + Unpin>(
+    client: &mut C,
+    log: &mut ReqLog,
+    a: &Answer,
+) -> io::Result<()> {
+    match a {
+        Answer::Health { reuse } => {
+            log.status = 200;
+            log.outcome = "health";
+            let mut out = Vec::with_capacity(160);
+            let _ = write!(
+                out,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-request-id: {}\r\n{}\r\n",
+                HEALTH_BODY.len(),
+                log.request_id,
+                if *reuse { "" } else { "connection: close\r\n" }
+            );
+            out.extend_from_slice(HEALTH_BODY);
+            client.write_all(&out).await
+        }
+        Answer::Error {
+            status,
+            error,
+            message,
+            extra,
+            reuse,
+        } => respond_error(client, log, *status, error, message, extra, *reuse).await,
+    }
+}
+
+/// Sends one request upstream: a pooled connection first, a fresh one if a
+/// pooled one fails before any response byte arrives. Only requests sent
+/// whole are retried. Returns the connection and the response head, which
+/// is in `ubuf`.
+#[allow(clippy::too_many_arguments)]
+async fn exchange<R: AsyncRead + Unpin>(
+    worker: &Worker,
+    target: SocketAddr,
+    sni: Option<&str>,
+    head: &[u8],
+    body: Framing,
+    src: &mut R,
+    buf: &mut BytesMut,
+    ubuf: &mut BytesMut,
+) -> io::Result<(Up, RespHead)> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (mut conn, pooled) = match worker.take(target, sni) {
+            Some(s) => (s, true),
+            None => (connect(target, sni).await?, false),
+        };
+        ubuf.clear();
+        let sent = async {
+            conn.write_all(head).await?;
+            copy_body(body, src, buf, &mut conn, CLIENT_IDLE, false).await?;
+            read_response_head(&mut conn, ubuf).await
+        }
+        .await;
+        match sent {
+            Ok(r) => return Ok((conn, r)),
+            Err(_) if pooled && attempt < 3 && body == Framing::None && ubuf.is_empty() => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut C,
+    c: &mut Conn,
+    head: &ReqHead,
+    log: &mut ReqLog,
+    rt: &Runtime,
+    shared: &Shared,
+    worker: &Worker,
+) -> io::Result<Next> {
+    let Forward {
+        rate,
+        target: target_addr,
+        sni,
+        upgrade_to,
+        mut keepalive,
+        framing,
+        is_head,
+    } = match prepare(c, head, log, rt, shared) {
+        Plan::Forward(f) => f,
+        Plan::Answer(a) => {
+            answer_h1(client, log, &a).await?;
+            return Ok(if a.reuse() {
+                c.buf.advance(head.len);
+                Next::KeepAlive
+            } else {
+                Next::Close
+            });
+        }
+    };
     let client_minor = head.minor;
     c.buf.advance(head.len);
     // A request body already read in full goes out with the head.
@@ -1191,54 +1493,23 @@ async fn handle(
         f => f,
     };
 
-    // Send it: a pooled connection first, a fresh one if a pooled one fails
-    // before any response byte arrives. Only requests sent whole are retried.
-    let mut attempt = 0;
-    let (mut upstream, resp) = loop {
-        attempt += 1;
-        let pooled_conn = worker.take(target_addr, sni);
-        let (mut conn, pooled) = match pooled_conn {
-            Some(s) => (s, true),
-            None => match connect(target_addr, sni).await {
-                Ok(s) => (s, false),
-                Err(e) => {
-                    log.error = Some(e.to_string());
-                    respond_error(
-                        client,
-                        log,
-                        502,
-                        "upstream_error",
-                        "the upstream service failed to answer",
-                        &[],
-                        false,
-                    )
-                    .await?;
-                    return Ok(Next::Close);
-                }
-            },
-        };
-        let sent = async {
-            conn.write_all(&c.out).await?;
-            copy_body(body_now, client, &mut c.buf, &mut conn, CLIENT_IDLE, false).await?;
-            c.ubuf.clear();
-            read_response_head(&mut conn, &mut c.ubuf).await
-        }
-        .await;
-        match sent {
-            Ok(r) => break (conn, r),
-            Err(e) => {
-                if pooled && attempt < 3 && body_now == Framing::None && c.ubuf.is_empty() {
-                    continue;
-                }
-                log.error = Some(e.to_string());
-                let (status, msg) = if e.kind() == io::ErrorKind::TimedOut {
-                    (504, "the upstream service did not answer in time")
-                } else {
-                    (502, "the upstream service failed to answer")
-                };
-                respond_error(client, log, status, "upstream_error", msg, &[], false).await?;
-                return Ok(Next::Close);
-            }
+    let (mut upstream, resp) = match exchange(
+        worker,
+        target_addr,
+        sni,
+        &c.out,
+        body_now,
+        client,
+        &mut c.buf,
+        &mut c.ubuf,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => {
+            log.error = Some(e.to_string());
+            answer_h1(client, log, &Answer::upstream_failure(&e)).await?;
+            return Ok(Next::Close);
         }
     };
 
@@ -1355,6 +1626,11 @@ async fn handle(
         out.extend_from_slice(b"transfer-encoding: chunked\r\n");
     }
     let _ = write!(out, "x-request-id: {}\r\n", log.request_id);
+    if c.https
+        && let Some(alt) = ALT_SVC.get()
+    {
+        let _ = write!(out, "alt-svc: {alt}\r\n");
+    }
     if let Some(d) = rate {
         let _ = write!(
             out,
@@ -1396,6 +1672,765 @@ async fn handle(
     } else {
         Next::Close
     })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/2 from clients
+//
+// Each HTTP/2 stream is written out as an HTTP/1.1 request head and goes
+// through `prepare`, the same checks as HTTP/1 (routing, API keys, rate
+// limits, the smuggling checks), then to the upstream over HTTP/1.1 from
+// the same connection pool.
+
+/// Streams one client may have open at once.
+const H2_STREAMS: u32 = 128;
+/// Flow-control windows for request bodies.
+const H2_STREAM_WINDOW: u32 = 256 * 1024;
+const H2_CONN_WINDOW: u32 = 1024 * 1024;
+
+type H2Stream = (
+    http::Request<h2::RecvStream>,
+    h2::server::SendResponse<Bytes>,
+);
+
+enum H2Event {
+    Stream(Option<Result<Box<H2Stream>, h2::Error>>),
+    Tick,
+}
+
+/// Serves one HTTP/2 connection until the client closes it, it sits idle,
+/// or the gateway shuts down.
+async fn serve_h2<C: AsyncRead + AsyncWrite + Unpin + 'static>(
+    io: C,
+    peer: SocketAddr,
+    shared: Arc<Shared>,
+    worker: Rc<Worker>,
+) -> Result<(), h2::Error> {
+    let handshake = h2::server::Builder::new()
+        .max_concurrent_streams(H2_STREAMS)
+        .initial_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONN_WINDOW)
+        .max_header_list_size(MAX_HEAD as u32)
+        .handshake::<_, Bytes>(io);
+    let Ok(conn) = timeout(TLS_HANDSHAKE, handshake).await else {
+        return Ok(());
+    };
+    let mut conn = conn?;
+    let client_ip: Rc<str> = peer.ip().to_string().into();
+    let active = Rc::new(std::cell::Cell::new(0usize));
+    let mut idle_since = Instant::now();
+    let mut stopping = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        let event = tokio::select! {
+            next = conn.accept() => H2Event::Stream(next.map(|r| r.map(Box::new))),
+            _ = tick.tick() => H2Event::Tick,
+        };
+        match event {
+            H2Event::Stream(None) => return Ok(()),
+            H2Event::Stream(Some(Err(e))) => return Err(e),
+            H2Event::Stream(Some(Ok(stream))) => {
+                let (req, respond) = *stream;
+                active.set(active.get() + 1);
+                let (shared, worker, ip, active) = (
+                    Arc::clone(&shared),
+                    Rc::clone(&worker),
+                    Rc::clone(&client_ip),
+                    Rc::clone(&active),
+                );
+                tokio::task::spawn_local(async move {
+                    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+                    let mut log = ReqLog::new();
+                    let rt = shared.current();
+                    let result =
+                        handle_h2(req, respond, &ip, &mut log, &rt, &shared, &worker).await;
+                    if let Err(e) = &result {
+                        if log.status == 0 {
+                            log.outcome = "client_closed";
+                        }
+                        log.error = Some(e.to_string());
+                    }
+                    log.record(&shared, &rt, &ip);
+                    IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                    active.set(active.get() - 1);
+                });
+            }
+            H2Event::Tick => {
+                if !stopping && STOPPING.load(Ordering::Relaxed) {
+                    // Tell the client to open no new streams; the connection
+                    // ends once the open ones finish.
+                    conn.graceful_shutdown();
+                    stopping = true;
+                }
+                if active.get() > 0 {
+                    idle_since = Instant::now();
+                } else if idle_since.elapsed() >= CLIENT_IDLE {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// A source of request body pieces from an HTTP/2 or HTTP/3 stream.
+trait BodySource {
+    /// The next piece, or `None` at the end of the body.
+    fn poll_piece(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>>;
+}
+
+impl BodySource for h2::RecvStream {
+    fn poll_piece(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
+        match std::task::ready!(self.poll_data(cx)) {
+            Some(Ok(data)) => {
+                let _ = self.flow_control().release_capacity(data.len());
+                Poll::Ready(Ok(Some(data)))
+            }
+            Some(Err(e)) => Poll::Ready(Err(io::Error::other(e))),
+            None => Poll::Ready(Ok(None)),
+        }
+    }
+}
+
+/// A request body from an HTTP/2 or HTTP/3 stream, read as HTTP/1.1 body
+/// bytes: as is, or chunked when the client sent no `content-length`.
+struct MuxBody<S> {
+    src: S,
+    chunked: bool,
+    pending: Bytes,
+    finished: bool,
+}
+
+impl<S: BodySource + Unpin> AsyncRead for MuxBody<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if !this.pending.is_empty() {
+                let n = out.remaining().min(this.pending.len());
+                out.put_slice(&this.pending.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
+            if this.finished {
+                return Poll::Ready(Ok(()));
+            }
+            match std::task::ready!(this.src.poll_piece(cx))? {
+                Some(data) if data.is_empty() => {}
+                Some(data) => {
+                    this.pending = if this.chunked {
+                        let mut b = Vec::with_capacity(data.len() + 16);
+                        let _ = write!(b, "{:x}\r\n", data.len());
+                        b.extend_from_slice(&data);
+                        b.extend_from_slice(b"\r\n");
+                        Bytes::from(b)
+                    } else {
+                        data
+                    };
+                }
+                None => {
+                    this.finished = true;
+                    if this.chunked {
+                        this.pending = Bytes::from_static(b"0\r\n\r\n");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn error_body(error: &str, message: &str, request_id: &str) -> String {
+    serde_json::json!({
+        "error": error,
+        "message": message,
+        "request_id": request_id,
+    })
+    .to_string()
+}
+
+/// The response side of an HTTP/2 or HTTP/3 stream.
+trait Responder {
+    /// Sends the response head; with `end`, there is no body.
+    async fn head(&mut self, resp: http::Response<()>, end: bool) -> io::Result<()>;
+    /// Sends a piece of the body, as fast as the client takes it.
+    async fn data(&mut self, data: Bytes) -> io::Result<()>;
+    /// Ends the body.
+    async fn finish(&mut self) -> io::Result<()>;
+    /// Cuts the stream off after a failure partway through the body.
+    fn abort(&mut self);
+}
+
+struct H2Responder {
+    respond: h2::server::SendResponse<Bytes>,
+    send: Option<h2::SendStream<Bytes>>,
+}
+
+impl Responder for H2Responder {
+    async fn head(&mut self, resp: http::Response<()>, end: bool) -> io::Result<()> {
+        let send = self
+            .respond
+            .send_response(resp, end)
+            .map_err(io::Error::other)?;
+        self.send = Some(send);
+        Ok(())
+    }
+
+    async fn data(&mut self, mut data: Bytes) -> io::Result<()> {
+        let send = self
+            .send
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no head"))?;
+        while !data.is_empty() {
+            send.reserve_capacity(data.len());
+            let cap = timeout(
+                CLIENT_IDLE,
+                std::future::poll_fn(|cx| send.poll_capacity(cx)),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client stopped reading"))?;
+            match cap {
+                Some(Ok(0)) => continue,
+                Some(Ok(n)) => {
+                    let part = data.split_to(n.min(data.len()));
+                    send.send_data(part, false).map_err(io::Error::other)?;
+                }
+                Some(Err(e)) => return Err(io::Error::other(e)),
+                None => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed")),
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> io::Result<()> {
+        let send = self
+            .send
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no head"))?;
+        send.send_data(Bytes::new(), true).map_err(io::Error::other)
+    }
+
+    fn abort(&mut self) {
+        match &mut self.send {
+            Some(s) => s.send_reset(h2::Reason::INTERNAL_ERROR),
+            None => self.respond.send_reset(h2::Reason::INTERNAL_ERROR),
+        }
+    }
+}
+
+/// Sends a response the gateway makes itself.
+async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> io::Result<()> {
+    let (status, body, extra): (u16, Bytes, &[(&'static str, String)]) = match a {
+        Answer::Health { .. } => {
+            log.status = 200;
+            log.outcome = "health";
+            (200, Bytes::from_static(HEALTH_BODY), &[])
+        }
+        Answer::Error {
+            status,
+            error,
+            message,
+            extra,
+            ..
+        } => {
+            log.status = *status;
+            log.outcome = error;
+            let body = error_body(error, message, &log.request_id);
+            (*status, Bytes::from(body), extra)
+        }
+    };
+    let mut resp = http::Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header("content-length", body.len())
+        .header("x-request-id", log.request_id.as_str());
+    for (k, v) in extra {
+        resp = resp.header(*k, v.as_str());
+    }
+    let resp = resp.body(()).map_err(io::Error::other)?;
+    out.head(resp, false).await?;
+    out.data(body).await?;
+    out.finish().await
+}
+
+/// Forwards one response body from the upstream to an HTTP/2 or HTTP/3
+/// stream.
+async fn mux_body<R: Responder>(
+    framing: Framing,
+    upstream: &mut Up,
+    ubuf: &mut BytesMut,
+    out: &mut R,
+) -> io::Result<()> {
+    match framing {
+        Framing::None => return Ok(()),
+        Framing::Length(mut left) => loop {
+            if !ubuf.is_empty() {
+                let take = left.min(ubuf.len() as u64) as usize;
+                out.data(ubuf.split_to(take).freeze()).await?;
+                left -= take as u64;
+            }
+            if left == 0 {
+                break;
+            }
+            read_more(upstream, ubuf, UPSTREAM_READ).await?;
+        },
+        Framing::Chunked => {
+            let mut c = Chunked::default();
+            let mut data = BytesMut::new();
+            loop {
+                if !ubuf.is_empty() {
+                    let n = c
+                        .decode(ubuf, &mut |d| data.extend_from_slice(d))
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    ubuf.advance(n);
+                    if !data.is_empty() {
+                        out.data(data.split().freeze()).await?;
+                    }
+                }
+                if c.done() {
+                    break;
+                }
+                read_more(upstream, ubuf, UPSTREAM_READ).await?;
+            }
+        }
+        Framing::UntilClose => loop {
+            if !ubuf.is_empty() {
+                out.data(ubuf.split().freeze()).await?;
+            }
+            ubuf.reserve(16 * 1024);
+            let n = timeout(UPSTREAM_READ, upstream.read_buf(ubuf))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read timed out"))??;
+            if n == 0 {
+                break;
+            }
+        },
+    }
+    out.finish().await
+}
+
+/// Response headers that HTTP/2 and HTTP/3 do not carry.
+fn mux_drops(name: &[u8]) -> bool {
+    hop_by_hop(name) || eq_ic(name, "transfer-encoding") || eq_ic(name, "x-request-id")
+}
+
+/// The `alt-svc` header that tells clients HTTP/3 is on, when it is.
+static ALT_SVC: OnceLock<String> = OnceLock::new();
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_h2(
+    req: http::Request<h2::RecvStream>,
+    respond: h2::server::SendResponse<Bytes>,
+    client_ip: &str,
+    log: &mut ReqLog,
+    rt: &Runtime,
+    shared: &Shared,
+    worker: &Worker,
+) -> io::Result<()> {
+    let (parts, body) = req.into_parts();
+    let has_body = !body.is_end_stream();
+    let out = H2Responder {
+        respond,
+        send: None,
+    };
+    handle_mux(
+        parts, body, has_body, out, client_ip, log, rt, shared, worker,
+    )
+    .await
+}
+
+/// One HTTP/2 or HTTP/3 request. It is written out as an HTTP/1.1 request
+/// head and goes through `prepare`, the same checks as HTTP/1, then to the
+/// upstream over HTTP/1.1 from the same pool.
+#[allow(clippy::too_many_arguments)]
+async fn handle_mux<S: BodySource + Unpin, R: Responder>(
+    parts: http::request::Parts,
+    body: S,
+    has_body: bool,
+    mut respond: R,
+    client_ip: &str,
+    log: &mut ReqLog,
+    rt: &Runtime,
+    shared: &Shared,
+    worker: &Worker,
+) -> io::Result<()> {
+    let mut c = Conn {
+        buf: BytesMut::with_capacity(4 * 1024),
+        ubuf: BytesMut::with_capacity(8 * 1024),
+        out: Vec::with_capacity(1024),
+        hdrs: Vec::with_capacity(32),
+        client_ip: client_ip.to_string(),
+        https: true,
+    };
+
+    // The request as HTTP/1.1. `:authority` becomes `host`, and split
+    // cookies are joined again (RFC 9113, section 8.2.3).
+    let authority = parts.uri.authority().map(|a| a.as_str());
+    let target = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("");
+    let mut head = Vec::with_capacity(512);
+    head.extend_from_slice(parts.method.as_str().as_bytes());
+    head.push(b' ');
+    head.extend_from_slice(target.as_bytes());
+    head.extend_from_slice(b" HTTP/1.1\r\n");
+    if let Some(a) = authority {
+        head.extend_from_slice(b"host: ");
+        head.extend_from_slice(a.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    let mut cookie: Vec<u8> = Vec::new();
+    let mut has_length = false;
+    for (name, value) in &parts.headers {
+        if name == http::header::HOST && authority.is_some() {
+            continue;
+        }
+        if name == http::header::COOKIE {
+            if !cookie.is_empty() {
+                cookie.extend_from_slice(b"; ");
+            }
+            cookie.extend_from_slice(value.as_bytes());
+            continue;
+        }
+        if name == http::header::CONTENT_LENGTH {
+            has_length = true;
+        }
+        head.extend_from_slice(name.as_str().as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    if !cookie.is_empty() {
+        head.extend_from_slice(b"cookie: ");
+        head.extend_from_slice(&cookie);
+        head.extend_from_slice(b"\r\n");
+    }
+    let chunked = has_body && !has_length;
+    if chunked {
+        head.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    c.buf.extend_from_slice(&head);
+
+    let bad_request = |message: &'static str| Answer::Error {
+        status: 400,
+        error: "bad_request",
+        message,
+        extra: Vec::new(),
+        reuse: false,
+    };
+    let parsed = if parts.method == http::Method::CONNECT {
+        Err("CONNECT is not supported")
+    } else if c.buf.len() > MAX_HEAD {
+        Err("request head too large")
+    } else {
+        match parse_request(&c.buf, &mut c.hdrs) {
+            Ok(Parsed::Done(h)) => Ok(h),
+            Ok(Parsed::Partial) | Err(_) => Err("the request could not be read"),
+        }
+    };
+    let req_head = match parsed {
+        Ok(h) => h,
+        Err(message) => {
+            log.method.push_str(parts.method.as_str());
+            log.path.push_str(parts.uri.path());
+            new_request_id(&mut log.request_id);
+            return answer_mux(&mut respond, log, &bad_request(message)).await;
+        }
+    };
+    let f = match prepare(&mut c, &req_head, log, rt, shared) {
+        Plan::Forward(f) => f,
+        Plan::Answer(a) => return answer_mux(&mut respond, log, &a).await,
+    };
+    c.buf.clear();
+
+    let mut src = MuxBody {
+        src: body,
+        chunked,
+        pending: Bytes::new(),
+        finished: false,
+    };
+    let (mut upstream, resp) = match exchange(
+        worker,
+        f.target,
+        f.sni,
+        &c.out,
+        f.framing,
+        &mut src,
+        &mut c.buf,
+        &mut c.ubuf,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => {
+            log.error = Some(e.to_string());
+            return answer_mux(&mut respond, log, &Answer::upstream_failure(&e)).await;
+        }
+    };
+
+    let ub: &[u8] = &c.ubuf;
+    let mut up_keepalive = resp.minor == 1;
+    for h in &resp.hdrs {
+        if eq_ic(slice(ub, h.name), "connection") {
+            let v = slice(ub, h.value);
+            if has_token(v, "close") {
+                up_keepalive = false;
+            } else if has_token(v, "keep-alive") {
+                up_keepalive = true;
+            }
+        }
+    }
+    let no_body = f.is_head || resp.status == 204 || resp.status == 304 || resp.status < 200;
+    let rframing = if resp.status < 200 {
+        // A protocol switch nobody asked for.
+        log.error = Some(format!("unexpected status {}", resp.status));
+        return answer_mux(&mut respond, log, &Answer::bad_upstream()).await;
+    } else if no_body {
+        Framing::None
+    } else {
+        match body_framing(ub, &resp.hdrs) {
+            Ok(Framing::None) if !has_header(ub, &resp.hdrs, "content-length") => {
+                Framing::UntilClose
+            }
+            Ok(f) => f,
+            Err(e) => {
+                log.error = Some(e.to_string());
+                return answer_mux(&mut respond, log, &Answer::bad_upstream()).await;
+            }
+        }
+    };
+    if rframing == Framing::UntilClose {
+        up_keepalive = false;
+    }
+    log.status = resp.status;
+
+    let mut out = http::Response::builder().status(resp.status);
+    if let Some(headers) = out.headers_mut() {
+        for h in &resp.hdrs {
+            let name = slice(ub, h.name);
+            if mux_drops(name) {
+                continue;
+            }
+            if let (Ok(n), Ok(v)) = (
+                http::HeaderName::from_bytes(name),
+                http::HeaderValue::from_bytes(slice(ub, h.value)),
+            ) {
+                headers.append(n, v);
+            }
+        }
+        if let Ok(v) = http::HeaderValue::from_str(&log.request_id) {
+            headers.insert("x-request-id", v);
+        }
+        if let Some(alt) = ALT_SVC.get()
+            && let Ok(v) = http::HeaderValue::from_str(alt)
+        {
+            headers.insert("alt-svc", v);
+        }
+        if let Some(d) = &f.rate {
+            headers.insert("ratelimit-limit", d.limit.into());
+            headers.insert("ratelimit-remaining", d.remaining.into());
+        }
+    }
+    let out = out.body(()).map_err(io::Error::other)?;
+    let end = matches!(rframing, Framing::None | Framing::Length(0));
+    respond.head(out, end).await?;
+    c.ubuf.advance(resp.len);
+    if !end && let Err(e) = mux_body(rframing, &mut upstream, &mut c.ubuf, &mut respond).await {
+        respond.abort();
+        return Err(e);
+    }
+    if up_keepalive && c.ubuf.is_empty() {
+        worker.give_back(f.target, f.sni, upstream);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/3 from clients, over QUIC
+//
+// Each request goes through `handle_mux`, as HTTP/2 does.
+
+type H3Stream<S> = h3::server::RequestStream<S, Bytes>;
+
+/// Accepts QUIC connections on one worker's endpoint until shutdown.
+async fn serve_quic(endpoint: quinn::Endpoint, shared: Arc<Shared>, worker: Rc<Worker>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    while !STOPPING.load(Ordering::Relaxed) {
+        let incoming = tokio::select! {
+            i = endpoint.accept() => i,
+            _ = tick.tick() => continue,
+        };
+        let Some(incoming) = incoming else { break };
+        let (shared, worker) = (Arc::clone(&shared), Rc::clone(&worker));
+        tokio::task::spawn_local(async move {
+            let peer = incoming.remote_address();
+            let Ok(Ok(conn)) = timeout(TLS_HANDSHAKE, incoming).await else {
+                return;
+            };
+            if let Err(e) = serve_h3(conn, peer, shared, worker).await {
+                log::debug!("HTTP/3 connection from {peer} ended: {e}");
+            }
+        });
+    }
+    // Refuse new connections; the open ones finish.
+    endpoint.set_server_config(None);
+    endpoint.wait_idle().await;
+}
+
+enum H3Event<C: h3::quic::Connection<Bytes>> {
+    Request(Result<Option<h3::server::RequestResolver<C, Bytes>>, h3::error::ConnectionError>),
+    Tick,
+}
+
+/// Serves one HTTP/3 connection.
+async fn serve_h3(
+    conn: quinn::Connection,
+    peer: SocketAddr,
+    shared: Arc<Shared>,
+    worker: Rc<Worker>,
+) -> Result<(), h3::error::ConnectionError> {
+    let mut h3conn = h3::server::builder()
+        .max_field_section_size(MAX_HEAD as u64)
+        .build::<_, Bytes>(h3_quinn::Connection::new(conn))
+        .await?;
+    let client_ip: Rc<str> = peer.ip().to_string().into();
+    let mut stopping = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        let event = tokio::select! {
+            r = h3conn.accept() => H3Event::Request(r),
+            _ = tick.tick() => H3Event::Tick,
+        };
+        match event {
+            H3Event::Request(Ok(Some(resolver))) => {
+                let (shared, worker, ip) = (
+                    Arc::clone(&shared),
+                    Rc::clone(&worker),
+                    Rc::clone(&client_ip),
+                );
+                tokio::task::spawn_local(async move {
+                    let Ok(Ok((req, stream))) =
+                        timeout(CLIENT_IDLE, resolver.resolve_request()).await
+                    else {
+                        return;
+                    };
+                    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+                    let mut log = ReqLog::new();
+                    let rt = shared.current();
+                    let result = handle_h3(req, stream, &ip, &mut log, &rt, &shared, &worker).await;
+                    if let Err(e) = &result {
+                        if log.status == 0 {
+                            log.outcome = "client_closed";
+                        }
+                        log.error = Some(e.to_string());
+                    }
+                    log.record(&shared, &rt, &ip);
+                    IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            H3Event::Request(Ok(None)) => return Ok(()),
+            H3Event::Request(Err(e)) => {
+                return if e.is_h3_no_error() { Ok(()) } else { Err(e) };
+            }
+            H3Event::Tick => {
+                if !stopping && STOPPING.load(Ordering::Relaxed) {
+                    // GOAWAY: no new requests; the open ones finish.
+                    stopping = true;
+                    h3conn.shutdown(0).await?;
+                }
+            }
+        }
+    }
+}
+
+/// An HTTP/3 request body. `first` holds a piece read early, to learn
+/// whether a request without `content-length` has a body at all.
+struct H3Body {
+    recv: H3Stream<h3_quinn::RecvStream>,
+    first: Option<Bytes>,
+}
+
+impl BodySource for H3Body {
+    fn poll_piece(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
+        if let Some(b) = self.first.take() {
+            return Poll::Ready(Ok(Some(b)));
+        }
+        match std::task::ready!(self.recv.poll_recv_data(cx)) {
+            Ok(Some(mut data)) => Poll::Ready(Ok(Some(data.copy_to_bytes(data.remaining())))),
+            Ok(None) => Poll::Ready(Ok(None)),
+            Err(e) => Poll::Ready(Err(io::Error::other(e))),
+        }
+    }
+}
+
+struct H3Responder {
+    send: H3Stream<h3_quinn::SendStream<Bytes>>,
+}
+
+impl Responder for H3Responder {
+    async fn head(&mut self, resp: http::Response<()>, end: bool) -> io::Result<()> {
+        self.send
+            .send_response(resp)
+            .await
+            .map_err(io::Error::other)?;
+        if end {
+            self.finish().await?;
+        }
+        Ok(())
+    }
+
+    async fn data(&mut self, data: Bytes) -> io::Result<()> {
+        timeout(CLIENT_IDLE, self.send.send_data(data))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client stopped reading"))?
+            .map_err(io::Error::other)
+    }
+
+    async fn finish(&mut self) -> io::Result<()> {
+        self.send.finish().await.map_err(io::Error::other)
+    }
+
+    fn abort(&mut self) {
+        self.send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_h3(
+    req: http::Request<()>,
+    stream: H3Stream<h3_quinn::BidiStream<Bytes>>,
+    client_ip: &str,
+    log: &mut ReqLog,
+    rt: &Runtime,
+    shared: &Shared,
+    worker: &Worker,
+) -> io::Result<()> {
+    let (send, mut recv) = stream.split();
+    let (parts, ()) = req.into_parts();
+    // HTTP/3 has no end-of-stream flag on the request head, so without a
+    // length, read once to learn whether a body follows.
+    let (has_body, first) = if parts.headers.contains_key(http::header::CONTENT_LENGTH) {
+        (true, None)
+    } else {
+        match timeout(CLIENT_IDLE, recv.recv_data()).await {
+            Ok(Ok(Some(mut d))) => (true, Some(d.copy_to_bytes(d.remaining()))),
+            Ok(Ok(None)) => (false, None),
+            Ok(Err(e)) => return Err(io::Error::other(e)),
+            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "no request body")),
+        }
+    };
+    let body = H3Body { recv, first };
+    handle_mux(
+        parts,
+        body,
+        has_body,
+        H3Responder { send },
+        client_ip,
+        log,
+        rt,
+        shared,
+        worker,
+    )
+    .await
 }
 
 async fn connect(addr: SocketAddr, sni: Option<&str>) -> io::Result<Up> {
