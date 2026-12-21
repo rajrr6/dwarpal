@@ -230,6 +230,7 @@ is merged:
 |---|---|---:|---:|---:|
 | #16 OpenTelemetry tracing | this build against main, HTTP, median of 3 | +4% | +1% | +6% |
 | #16 OpenTelemetry tracing | every request traced against tracing off | −17% | −1% | −8% |
+| #17 HTTPS for admin and metrics, certificates on Pingora | this build against main, HTTPS, median of 3 (256 run again: the first had a noisy low) | −1% | 0% | −1% |
 
 ## Design
 
