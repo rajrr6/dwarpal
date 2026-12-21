@@ -39,6 +39,8 @@ bench/run.sh dwarpal-nows             # Pingora engine, work stealing off
 DWARPAL_IMAGE=my-build bench/run.sh dwarpal   # another Dwarpal image
 DURATION=60s CONCURRENCY="64 512" bench/run.sh
 SCHEME=https bench/run.sh dwarpal nginx   # over HTTPS (TLS 1.3, test certificate)
+SCHEME=h2 bench/run.sh dwarpal nginx      # over HTTP/2 (H2_PARALLEL streams per connection, default 1)
+SCHEME=h3 bench/run.sh dwarpal nginx      # over HTTP/3, with bench/h3load (needs cargo)
 NGINX_IMAGE=nginx:1.29.8-alpine bench/run.sh nginx   # another NGINX image
 ```
 
@@ -92,7 +94,46 @@ If Docker can't reach Debian's package mirror, build the Dwarpal binary on an
 Ubuntu 24.04 host and pack it with
 `docker build -f bench/Dockerfile.prebuilt -t dwarpal:bench .` first.
 
-## Latest results: HTTPS and HTTP, 2026-12-21, cloud container, 4 vCPU
+## Latest results: HTTP/3, 2026-12-21, cloud container, 4 vCPU
+
+Three runs of `SCHEME=h3 bench/repeat.sh dwarpal nginx`, 15 seconds each,
+one request at a time per connection, NGINX on its Debian image with
+`listen ... quic`. Both send the request on to the upstream over HTTP/1.1.
+
+| Connections | Dwarpal median (lowest to highest) | NGINX median (lowest to highest) | Dwarpal vs NGINX | Runs Dwarpal was ahead |
+|---:|---:|---:|---:|---:|
+| 16 | 45,647 (43,947 to 54,181) | 45,131 (40,519 to 45,413) | +1.1% | 2 of 3 |
+| 64 | 49,670 (47,672 to 56,216) | 44,066 (39,832 to 47,216) | +12.7% | 3 of 3 |
+| 256 | 46,829 (43,037 to 47,401) | 37,411 (35,455 to 38,856) | +25.2% | 3 of 3 |
+
+Raw data: [results/2026-12-21-cloud-4vcpu-h3-repeat](results/2026-12-21-cloud-4vcpu-h3-repeat/).
+
+The load generator here is [h3load](h3load/src/main.rs), a small client in
+this repository, not `oha`. `oha` sends a GREASE frame (a reserved frame
+type that RFC 9114 allows) on every request stream, and NGINX 1.29.8 reset
+every proxied GET that carried one in our tests, so `oha` could not measure
+NGINX at all. `h3load` sends none. It runs on one CPU like `oha`, and over
+HTTP/3 it is likely the limit at 16 connections, where both gateways score
+about the same. Dwarpal served `oha` without errors.
+
+## HTTP/2, 2026-12-21, cloud container, 4 vCPU
+
+Three runs of `SCHEME=h2 bench/repeat.sh dwarpal nginx`, 15 seconds each,
+one stream at a time per connection, NGINX on its Debian image with
+`http2 on`. Both send the request on to the upstream over HTTP/1.1.
+
+| Connections | Dwarpal median (lowest to highest) | NGINX median (lowest to highest) | Dwarpal vs NGINX | Runs Dwarpal was ahead |
+|---:|---:|---:|---:|---:|
+| 16 | 51,509 (47,766 to 53,964) | 45,748 (44,328 to 50,203) | +12.6% | 3 of 3 |
+| 64 | 61,018 (54,057 to 62,418) | 52,335 (51,854 to 55,144) | +16.6% | 3 of 3 |
+| 256 | 59,573 (49,247 to 61,417) | 53,258 (53,027 to 55,545) | +11.9% | 2 of 3 |
+
+Raw data: [results/2026-12-21-cloud-4vcpu-h2-repeat](results/2026-12-21-cloud-4vcpu-h2-repeat/).
+The load generator itself works harder over HTTP/2, so both gateways score
+lower than over HTTPS with HTTP/1.1. Three runs on a shared machine are a
+first sign, not proof.
+
+## HTTPS and HTTP, 2026-12-21, cloud container, 4 vCPU
 
 Three runs each of `bench/repeat.sh dwarpal nginx` with 15 second runs,
 NGINX on its Debian image, the order flipped each run. Both gateways

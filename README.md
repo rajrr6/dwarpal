@@ -18,8 +18,11 @@ controls and payments-grade security built in rather than bolted on.
 - **Routing** by path prefix (whole segments), host (exact or `*.wildcard`) and
   method. Longest, most specific match wins. Optional prefix stripping.
 - **Load balancing** round robin across targets, with **TCP health checks**.
-- **HTTPS for clients** on a second listener, with your certificate and key
-  (`[server.tls]`), on both engines. HTTP/2 and HTTP/3 are next.
+- **HTTPS, HTTP/2 and HTTP/3 for clients** on a second listener, with your
+  certificate and key (`[server.tls]`). HTTP/2 works on both engines,
+  HTTP/3 (QUIC, over UDP on the same port) on the core engine. Upstreams
+  are spoken to over HTTP/1.1. Benchmarks for each against NGINX are in
+  [bench/](bench/README.md).
 - **TLS to upstreams**, checked against the system's trusted certificates
   (or `SSL_CERT_FILE`), and **WebSocket** and other upgrades passed through.
 - **API key auth.** Keys are stored only as SHA-256 hashes and compared in
@@ -142,6 +145,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `engine` | `"core"` (default) or `"pingora"` |
 | | `work_stealing` | let idle threads take queued work from busy ones (default `true`); see [bench](bench/README.md) before turning it off |
 | `[server.tls]` | `listen`, `cert_file`, `key_file` | HTTPS listener (optional): `ip:port`, and PEM files for the certificate chain and private key; the plain `listen` keeps serving HTTP |
+| | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
+| | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback |
 | | `allow_remote` | allow a non-loopback admin address (default `false`) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |

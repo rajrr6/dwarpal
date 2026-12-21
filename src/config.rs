@@ -79,6 +79,13 @@ pub struct ServerTls {
     pub cert_file: String,
     /// PEM file with the private key (PKCS#8, PKCS#1 or SEC1).
     pub key_file: String,
+    /// Offer HTTP/2 to clients as well as HTTP/1.1 (default `true`).
+    #[serde(default = "default_true")]
+    pub http2: bool,
+    /// Also serve HTTP/3 over QUIC on the same address, over UDP (default
+    /// `false`). Core engine only.
+    #[serde(default)]
+    pub http3: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -295,6 +302,9 @@ impl Config {
             if t.cert_file.is_empty() || t.key_file.is_empty() {
                 return err("server.tls needs cert_file and key_file");
             }
+            if t.http3 && self.server.engine == Engine::Pingora {
+                return err("server.tls.http3 needs the core engine");
+            }
         }
         if self.server.grace_period_secs > MAX_SHUTDOWN_SECS
             || self.server.shutdown_timeout_secs > MAX_SHUTDOWN_SECS
@@ -501,7 +511,20 @@ key_sha256 = "{HASH}"
         };
         let ok = with("listen = \"127.0.0.1:8443\"\ncert_file = \"c.pem\"\nkey_file = \"k.pem\"");
         let cfg = Config::from_toml(&ok).unwrap();
-        assert_eq!(cfg.server.tls.unwrap().listen, "127.0.0.1:8443");
+        let tls = cfg.server.tls.unwrap();
+        assert_eq!(tls.listen, "127.0.0.1:8443");
+        assert!(tls.http2, "HTTP/2 is on unless turned off");
+        assert!(!tls.http3, "HTTP/3 is off unless turned on");
+        let h3 = |engine: &str| {
+            with("listen = \"127.0.0.1:8443\"\ncert_file = \"c\"\nkey_file = \"k\"\nhttp3 = true")
+                .replace(
+                    "[server.tls]",
+                    &format!("engine = \"{engine}\"\n\n[server.tls]"),
+                )
+        };
+        assert!(Config::from_toml(&h3("core")).is_ok());
+        let e = Config::from_toml(&h3("pingora")).unwrap_err();
+        assert!(e.0.contains("needs the core engine"), "{e}");
         for (tls, want) in [
             (
                 "listen = \"8443\"\ncert_file = \"c\"\nkey_file = \"k\"",

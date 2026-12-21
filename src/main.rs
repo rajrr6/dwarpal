@@ -154,11 +154,20 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
                 proxy::Gateway::new(Arc::clone(&shared)),
             );
             svc.add_tcp(&listen);
-            if let Some(t) = &tls
-                && let Err(e) = svc.add_tls(&t.listen, &t.cert_file, &t.key_file)
-            {
-                eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
-                return ExitCode::from(1);
+            if let Some(t) = &tls {
+                match pingora::listeners::tls::TlsSettings::intermediate(&t.cert_file, &t.key_file)
+                {
+                    Ok(mut settings) => {
+                        if t.http2 {
+                            settings.enable_h2();
+                        }
+                        svc.add_tls_with_settings(&t.listen, None, settings);
+                    }
+                    Err(e) => {
+                        eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
             }
             if let Some(t) = threads {
                 svc.threads = Some(t);
@@ -168,13 +177,28 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         Engine::Core => {
             let addr = listen.parse().expect("validated");
             let tls = match &tls {
-                Some(t) => match fastcore::server_tls_config(&t.cert_file, &t.key_file) {
-                    Ok(config) => Some((t.listen.parse().expect("validated"), config)),
-                    Err(e) => {
-                        eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
-                        return ExitCode::from(1);
+                Some(t) => {
+                    let loaded = fastcore::server_tls_config(&t.cert_file, &t.key_file, t.http2)
+                        .and_then(|tls| {
+                            let quic = if t.http3 {
+                                Some(fastcore::quic_server_config(&t.cert_file, &t.key_file)?)
+                            } else {
+                                None
+                            };
+                            Ok(fastcore::Https {
+                                addr: t.listen.parse().expect("validated"),
+                                tls,
+                                quic,
+                            })
+                        });
+                    match loaded {
+                        Ok(h) => Some(h),
+                        Err(e) => {
+                            eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
+                            return ExitCode::from(1);
+                        }
                     }
-                },
+                }
                 None => None,
             };
             if let Err(e) = fastcore::start(Arc::clone(&shared), addr, tls, threads) {
@@ -214,7 +238,15 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     };
     eprintln!("dwarpal listening on {listen} (engine: {engine_name})");
     if let Some(t) = &tls {
-        eprintln!("dwarpal listening for HTTPS on {}", t.listen);
+        eprintln!(
+            "dwarpal listening for HTTPS on {}{}",
+            t.listen,
+            if t.http3 {
+                " (and HTTP/3 over UDP)"
+            } else {
+                ""
+            }
+        );
     }
     server.run_forever()
 }

@@ -33,7 +33,15 @@ Non-goals so far: a database or clustering. Config stays one file.
   upgrade request it passes bytes both ways untouched (WebSocket). With
   `[server.tls]` each worker also accepts HTTPS on its own `SO_REUSEPORT`
   socket (rustls, TLS 1.2 and 1.3, a 10 second handshake limit) and sets
-  `x-forwarded-proto` to `https`. Not yet: HTTP/2. Pingora's server still runs the admin API, health
+  `x-forwarded-proto` to `https`. Clients that pick HTTP/2 there (ALPN) get
+  it from the `h2` crate: each stream is written out as an HTTP/1.1 request
+  head and goes through the same checks as HTTP/1 (routing, keys, limits,
+  the smuggling checks), then to the upstream over HTTP/1.1 from the same
+  pool. Split cookies are joined again, and a body with no length goes up
+  chunked. With `http3 = true`, each worker also has its own `SO_REUSEPORT`
+  UDP socket and QUIC endpoint (`quinn`, TLS 1.3), and HTTP/3 requests
+  (`h3`) take the same path as HTTP/2. The kernel sends every packet from
+  one client address to the same socket, so connection migration is off. Pingora's server still runs the admin API, health
   checks and signal handling.
 - **`pingora`:** the `ProxyHttp` implementation in `src/proxy.rs`, described
   below. In the benchmarks in `bench/` it
@@ -152,7 +160,7 @@ dropped. Shared state across instances (for example Redis) is planned.
 |---|---|
 | 1 | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
 | 2 (this) | admin dashboard and API, hot reload, live stats, audit log |
-| next | developer portal; HTTP/2 and HTTP/3 for clients, Prometheus metrics, timeouts and retries, HTTP health checks |
+| next | developer portal; Prometheus metrics, timeouts and retries, HTTP health checks |
 | 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, PII redaction |
 | 4 | Security: mTLS, HMAC request signing, JWT, IP allow lists, audit log |
 | 5 | WebAssembly plugins, shared rate-limit store |
