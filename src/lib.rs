@@ -18,6 +18,7 @@ pub mod dns;
 pub mod fastcore;
 pub mod http_client;
 pub mod jwt;
+pub mod llm;
 pub mod metrics;
 pub mod otel;
 pub mod proxy;

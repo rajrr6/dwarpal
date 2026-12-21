@@ -172,6 +172,45 @@ Security notes:
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9901/api/stats
 ```
 
+## LLM token limits
+
+For routes in front of LLM APIs, `[llm]` limits tokens instead of requests
+and picks the provider by the model a request names. The module is in
+`src/llm.rs`; the engines' hooks into it are being added.
+
+```toml
+[llm]
+max_body_bytes = 1048576          # request bodies on LLM routes are read whole, up to this
+
+[[llm.route]]
+route = "chat"                    # a [[route]] name
+tokens_per_minute = 100000        # per key, or per client IP on an open route
+max_tokens_per_request = 4000     # refuse requests asking for more output
+
+[[llm.route.provider]]
+upstream = "openai"               # an [[upstream]] name
+models = ["gpt-*", "o*"]          # `*` matches any text; empty means any model
+key_env = "OPENAI_API_KEY"        # the provider key comes from the environment
+
+[[llm.route.provider]]
+upstream = "provider-b"
+models = ["model-b-*"]
+key_env = "PROVIDER_B_API_KEY"
+key_header = "x-api-key"          # default `authorization`, with `Bearer `
+```
+
+- A request reserves its estimate first: a quarter of the body's bytes for
+  the prompt, plus the output it asks for (`max_tokens`,
+  `max_completion_tokens` or `max_output_tokens`). Over budget, the answer is
+  429 with `Retry-After`.
+- When the answer ends, the reservation is replaced by the token counts the
+  provider reported, read from the JSON body or the server-sent event
+  stream (OpenAI-style and Messages-API-style formats). With no counts, the estimate
+  stands. Failed answers cost nothing.
+- A model no provider takes gets 400; a provider whose key variable is not
+  set gets 503. Provider keys are never written in the config file.
+- Budgets live in memory per instance and survive config reloads.
+
 ## Configuration
 
 Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.toml).
@@ -203,6 +242,9 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
 | `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |
 | | `server_certificate` | `true` to use `[server.tls]`'s certificate (files or ACME) instead |
+| `[llm]` | `max_body_bytes` | LLM limits (optional): the largest request body read on an LLM route (default 1 MiB) |
+| `[[llm.route]]` | `route`, `tokens_per_minute`, `max_tokens_per_request` | token budget per key (or client IP) on one route, and the most output tokens one request may ask for |
+| `[[llm.route.provider]]` | `upstream`, `models`, `key_env`, `key_header`, `key_prefix` | send matching models to this upstream, signed in with the key from this environment variable |
 | `[metrics]` | `listen` | address for `GET /metrics` in Prometheus's text format (optional, no token); must be loopback |
 | | `allow_remote` | allow a non-loopback metrics address, for a private network (default `false`) |
 | `[metrics.tls]` | `cert_file`, `key_file`, `server_certificate` | serve metrics over HTTPS, as for `[admin.tls]`; it adds no token, so a non-loopback address still needs `allow_remote` |

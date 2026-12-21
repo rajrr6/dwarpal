@@ -10,6 +10,7 @@
 
 use crate::auth::KeyStore;
 use crate::config::{Config, ConfigError};
+use crate::llm::Llm;
 use crate::ratelimit::RateLimiter;
 use crate::router::Router;
 use crate::stats::Stats;
@@ -40,6 +41,9 @@ pub struct Runtime {
     /// Signing secrets, by upstream name.
     pub signers: HashMap<String, Arc<Vec<u8>>>,
     pub balancers: HashMap<String, Arc<LoadBalancer<RoundRobin>>>,
+    /// LLM token limits and provider routing, when `[llm]` is set. Token
+    /// buckets and counts carry over from the previous runtime on reload.
+    pub llm: Option<Llm>,
 }
 
 impl fmt::Debug for Runtime {
@@ -93,6 +97,13 @@ impl Runtime {
             };
             balancers.insert(u.name.clone(), lb);
         }
+        let llm = cfg
+            .llm
+            .as_ref()
+            .map(|l| match previous.and_then(|p| p.llm.as_ref()) {
+                Some(old) => old.rebuild(l),
+                None => Llm::new(l),
+            });
         let mut signers = HashMap::new();
         for u in &cfg.upstreams {
             if let Some(path) = &u.sign_secret_file {
@@ -100,6 +111,7 @@ impl Runtime {
             }
         }
         let rt = Runtime {
+            llm,
             router: Router::new(&cfg.routes),
             keys: KeyStore::new(&cfg.api_keys),
             jwt: crate::jwt::Verifier::new(&cfg.jwt_issuers)?,
