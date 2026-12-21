@@ -109,6 +109,29 @@ higher (4.1 against 3.2 ms), and in shorter test runs throughput swung
 between 34,000 and 49,000 requests per second. It stays off by default until
 it has been measured on dedicated hardware and real traffic.
 
+### Test core without Pingora (experimental, branch round-7)
+
+`dwarpal core-run` starts an experimental proxy core that does not use
+Pingora: one worker per CPU core, each with its own listening socket
+(`SO_REUSEPORT`), its own single-threaded runtime and its own upstream
+pool. Same machine, same method, one run (`bench/run.sh dwarpal-core nginx
+dwarpal kong`):
+
+| Connections | Test core | NGINX | Dwarpal on Pingora | Kong |
+|---:|---:|---:|---:|---:|
+| 16 | 68,498 | 67,083 | 31,323 | 35,650 |
+| 64 | 85,251 | 85,787 | 34,469 | 38,029 |
+| 256 | 90,888 | 88,180 | 39,301 | 31,714 |
+
+Raw data: [results/2026-12-21-cloud-4vcpu-core-test](results/2026-12-21-cloud-4vcpu-core-test/).
+
+The test core is level with NGINX here and uses the least memory (9 MiB
+idle, 23 MiB peak). Its median latency is lower than NGINX's, but its p99
+at 64 connections is much higher (12.3 ms against 2.3 ms): connections are
+not yet spread evenly enough across workers. Both are near this machine's
+upstream ceiling, so this run can't show either one ahead. It has no TLS,
+HTTP/2, upgrades, health checks, admin API, stats or access logs yet.
+
 ### What it says
 
 - **NGINX is still far ahead on raw proxying:** about 2.7 times Dwarpal's

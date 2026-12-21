@@ -165,7 +165,11 @@ fn worker_main(shared: Arc<Shared>, listener: std::net::TcpListener) {
         .expect("worker runtime");
     let local = tokio::task::LocalSet::new();
     let worker = Rc::new(Worker {
-        pools: shared.targets.iter().map(|_| RefCell::new(Vec::new())).collect(),
+        pools: shared
+            .targets
+            .iter()
+            .map(|_| RefCell::new(Vec::new()))
+            .collect(),
         next_target: shared.targets.iter().map(|_| Cell::new(0)).collect(),
     });
     local.block_on(&rt, async move {
@@ -275,9 +279,16 @@ fn eq_ic(a: &[u8], b: &str) -> bool {
 
 /// True for headers that describe one hop and are not forwarded.
 fn hop_by_hop(name: &[u8]) -> bool {
-    ["connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade"]
-        .iter()
-        .any(|h| eq_ic(name, h))
+    [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+    ]
+    .iter()
+    .any(|h| eq_ic(name, h))
 }
 
 fn has_token(value: &[u8], token: &str) -> bool {
@@ -682,8 +693,16 @@ async fn handle(
         }
     };
     if (head.minor == 1 && host_count != 1) || host_count > 1 {
-        respond_error(client, 400, "bad_request", "one host header is required", rid, &[], false)
-            .await?;
+        respond_error(
+            client,
+            400,
+            "bad_request",
+            "one host header is required",
+            rid,
+            &[],
+            false,
+        )
+        .await?;
         return Ok(Next::Close);
     }
     if upgrade {
@@ -708,8 +727,16 @@ async fn handle(
         return Ok(Next::Close);
     };
     if !target_str.starts_with('/') {
-        respond_error(client, 400, "bad_request", "only origin-form paths", rid, &[], false)
-            .await?;
+        respond_error(
+            client,
+            400,
+            "bad_request",
+            "only origin-form paths",
+            rid,
+            &[],
+            false,
+        )
+        .await?;
         return Ok(Next::Close);
     }
     let path = target_str.split('?').next().unwrap_or("/");
@@ -727,12 +754,20 @@ async fn handle(
             out,
             "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nx-request-id: {rid}\r\n{}\r\n",
             body.len(),
-            if reject_keepalive { "" } else { "connection: close\r\n" }
+            if reject_keepalive {
+                ""
+            } else {
+                "connection: close\r\n"
+            }
         );
         out.extend_from_slice(body);
         client.write_all(out).await?;
         buf.advance(head.len);
-        return Ok(if reject_keepalive { Next::KeepAlive } else { Next::Close });
+        return Ok(if reject_keepalive {
+            Next::KeepAlive
+        } else {
+            Next::Close
+        });
     }
 
     let route_idx = match shared.router.find(host_str, method_str, path) {
@@ -749,7 +784,11 @@ async fn handle(
             )
             .await?;
             buf.advance(head.len);
-            return Ok(if reject_keepalive { Next::KeepAlive } else { Next::Close });
+            return Ok(if reject_keepalive {
+                Next::KeepAlive
+            } else {
+                Next::Close
+            });
         }
         RouteMatch::NotFound => {
             respond_error(
@@ -763,7 +802,11 @@ async fn handle(
             )
             .await?;
             buf.advance(head.len);
-            return Ok(if reject_keepalive { Next::KeepAlive } else { Next::Close });
+            return Ok(if reject_keepalive {
+                Next::KeepAlive
+            } else {
+                Next::Close
+            });
         }
     };
     let route = &shared.cfg.routes[route_idx];
@@ -791,7 +834,11 @@ async fn handle(
                 )
                 .await?;
                 buf.advance(head.len);
-                return Ok(if reject_keepalive { Next::KeepAlive } else { Next::Close });
+                return Ok(if reject_keepalive {
+                    Next::KeepAlive
+                } else {
+                    Next::Close
+                });
             }
             Some(c) if !c.may_call(&route.name) => {
                 respond_error(
@@ -805,7 +852,11 @@ async fn handle(
                 )
                 .await?;
                 buf.advance(head.len);
-                return Ok(if reject_keepalive { Next::KeepAlive } else { Next::Close });
+                return Ok(if reject_keepalive {
+                    Next::KeepAlive
+                } else {
+                    Next::Close
+                });
             }
             Some(c) => {
                 consumer = Some(c.name.as_str());
@@ -837,7 +888,11 @@ async fn handle(
             )
             .await?;
             buf.advance(head.len);
-            return Ok(if reject_keepalive { Next::KeepAlive } else { Next::Close });
+            return Ok(if reject_keepalive {
+                Next::KeepAlive
+            } else {
+                Next::Close
+            });
         }
         rate = Some(d);
     }
@@ -942,7 +997,11 @@ async fn handle(
                     continue;
                 }
                 let (status, code, msg) = if e.kind() == io::ErrorKind::TimedOut {
-                    (504, "upstream_timeout", "the upstream did not answer in time")
+                    (
+                        504,
+                        "upstream_timeout",
+                        "the upstream did not answer in time",
+                    )
                 } else {
                     (502, "upstream_error", "the upstream connection failed")
                 };
@@ -970,7 +1029,9 @@ async fn handle(
         Framing::None
     } else {
         match body_framing(ub, &resp.hdrs) {
-            Ok(Framing::None) if !has_header(ub, &resp.hdrs, "content-length") => Framing::UntilClose,
+            Ok(Framing::None) if !has_header(ub, &resp.hdrs, "content-length") => {
+                Framing::UntilClose
+            }
             Ok(f) => f,
             Err(_) => {
                 respond_error(
@@ -1038,7 +1099,11 @@ async fn handle(
             pool.push(upstream);
         }
     }
-    Ok(if keepalive { Next::KeepAlive } else { Next::Close })
+    Ok(if keepalive {
+        Next::KeepAlive
+    } else {
+        Next::Close
+    })
 }
 
 fn has_header(buf: &[u8], hdrs: &[Hdr], name: &str) -> bool {
@@ -1146,7 +1211,12 @@ mod tests {
         ];
         for (raw, want) in cases {
             let (h, _) = hdrs_of(raw);
-            assert_eq!(body_framing(raw, &h), *want, "{}", String::from_utf8_lossy(raw));
+            assert_eq!(
+                body_framing(raw, &h),
+                *want,
+                "{}",
+                String::from_utf8_lossy(raw)
+            );
         }
     }
 
