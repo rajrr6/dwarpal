@@ -275,11 +275,99 @@ impl ProxyHttp for Gateway {
                 }
             }
         }
+        let mut rate_who: Option<String> = None;
+        if route.auth == AuthMode::Jwt {
+            let header = session
+                .req_header()
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            match rt
+                .jwt
+                .verify(crate::jwt::bearer(header), &route.jwt_issuers)
+            {
+                Err(why) => {
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            401,
+                            "unauthorized",
+                            why,
+                            &[(
+                                "www-authenticate",
+                                "Bearer error=\"invalid_token\"".to_string(),
+                            )],
+                        )
+                        .await;
+                }
+                Ok(s) if !s.may_call(&route.name) => {
+                    ctx.consumer = Some(s.name);
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            403,
+                            "forbidden",
+                            "this token's issuer may not call this route",
+                            &[],
+                        )
+                        .await;
+                }
+                Ok(s) => {
+                    rate_who = Some(format!("jwt:{}:{}", s.issuer, s.name));
+                    ctx.consumer = Some(s.name);
+                    consumer_limit = s.rate_limit;
+                }
+            }
+        }
+
+        if route.auth == AuthMode::Mtls {
+            let print = session
+                .digest()
+                .and_then(|d| d.ssl_digest.as_ref())
+                .map(|d| d.cert_digest.clone())
+                .filter(|d| !d.is_empty());
+            match rt.client_certs.find(print.as_deref()) {
+                None => {
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            401,
+                            "unauthorized",
+                            "this route needs a known client certificate",
+                            &[],
+                        )
+                        .await;
+                }
+                Some(k) if !k.may_call(&route.name) => {
+                    ctx.consumer = Some(k.name.clone());
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            403,
+                            "forbidden",
+                            "this client certificate may not call this route",
+                            &[],
+                        )
+                        .await;
+                }
+                Some(k) => {
+                    rate_who = Some(format!("cert:{}", k.name));
+                    ctx.consumer = Some(k.name.clone());
+                    consumer_limit = k.rate_limit;
+                }
+            }
+        }
 
         if let Some(limit) = consumer_limit.or(route.rate_limit) {
-            let who = match &ctx.consumer {
-                Some(c) => format!("key:{c}"),
-                None => match ctx.client_ip {
+            let who = match (&rate_who, &ctx.consumer) {
+                (Some(w), _) => w.clone(),
+                (None, Some(c)) => format!("key:{c}"),
+                (None, None) => match ctx.client_ip {
                     Some(ip) => format!("ip:{ip}"),
                     None => "ip:".to_string(),
                 },
@@ -376,6 +464,7 @@ impl ProxyHttp for Gateway {
                         "x-forwarded-proto",
                         "traceparent",
                         "tracestate",
+                        crate::signing::HEADER,
                     ]
                     .iter()
                     .any(|h| crate::fastcore::eq_hdr(n, h))
@@ -426,6 +515,27 @@ impl ProxyHttp for Gateway {
             "http"
         };
         upstream_request.insert_header("x-forwarded-proto", proto)?;
+        upstream_request.remove_header(crate::signing::HEADER);
+        if let Some(route) = ctx.route()
+            && let Some(secret) = ctx.rt.signers.get(&route.upstream)
+        {
+            let target = upstream_request
+                .uri
+                .path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/")
+                .to_string();
+            let host = request_host(session.req_header()).to_string();
+            let sig = crate::signing::sign(
+                secret,
+                upstream_request.method.as_str(),
+                &target,
+                &host,
+                &ctx.request_id,
+                ctx.consumer.as_deref().unwrap_or(""),
+            );
+            upstream_request.insert_header(crate::signing::HEADER, sig)?;
+        }
         Ok(())
     }
 

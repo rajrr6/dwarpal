@@ -37,8 +37,10 @@ and to prove each claim with numbers anyone can reproduce.
   out, one span per request, OTLP/HTTP export, on both engines.
 - **v0.14:** HTTPS for the admin and metrics listeners, and
   automatic certificates and certificate reload on the Pingora engine.
-- **v0.15 (this round):** TLS-ALPN-01 and DNS-01 challenges, and wildcard
+- **v0.15:** TLS-ALPN-01 and DNS-01 challenges, and wildcard
   certificates through Cloudflare or any DNS service with a script.
+- **v0.16 (this round):** JWT bearer tokens, mutual TLS with pinned client
+  certificates, and signed requests to upstreams.
 
 ## Where Dwarpal can win
 
@@ -74,7 +76,8 @@ and to prove each claim with numbers anyone can reproduce.
    and wildcards since v0.15. Next: more DNS providers built in.
 4. WebAssembly plugins.
 5. AI-aware limits and LLM routing.
-6. mTLS, request signing, JWT; fuzzing and security review.
+6. mTLS, request signing and JWT (in since v0.16); fuzzing and security
+   review.
 7. Developer portal.
 
 NGINX is a trademark of F5, Inc. Kong is a trademark of Kong Inc. Dwarpal is

@@ -29,6 +29,10 @@ pub struct Config {
     pub routes: Vec<RouteConfig>,
     #[serde(default, rename = "api_key")]
     pub api_keys: Vec<ApiKeyConfig>,
+    #[serde(default, rename = "jwt_issuer", skip_serializing_if = "Vec::is_empty")]
+    pub jwt_issuers: Vec<JwtIssuerConfig>,
+    #[serde(default, rename = "client_cert", skip_serializing_if = "Vec::is_empty")]
+    pub client_certs: Vec<ClientCertConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -99,6 +103,39 @@ pub struct ServerTls {
     /// Get the certificate over ACME instead of from files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acme: Option<AcmeConfig>,
+    /// Ask clients for a certificate (mutual TLS), for routes with
+    /// `auth = "mtls"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_auth: Option<ClientAuthConfig>,
+}
+
+/// Client certificates on the HTTPS listener.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientAuthConfig {
+    /// PEM file of the certificate authorities whose client certificates
+    /// are accepted.
+    pub ca_file: String,
+    /// Refuse the TLS handshake without a client certificate. Off by
+    /// default: the handshake asks for one, and only `mtls` routes need it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
+}
+
+/// A client known by its certificate, for routes with `auth = "mtls"`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCertConfig {
+    /// Consumer name, used in logs, limits and the consumer header.
+    pub name: String,
+    /// Hex SHA-256 of the client's leaf certificate (DER), as
+    /// `openssl x509 -in client.pem -outform der | sha256sum` prints it.
+    pub cert_sha256: String,
+    /// Routes this client may call. Empty means every `mtls` route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
 }
 
 /// The default ACME directory: Let's Encrypt's production service.
@@ -256,6 +293,12 @@ pub struct UpstreamConfig {
     /// Seconds between TCP health checks. 0 turns health checks off.
     #[serde(default = "default_health_interval")]
     pub health_check_interval_secs: u64,
+    /// A file holding a shared secret (32 bytes or more). With it, every
+    /// request to this upstream carries `x-dwarpal-signature`, an
+    /// HMAC-SHA256 over the request line, host, request id and consumer,
+    /// so the service can tell the request came through the gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_secret_file: Option<String>,
 }
 
 fn default_health_interval() -> u64 {
@@ -268,6 +311,49 @@ pub enum AuthMode {
     #[default]
     None,
     ApiKey,
+    /// A bearer token from one of the `[[jwt_issuer]]`s.
+    Jwt,
+    /// A client certificate from one of the `[[client_cert]]`s, over the
+    /// HTTPS listener with `[server.tls.client_auth]`.
+    Mtls,
+}
+
+/// An identity provider whose JWT bearer tokens routes with
+/// `auth = "jwt"` accept.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtIssuerConfig {
+    /// Name used in logs and in a route's `jwt_issuers`.
+    pub name: String,
+    /// The token's `iss` must equal this.
+    pub issuer: String,
+    /// When set, the token's `aud` must hold one of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audience: Vec<String>,
+    /// The provider's JWKS URL, fetched in the background and every 10
+    /// minutes. One of `jwks_url`, `jwks_file` or `hmac_secret_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_url: Option<String>,
+    /// A JWKS document on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_file: Option<String>,
+    /// A shared secret (32 bytes or more) for HS256, HS384 and HS512.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hmac_secret_file: Option<String>,
+    /// Seconds of clock difference allowed on `exp` and `nbf` (default 60).
+    #[serde(default = "default_leeway")]
+    pub leeway_secs: u64,
+    /// Routes this issuer's subjects may call. Empty means every `jwt`
+    /// route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    /// A limit for each subject, replacing the route's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
+}
+
+fn default_leeway() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -290,6 +376,9 @@ pub struct RouteConfig {
     pub strip_prefix: bool,
     #[serde(default)]
     pub auth: AuthMode,
+    /// With `auth = "jwt"`: the issuers accepted here. Empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jwt_issuers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
 }
@@ -737,6 +826,9 @@ impl Config {
             if u.tls && u.sni.is_empty() {
                 return err(format!("upstream '{}' uses tls, so it needs sni", u.name));
             }
+            if u.sign_secret_file.as_deref().is_some_and(str::is_empty) {
+                return err(format!("upstream '{}' sign_secret_file is empty", u.name));
+            }
         }
 
         let mut route_names = HashSet::new();
@@ -803,6 +895,131 @@ impl Config {
                 check_limit(rl, &format!("route '{}'", r.name))?;
             }
             needs_keys |= r.auth == AuthMode::ApiKey;
+            if r.auth == AuthMode::Jwt && self.jwt_issuers.is_empty() {
+                return err(format!(
+                    "route '{}' uses auth = \"jwt\" but no [[jwt_issuer]] is defined",
+                    r.name
+                ));
+            }
+            if !r.jwt_issuers.is_empty() && r.auth != AuthMode::Jwt {
+                return err(format!(
+                    "route '{}' lists jwt_issuers but does not use auth = \"jwt\"",
+                    r.name
+                ));
+            }
+            for i in &r.jwt_issuers {
+                if !self.jwt_issuers.iter().any(|j| &j.name == i) {
+                    return err(format!("route '{}' names unknown jwt_issuer '{i}'", r.name));
+                }
+            }
+        }
+        let mut cert_names = HashSet::new();
+        let mut prints = HashSet::new();
+        for c in &self.client_certs {
+            if !valid_name(&c.name) {
+                return err(format!(
+                    "client_cert name '{}' may use only letters, digits, - _ .",
+                    c.name
+                ));
+            }
+            if !cert_names.insert(c.name.as_str()) {
+                return err(format!("client_cert '{}' is defined twice", c.name));
+            }
+            let h = c.cert_sha256.to_ascii_lowercase().replace(':', "");
+            if !is_sha256_hex(&h) {
+                return err(format!(
+                    "client_cert '{}' cert_sha256 must be 64 hex characters",
+                    c.name
+                ));
+            }
+            if !prints.insert(h) {
+                return err(format!(
+                    "client_cert '{}' reuses another's certificate",
+                    c.name
+                ));
+            }
+            if let Some(rl) = &c.rate_limit {
+                check_limit(rl, &format!("client_cert '{}'", c.name))?;
+            }
+            for r in &c.routes {
+                if !route_names.contains(r.as_str()) {
+                    return err(format!(
+                        "client_cert '{}' names unknown route '{r}'",
+                        c.name
+                    ));
+                }
+            }
+        }
+        if self.routes.iter().any(|r| r.auth == AuthMode::Mtls) {
+            if self
+                .server
+                .tls
+                .as_ref()
+                .is_none_or(|t| t.client_auth.is_none())
+            {
+                return err("a route uses auth = \"mtls\" but [server.tls.client_auth] is not set");
+            }
+            if self.client_certs.is_empty() {
+                return err("a route uses auth = \"mtls\" but no [[client_cert]] is defined");
+            }
+        }
+        if let Some(ca) = self
+            .server
+            .tls
+            .as_ref()
+            .and_then(|t| t.client_auth.as_ref())
+            && ca.ca_file.is_empty()
+        {
+            return err("server.tls.client_auth needs ca_file");
+        }
+        let mut issuer_names = HashSet::new();
+        for j in &self.jwt_issuers {
+            if !valid_name(&j.name) {
+                return err(format!(
+                    "jwt_issuer name '{}' may use only letters, digits, - _ .",
+                    j.name
+                ));
+            }
+            if !issuer_names.insert(j.name.as_str()) {
+                return err(format!("jwt_issuer '{}' is defined twice", j.name));
+            }
+            if j.issuer.is_empty() {
+                return err(format!("jwt_issuer '{}' needs issuer", j.name));
+            }
+            let sources = [&j.jwks_url, &j.jwks_file, &j.hmac_secret_file]
+                .iter()
+                .filter(|s| s.is_some())
+                .count();
+            if sources != 1 {
+                return err(format!(
+                    "jwt_issuer '{}' needs exactly one of jwks_url, jwks_file or hmac_secret_file",
+                    j.name
+                ));
+            }
+            if let Some(url) = &j.jwks_url {
+                let u = crate::http_client::Url::parse(url)
+                    .map_err(|e| ConfigError(format!("jwt_issuer '{}' jwks_url: {e}", j.name)))?;
+                if !u.tls && !u.is_loopback() {
+                    return err(format!(
+                        "jwt_issuer '{}' jwks_url must be https://, except on loopback",
+                        j.name
+                    ));
+                }
+            }
+            if j.leeway_secs > 600 {
+                return err(format!(
+                    "jwt_issuer '{}' leeway_secs must be at most 600",
+                    j.name
+                ));
+            }
+            if let Some(rl) = &j.rate_limit {
+                check_limit(rl, &format!("jwt_issuer '{}'", j.name))?;
+            }
+            for r in &j.routes {
+                if !route_names.contains(r.as_str()) {
+                    return err(format!("jwt_issuer '{}' names unknown route '{r}'", j.name));
+                }
+            }
         }
 
         let mut key_names = HashSet::new();
@@ -973,6 +1190,73 @@ key_sha256 = "{HASH}"
             let e = Config::from_toml(&with(tls)).unwrap_err();
             assert!(e.0.contains(want), "{e}");
         }
+    }
+
+    #[test]
+    fn checks_jwt_mtls_and_signing_settings() {
+        let base = "[server]\nlisten = \"127.0.0.1:8080\"\n";
+        let tls =
+            "[server.tls]\nlisten = \"127.0.0.1:8443\"\ncert_file = \"c\"\nkey_file = \"k\"\n";
+        let up = "[[upstream]]\nname = \"u\"\ntargets = [\"127.0.0.1:9\"]\n";
+        let route = |auth: &str| {
+            format!(
+                "[[route]]\nname = \"r\"\npath_prefix = \"/r\"\nupstream = \"u\"\nauth = \"{auth}\"\n"
+            )
+        };
+        let issuer = "[[jwt_issuer]]\nname = \"idp\"\nissuer = \"https://idp.example\"\njwks_url = \"https://idp.example/jwks\"\n";
+        let cert = format!(
+            "[[client_cert]]\nname = \"bank\"\ncert_sha256 = \"{}\"\n",
+            "ab".repeat(32)
+        );
+        let ca = "[server.tls.client_auth]\nca_file = \"/ca.pem\"\n";
+        let ok = |t: String| assert!(Config::from_toml(&t).is_ok(), "{t}");
+        let bad = |t: String, want: &str| {
+            let e = Config::from_toml(&t).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        };
+        ok(format!("{base}{up}{}{issuer}", route("jwt")));
+        bad(format!("{base}{up}{}", route("jwt")), "no [[jwt_issuer]]");
+        bad(
+            format!(
+                "{base}{up}{}{}",
+                route("jwt"),
+                issuer.replace("https://idp.example/jwks", "http://idp.example/jwks")
+            ),
+            "must be https://",
+        );
+        bad(
+            format!("{base}{up}{}{issuer}jwks_file = \"/j\"\n", route("jwt")),
+            "exactly one of",
+        );
+        bad(
+            format!(
+                "{base}{up}{}jwt_issuers = [\"nope\"]\n{issuer}",
+                route("jwt")
+            ),
+            "unknown jwt_issuer",
+        );
+        ok(format!("{base}{tls}{ca}{up}{}{cert}", route("mtls")));
+        bad(
+            format!("{base}{tls}{up}{}{cert}", route("mtls")),
+            "client_auth",
+        );
+        bad(
+            format!("{base}{tls}{ca}{up}{}", route("mtls")),
+            "no [[client_cert]]",
+        );
+        bad(
+            format!(
+                "{base}{tls}{ca}{up}{}{}",
+                route("mtls"),
+                cert.replace(&"ab".repeat(32), "xyz")
+            ),
+            "64 hex",
+        );
+        ok(format!("{base}{up}sign_secret_file = \"/s\"\n"));
+        bad(
+            format!("{base}{up}sign_secret_file = \"\"\n"),
+            "sign_secret_file is empty",
+        );
     }
 
     #[test]

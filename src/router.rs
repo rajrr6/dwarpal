@@ -253,6 +253,7 @@ mod tests {
             upstream: "u".into(),
             strip_prefix: false,
             auth: AuthMode::None,
+            jwt_issuers: Vec::new(),
             rate_limit: None,
         }
     }
