@@ -297,6 +297,11 @@ impl Shared {
                 "listen addresses changed; restart the gateway to apply them".into(),
             ));
         }
+        if cfg.tracing != old.cfg.tracing {
+            return Err(ApplyError::NeedsRestart(
+                "tracing settings changed; restart the gateway to apply them".into(),
+            ));
+        }
         if cfg.server.threads != old.cfg.server.threads
             || cfg.server.work_stealing != old.cfg.server.work_stealing
             || cfg.server.engine != old.cfg.server.engine

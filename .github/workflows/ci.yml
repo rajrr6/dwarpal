@@ -53,3 +53,13 @@ jobs:
       - run: echo "127.0.0.1 dwarpal-acme.test" | sudo tee -a /etc/hosts
       - run: cargo build --locked
       - run: tests/acme/pebble.sh
+
+  tracing:
+    name: tracing into Jaeger
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - run: tests/otel/jaeger.sh

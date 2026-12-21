@@ -21,6 +21,15 @@ listen = "0.0.0.0:8080"
 # [metrics]
 # listen = "127.0.0.1:9464"
 
+# OpenTelemetry tracing: off unless this section is present. One span per
+# request, sent as OTLP/HTTP JSON to a collector (the OpenTelemetry
+# Collector, Jaeger, Grafana Tempo or a hosted service).
+# [tracing]
+# endpoint = "http://127.0.0.1:4318/v1/traces"
+# service_name = "dwarpal"
+# sample_ratio = 0.1               # share of new traces kept; callers' choice wins
+# headers = { x-api-key = "..." }  # for a hosted collector
+
 [[upstream]]
 name = "users"
 targets = ["127.0.0.1:3001", "127.0.0.1:3002"]   # round robin

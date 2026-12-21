@@ -40,6 +40,11 @@ controls and payments-grade security built in rather than bolted on.
   route and status class, a latency histogram per route, rate-limit, auth
   and upstream failures, requests in flight, and each upstream target's
   health.
+- **OpenTelemetry tracing** (`[tracing]`): one span per request, sent to
+  any OTLP/HTTP collector (OpenTelemetry Collector, Jaeger, Grafana Tempo
+  and hosted services). A caller's W3C `traceparent` is continued and the
+  upstream gets the gateway's span as its parent, so a request shows as one
+  trace from client to service.
 - **Structured access logs**, one JSON line per request, with a request id that
   is passed to the upstream and returned to the client. Query strings, keys and
   bodies are never logged. Gateway errors, including failed upstreams, are
@@ -161,6 +166,9 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `allow_remote` | allow a non-loopback admin address (default `false`) |
 | `[metrics]` | `listen` | address for `GET /metrics` in Prometheus's text format (optional, no token); must be loopback |
 | | `allow_remote` | allow a non-loopback metrics address, for a private network (default `false`) |
+| `[tracing]` | `endpoint` | OTLP/HTTP traces URL of a collector, for example `http://127.0.0.1:4318/v1/traces` (optional) |
+| | `service_name`, `sample_ratio` | `service.name` on every span (default `dwarpal`), and the share of new traces to record, 0 to 1 (default `1`; a caller's `traceparent` decides for its own trace) |
+| | `headers` | extra headers to the collector, such as an API key |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | TCP check interval, `0` turns it off (default `5`) |
@@ -186,6 +194,35 @@ a `message` and the `request_id`:
 | 403 | `forbidden` | key valid but not allowed on this route |
 | 429 | `rate_limited` | over the limit; see `Retry-After` |
 | 502/503 | | upstream unreachable or no healthy target |
+
+## Benchmarks
+
+Each change, in the order it was merged, against stock NGINX on the same
+4-vCPU cloud machine, with 2 CPUs for each gateway. Figures are Dwarpal's
+requests per second against NGINX's at 16, 64 and 256 connections: above
+0% means Dwarpal was faster. These are shared cloud machines, so a few
+percent either way is noise; a claim of beating NGINX waits for dedicated
+hardware. Scripts, configs and raw results are in [bench/](bench/README.md).
+
+| Change | What was measured | 16 | 64 | 256 |
+|---|---|---:|---:|---:|
+| #5 first benchmark (Pingora engine) | HTTP, 1 run, NGINX on Alpine | −57% | −64% | −67% |
+| #6 faster request path | HTTP, 1 run, NGINX on Alpine | −51% | −63% | −60% |
+| #7 Dwarpal's own core becomes the default | HTTP, 1 run, NGINX on Alpine | +11% | −6% | −4% |
+| #9 repeat benchmark | HTTP, median of 5, NGINX on Alpine | +20% | −2% | −4% |
+| #10 HTTPS listeners | HTTP, median of 3, NGINX on Debian | −8% | −5% | +7% |
+| #10 HTTPS listeners | HTTPS, median of 3 | +9% | −4% | +16% |
+| #11 HTTP/2 for clients | HTTP/2, median of 3 | +13% | +17% | +12% |
+| #12 HTTP/3 for clients | HTTP/3, median of 3 | +1% | +13% | +25% |
+| #13 to #15 fuzzing, metrics, certificates | checked against the build before; no run kept | | | |
+
+From here on, every change is also checked against main's build before it
+is merged:
+
+| Change | What was measured | 16 | 64 | 256 |
+|---|---|---:|---:|---:|
+| #16 OpenTelemetry tracing | this build against main, HTTP, median of 3 | +4% | +1% | +6% |
+| #16 OpenTelemetry tracing | every request traced against tracing off | −17% | −1% | −8% |
 
 ## Design
 

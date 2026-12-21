@@ -42,7 +42,12 @@ SCHEME=https bench/run.sh dwarpal nginx   # over HTTPS (TLS 1.3, test certificat
 SCHEME=h2 bench/run.sh dwarpal nginx      # over HTTP/2 (H2_PARALLEL streams per connection, default 1)
 SCHEME=h3 bench/run.sh dwarpal nginx      # over HTTP/3, with bench/h3load (needs cargo)
 NGINX_IMAGE=nginx:1.29.8-alpine bench/run.sh nginx   # another NGINX image
+bench/run.sh dwarpal-base dwarpal     # this build against an older one (DWARPAL_BASE_IMAGE, default dwarpal:base)
+bench/run.sh dwarpal-tracing          # tracing on, every request sampled, into a sink
 ```
+
+Before a change is merged, `RUNS=3 bench/repeat.sh dwarpal-base dwarpal`
+with main's build as `dwarpal:base` checks it for slowdowns.
 
 With `SCHEME=https`, the load generator talks HTTPS to Dwarpal on port 8443
 and NGINX on 8444, both with the ECDSA test certificate in

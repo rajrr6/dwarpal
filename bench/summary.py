@@ -25,7 +25,7 @@ def main(base):
             row["p50"].append(d["latencyPercentiles"]["p50"] * 1000)
             row["p99"].append(d["latencyPercentiles"]["p99"] * 1000)
             row["bad"] += bad
-    order = {"baseline": 0, "dwarpal": 1, "nginx": 2, "kong": 3}
+    order = {"baseline": 0, "dwarpal-base": 1, "dwarpal": 2, "dwarpal-tracing": 3, "nginx": 4, "kong": 5}
     print(f"{len(runs)} runs. Requests per second as median (lowest to highest); latency medians.")
     print()
     print("| Connections | Target | Requests/s median | Lowest | Highest | p50 ms | p99 ms | Non-200 |")
@@ -49,12 +49,27 @@ def main(base):
                 # Runs pair up by order: run 1 with run 1, and so on.
                 ahead = sum(1 for a, b in zip(d, n) if a > b)
                 print(f"| {c} | {pct:+.1f}% | {ahead} of {min(len(d), len(n))} |")
+    compare(data, concs, "dwarpal", "dwarpal-base", "This build vs the older build")
+    compare(data, concs, "dwarpal-tracing", "dwarpal", "Tracing on (every request) vs off")
     env = runs[0] / "env.txt" if runs else None
     if env and env.exists():
         print()
         print("```")
         print(env.read_text().strip())
         print("```")
+
+
+def compare(data, concs, a, b, title):
+    """A table of a's median against b's, when both ran."""
+    if not any((c, a) in data and (c, b) in data for c in concs):
+        return
+    print()
+    print(f"| Connections | {title} (medians) |")
+    print("|---:|---:|")
+    for c in concs:
+        if (c, a) in data and (c, b) in data:
+            x, y = statistics.median(data[(c, a)]["rps"]), statistics.median(data[(c, b)]["rps"])
+            print(f"| {c} | {(x / y - 1) * 100:+.1f}% |")
 
 
 if __name__ == "__main__":
