@@ -332,6 +332,8 @@ impl Shared {
             || cfg.admin.as_ref().map(|a| (&a.listen, &a.tls))
                 != old.cfg.admin.as_ref().map(|a| (&a.listen, &a.tls))
             || cfg.metrics != old.cfg.metrics
+            || cfg.portal.as_ref().map(|p| (&p.listen, &p.tls))
+                != old.cfg.portal.as_ref().map(|p| (&p.listen, &p.tls))
         {
             return Err(ApplyError::NeedsRestart(
                 "listen addresses changed; restart the gateway to apply them".into(),

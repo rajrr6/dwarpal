@@ -23,6 +23,9 @@ pub struct Config {
     /// OpenTelemetry tracing. Off when this section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracing: Option<TracingConfig>,
+    /// Developer portal for API users. Off when this section is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal: Option<PortalConfig>,
     /// Token limits and provider routing for LLM APIs. Off when missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmConfig>,
@@ -454,6 +457,56 @@ pub struct AdminConfig {
     /// address need not be loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ListenerTls>,
+}
+
+/// The developer portal: a page where API users see the routes they may
+/// call, their docs, limits and usage. Access is by invite only.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortalConfig {
+    /// Address for the portal. Loopback unless `tls` is set or
+    /// `allow_remote` is on, as for `[admin]`.
+    pub listen: String,
+    /// Allow a plain HTTP listen address other than loopback: API keys
+    /// would cross the network in clear text.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_remote: bool,
+    /// The portal's own address as users reach it, such as
+    /// `https://developers.example.com`, for invite links.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub public_url: String,
+    /// The gateway's address as users reach it, shown in examples.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gateway_url: String,
+    /// Page title. Default "API portal".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// Serve the portal over HTTPS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<ListenerTls>,
+    /// Docs for each route, by route name, as plain text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub docs: BTreeMap<String, String>,
+    /// Open invites. Each one turns into an `[[api_key]]` when used.
+    #[serde(default, rename = "invite", skip_serializing_if = "Vec::is_empty")]
+    pub invites: Vec<InviteConfig>,
+}
+
+/// An invite to the portal. The token itself is shown once, in the link.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InviteConfig {
+    /// Name the new key gets.
+    pub name: String,
+    /// Hex SHA-256 of the invite token.
+    pub token_sha256: String,
+    /// Unix time (seconds) after which the invite no longer works.
+    pub expires: u64,
+    /// Routes the new key may call; empty means every `api_key` route.
+    #[serde(default)]
+    pub routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
 }
 
 /// Token limits and provider routing for routes that front LLM APIs.
@@ -1184,7 +1237,8 @@ impl Config {
                 }
             }
         }
-        if needs_keys && self.api_keys.is_empty() {
+        let invites = self.portal.as_ref().map_or(0, |p| p.invites.len());
+        if needs_keys && self.api_keys.is_empty() && invites == 0 {
             return err("a route uses auth = \"api_key\" but no [[api_key]] is defined");
         }
         let mut plugin_names = HashSet::new();
@@ -1221,6 +1275,102 @@ impl Config {
         }
         if let Some(l) = &self.llm {
             self.validate_llm(l, &route_names)?;
+        }
+        if let Some(p) = &self.portal {
+            self.validate_portal(p, &route_names, &key_names, &hashes)?;
+        }
+        Ok(())
+    }
+
+    fn validate_portal(
+        &self,
+        p: &PortalConfig,
+        route_names: &HashSet<&str>,
+        key_names: &HashSet<&str>,
+        key_hashes: &HashSet<String>,
+    ) -> Result<(), ConfigError> {
+        let others = [
+            Some(self.server.listen.as_str()),
+            self.server.tls.as_ref().map(|t| t.listen.as_str()),
+            self.admin.as_ref().map(|a| a.listen.as_str()),
+            self.metrics.as_ref().map(|m| m.listen.as_str()),
+        ];
+        match p.listen.parse::<SocketAddr>() {
+            Err(_) => return err(format!("portal.listen '{}' is not ip:port", p.listen)),
+            Ok(addr)
+                if others
+                    .iter()
+                    .flatten()
+                    .any(|l| l.parse::<SocketAddr>().ok() == Some(addr)) =>
+            {
+                return err("portal.listen must differ from the other listen addresses");
+            }
+            Ok(addr) if !addr.ip().is_loopback() && !p.allow_remote && p.tls.is_none() => {
+                return err(format!(
+                    "portal.listen '{}' is not a loopback address; without [portal.tls] \
+                     API keys would cross the network in clear text, so add a \
+                     [portal.tls] section, keep it on 127.0.0.1 or ::1, or set \
+                     portal.allow_remote = true to accept the risk",
+                    p.listen
+                ));
+            }
+            Ok(_) => {}
+        }
+        if let Some(t) = &p.tls {
+            validate_listener_tls("portal", t, self.server.tls.is_some())?;
+        }
+        for (what, url) in [
+            ("public_url", &p.public_url),
+            ("gateway_url", &p.gateway_url),
+        ] {
+            if !url.is_empty() && !(url.starts_with("https://") || url.starts_with("http://")) {
+                return err(format!("portal.{what} must start with https:// or http://"));
+            }
+        }
+        for route in p.docs.keys() {
+            if !route_names.contains(route.as_str()) {
+                return err(format!("portal.docs names unknown route '{route}'"));
+            }
+        }
+        let mut names = HashSet::new();
+        let mut hashes = HashSet::new();
+        for i in &p.invites {
+            if !valid_name(&i.name) {
+                return err(format!(
+                    "portal invite name '{}' may use only letters, digits, - _ .",
+                    i.name
+                ));
+            }
+            if key_names.contains(i.name.as_str()) {
+                return err(format!(
+                    "portal invite '{}' has the name of an existing api_key",
+                    i.name
+                ));
+            }
+            if !names.insert(i.name.as_str()) {
+                return err(format!("portal invite '{}' is defined twice", i.name));
+            }
+            let h = i.token_sha256.to_ascii_lowercase();
+            if !is_sha256_hex(&h) {
+                return err(format!(
+                    "portal invite '{}' token_sha256 must be 64 hex characters",
+                    i.name
+                ));
+            }
+            if key_hashes.contains(&h) || !hashes.insert(h) {
+                return err(format!("portal invite '{}' reuses another hash", i.name));
+            }
+            if let Some(rl) = &i.rate_limit {
+                check_limit(rl, &format!("portal invite '{}'", i.name))?;
+            }
+            for r in &i.routes {
+                if !route_names.contains(r.as_str()) {
+                    return err(format!(
+                        "portal invite '{}' names unknown route '{r}'",
+                        i.name
+                    ));
+                }
+            }
         }
         Ok(())
     }

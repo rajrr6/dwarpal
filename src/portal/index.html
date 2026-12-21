@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API portal</title>
+<link rel="stylesheet" href="/portal.css">
+<script src="/portal.js" defer></script>
+</head>
+<body>
+<header>
+  <h1 id="title">API portal</h1>
+  <span id="who" class="muted" hidden></span>
+  <button id="logout" class="link" hidden>Sign out</button>
+</header>
+
+<main>
+  <section id="welcome" hidden>
+    <h2>Your API key</h2>
+    <p>Your invite worked. This is your key, and this is the only time it is shown. Store it somewhere safe now.</p>
+    <code id="new-key"></code>
+    <p><button id="copy-key" class="secondary">Copy key</button> <button id="saved-key">I have stored it</button></p>
+  </section>
+
+  <section id="login" hidden>
+    <h2>Sign in</h2>
+    <p class="muted">Sign in with your API key to see the routes you can call, their docs, your limits and your usage. The key stays in this browser tab only. To get a key, ask the gateway's admin for an invite.</p>
+    <form id="login-form">
+      <input id="key" type="password" autocomplete="current-password" placeholder="API key" required>
+      <button type="submit">Sign in</button>
+    </form>
+    <p id="login-error" class="error" role="alert"></p>
+  </section>
+
+  <section id="home" hidden>
+    <h2>Usage <span class="muted small">since the gateway last started</span></h2>
+    <div class="cards">
+      <div class="card"><div class="label">Requests</div><div class="value" id="u-requests">0</div></div>
+      <div class="card"><div class="label">Succeeded (2xx)</div><div class="value" id="u-2xx">0</div></div>
+      <div class="card"><div class="label">Client errors (4xx)</div><div class="value" id="u-4xx">0</div></div>
+      <div class="card"><div class="label">Server errors (5xx)</div><div class="value" id="u-5xx">0</div></div>
+      <div class="card"><div class="label">Rate limited</div><div class="value" id="u-limited">0</div></div>
+      <div class="card"><div class="label">Last request</div><div class="value small" id="u-last">none</div></div>
+    </div>
+
+    <h2>How to call</h2>
+    <p>Send your key in the <code class="inline" id="key-header">x-api-key</code> header:</p>
+    <code id="example"></code>
+
+    <h2>Your routes</h2>
+    <div id="routes"></div>
+
+    <h2>Recent requests</h2>
+    <p class="muted small">A sample of your latest requests.</p>
+    <table>
+      <thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Status</th><th>ms</th></tr></thead>
+      <tbody id="recent"></tbody>
+    </table>
+  </section>
+</main>
+</body>
+</html>

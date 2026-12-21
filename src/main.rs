@@ -4,6 +4,7 @@
 use dwarpal::admin::AdminApp;
 use dwarpal::certs::CertResolver;
 use dwarpal::config::{Config, Engine, ListenerTls};
+use dwarpal::portal::PortalApp;
 use dwarpal::runtime::{HealthChecker, Runtime, Shared};
 use dwarpal::{auth, fastcore, proxy};
 use pingora::apps::http_app::HttpServer;
@@ -132,6 +133,8 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     let admin_tls = cfg.admin.as_ref().and_then(|a| a.tls.clone());
     let metrics_listen = cfg.metrics.as_ref().map(|m| m.listen.clone());
     let metrics_tls = cfg.metrics.as_ref().and_then(|m| m.tls.clone());
+    let portal_listen = cfg.portal.as_ref().map(|p| p.listen.clone());
+    let portal_tls = cfg.portal.as_ref().and_then(|p| p.tls.clone());
     let tracing = cfg.tracing.clone();
 
     let mut server = match Server::new(None) {
@@ -306,6 +309,32 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         admin.threads = Some(1);
         server.add_service(admin);
         eprintln!("dwarpal admin dashboard on {scheme}://{admin_listen}/");
+    }
+
+    if let Some(portal_listen) = &portal_listen {
+        let mut portal = Service::new(
+            "portal".to_string(),
+            HttpServer::new_app(PortalApp::new(Arc::clone(&shared))),
+        );
+        let scheme = match &portal_tls {
+            Some(t) => match listener_tls("portal", t) {
+                Ok(settings) => {
+                    portal.add_tls_with_settings(portal_listen, None, settings);
+                    "https"
+                }
+                Err(e) => {
+                    eprintln!("dwarpal: {e}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => {
+                portal.add_tcp(portal_listen);
+                "http"
+            }
+        };
+        portal.threads = Some(1);
+        server.add_service(portal);
+        eprintln!("dwarpal developer portal on {scheme}://{portal_listen}/");
     }
 
     if let Some(metrics_listen) = &metrics_listen {

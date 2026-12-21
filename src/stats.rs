@@ -99,6 +99,36 @@ pub struct RouteSnapshot {
     pub latency: Vec<u64>,
 }
 
+/// One API user's traffic since the gateway started, for the portal.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct ConsumerUsage {
+    pub requests: u64,
+    pub status_2xx: u64,
+    pub status_4xx: u64,
+    pub status_5xx: u64,
+    pub rate_limited: u64,
+    /// When the last request came, or `None` if there was none.
+    #[serde(serialize_with = "ser_opt_ts")]
+    pub last_request: Option<u64>,
+}
+
+fn ser_opt_ts<S: serde::Serializer>(ms: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+    match ms {
+        Some(ms) => ser_ts(ms, s),
+        None => s.serialize_none(),
+    }
+}
+
+#[derive(Default)]
+struct ConsumerCounters {
+    requests: AtomicU64,
+    status_2xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
+    rate_limited: AtomicU64,
+    last_ms: AtomicU64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Snapshot {
     pub uptime_secs: u64,
@@ -111,6 +141,9 @@ pub struct Stats {
     started: Instant,
     total: AtomicU64,
     routes: DashMap<String, Counters>,
+    /// Per API user, by key name. Only requests with a valid key count, so
+    /// this holds at most one entry per key.
+    consumers: DashMap<String, ConsumerCounters>,
     recent: Mutex<VecDeque<RecentRequest>>,
     /// The second the sample budget belongs to, and how much of it is used.
     sample_sec: AtomicU64,
@@ -129,6 +162,7 @@ impl Stats {
             started: Instant::now(),
             total: AtomicU64::new(0),
             routes: DashMap::new(),
+            consumers: DashMap::new(),
             recent: Mutex::new(VecDeque::with_capacity(RECENT_LIMIT)),
             sample_sec: AtomicU64::new(0),
             sample_used: AtomicU64::new(0),
@@ -171,6 +205,26 @@ impl Stats {
             None => count(&self.routes.entry(key.to_string()).or_default()),
         }
 
+        if let Some(name) = r.consumer {
+            let count = |c: &ConsumerCounters| {
+                c.requests.fetch_add(1, Ordering::Relaxed);
+                match r.status {
+                    200..=299 => c.status_2xx.fetch_add(1, Ordering::Relaxed),
+                    400..=499 => c.status_4xx.fetch_add(1, Ordering::Relaxed),
+                    500.. => c.status_5xx.fetch_add(1, Ordering::Relaxed),
+                    _ => 0,
+                };
+                if r.outcome == "rate_limited" {
+                    c.rate_limited.fetch_add(1, Ordering::Relaxed);
+                }
+                c.last_ms.fetch_max(r.ts_ms, Ordering::Relaxed);
+            };
+            match self.consumers.get(name) {
+                Some(c) => count(&c),
+                None => count(&self.consumers.entry(name.to_string()).or_default()),
+            }
+        }
+
         if self.take_sample(r.ts_ms / 1000)
             && let Ok(mut q) = self.recent.lock()
         {
@@ -203,6 +257,37 @@ impl Stats {
             self.sample_used.store(0, Ordering::Relaxed);
         }
         self.sample_used.fetch_add(1, Ordering::Relaxed) < RECENT_PER_SEC
+    }
+
+    /// One API user's counts, all zero if they have made no request.
+    pub fn consumer_usage(&self, name: &str) -> ConsumerUsage {
+        let Some(c) = self.consumers.get(name) else {
+            return ConsumerUsage::default();
+        };
+        let last = c.last_ms.load(Ordering::Relaxed);
+        ConsumerUsage {
+            requests: c.requests.load(Ordering::Relaxed),
+            status_2xx: c.status_2xx.load(Ordering::Relaxed),
+            status_4xx: c.status_4xx.load(Ordering::Relaxed),
+            status_5xx: c.status_5xx.load(Ordering::Relaxed),
+            rate_limited: c.rate_limited.load(Ordering::Relaxed),
+            last_request: (last > 0).then_some(last),
+        }
+    }
+
+    /// One API user's requests from the recent list, newest first.
+    pub fn recent_for(&self, name: &str, limit: usize) -> Vec<RecentRequest> {
+        self.recent
+            .lock()
+            .map(|q| {
+                q.iter()
+                    .rev()
+                    .filter(|r| r.consumer.as_deref() == Some(name))
+                    .take(limit)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -321,6 +406,39 @@ mod tests {
         assert_eq!(a.avg_ms, 2.0);
         assert!(snap.routes.iter().any(|r| r.route == NO_ROUTE));
         assert_eq!(snap.recent[0].status, 404, "newest first");
+    }
+
+    #[test]
+    fn counts_per_consumer() {
+        let s = Stats::new();
+        let alice = |status, outcome| Event {
+            consumer: Some("alice"),
+            ..req(Some("a"), status, outcome)
+        };
+        s.record(alice(200, "proxied"));
+        s.record(alice(429, "rate_limited"));
+        s.record(Event {
+            ts_ms: 2_000_000,
+            ..alice(503, "upstream_error")
+        });
+        s.record(req(Some("a"), 200, "proxied"));
+        let u = s.consumer_usage("alice");
+        assert_eq!(
+            (
+                u.requests,
+                u.status_2xx,
+                u.status_4xx,
+                u.status_5xx,
+                u.rate_limited
+            ),
+            (3, 1, 1, 1, 1)
+        );
+        assert_eq!(u.last_request, Some(2_000_000));
+        assert_eq!(s.consumer_usage("bob"), ConsumerUsage::default());
+        let mine = s.recent_for("alice", 10);
+        assert_eq!(mine.len(), 3);
+        assert_eq!(mine[0].status, 503, "newest first");
+        assert!(s.recent_for("bob", 10).is_empty());
     }
 
     #[test]

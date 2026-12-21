@@ -358,6 +358,75 @@ impl AdminApp {
                 .await
             }
 
+            ("GET", ["invites"]) => json_response(200, crate::portal::list_invites(&rt.cfg)),
+            ("POST", ["invites"]) => {
+                if rt.cfg.portal.is_none() {
+                    return error_response(
+                        409,
+                        "no_portal",
+                        "add a [portal] section to the config to use invites",
+                    );
+                }
+                let new: crate::portal::NewInvite = match parse(&req.body) {
+                    Ok(n) => n,
+                    Err(e) => return e,
+                };
+                let made = match crate::portal::make_invite(new) {
+                    Ok(m) => m,
+                    Err(m) => return error_response(400, "invalid_invite", m),
+                };
+                let name = made.entry.name.clone();
+                let shown = name.clone();
+                let entry = made.entry;
+                let resp = self
+                    .change(ip, "create_invite", &name.clone(), move |c| {
+                        if c.api_keys.iter().any(|k| k.name == name) {
+                            return Err(ApplyError::Invalid(format!(
+                                "a key named '{name}' already exists"
+                            )));
+                        }
+                        let portal = c.portal.as_mut().ok_or_else(|| {
+                            ApplyError::Invalid("the config has no [portal] section".into())
+                        })?;
+                        if portal.invites.iter().any(|i| i.name == name) {
+                            return Err(ApplyError::Invalid(format!(
+                                "an invite named '{name}' already exists"
+                            )));
+                        }
+                        portal.invites.push(entry);
+                        Ok(())
+                    })
+                    .await;
+                if resp.status != 200 {
+                    return resp;
+                }
+                let rt = self.shared.current();
+                json_response(
+                    200,
+                    json!({
+                        "name": shown,
+                        "link": crate::portal::invite_link(&rt.cfg, &made.token),
+                        "note": "This is the only time the link is shown. It works once.",
+                    }),
+                )
+            }
+            ("DELETE", ["invites", name]) => {
+                let name = name.to_string();
+                self.change(ip, "delete_invite", &name.clone(), move |c| {
+                    let invites = c.portal.as_mut().map(|p| &mut p.invites);
+                    let Some(invites) = invites else {
+                        return Err(ApplyError::Invalid(format!("no invite named '{name}'")));
+                    };
+                    let before = invites.len();
+                    invites.retain(|i| i.name != name);
+                    if invites.len() == before {
+                        return Err(ApplyError::Invalid(format!("no invite named '{name}'")));
+                    }
+                    Ok(())
+                })
+                .await
+            }
+
             ("POST", ["keys"]) => {
                 let new: NewKey = match parse(&req.body) {
                     Ok(k) => k,
