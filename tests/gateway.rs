@@ -2574,3 +2574,165 @@ tokens_per_minute = 100000
     assert!(bodies.contains(&std::str::from_utf8(&stream).unwrap()));
     assert!(bodies.contains(&std::str::from_utf8(&plain).unwrap()));
 }
+
+/// A plugin that answers each hook with a fixed action.
+fn plugin_wasm(on_request: Option<&str>, on_response: Option<&str>) -> Vec<u8> {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut wat = String::from(
+        r#"(module
+  (memory (export "memory") 1)
+  (global $heap (mut i32) (i32.const 8192))
+  (func (export "dwarpal_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+    (local.get $ptr))
+"#,
+    );
+    for (offset, hook, action) in [
+        (0, "dwarpal_on_request", on_request),
+        (4096, "dwarpal_on_response", on_response),
+    ] {
+        if let Some(a) = action {
+            wat.push_str(&format!(
+                "  (data (i32.const {offset}) \"{}\")\n  (func (export \"{hook}\") (param i32 i32) (result i64)\n    (i64.const {}))\n",
+                esc(a),
+                ((offset as i64) << 32) | a.len() as i64
+            ));
+        }
+    }
+    wat.push(')');
+    wat::parse_str(&wat).unwrap()
+}
+
+#[test]
+fn plugins_change_requests_and_responses_core() {
+    plugins_change_requests_and_responses("core");
+}
+
+#[test]
+fn plugins_change_requests_and_responses_pingora() {
+    plugins_change_requests_and_responses("pingora");
+}
+
+fn plugins_change_requests_and_responses(engine: &str) {
+    let dir = std::env::temp_dir().join(format!("dwarpal-plugins-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, wasm: Vec<u8>| {
+        let path = dir.join(name);
+        std::fs::write(&path, wasm).unwrap();
+        path.display().to_string()
+    };
+    let rewrite = write(
+        "rewrite.wasm",
+        plugin_wasm(
+            Some(
+                r#"{"set_headers":[["x-plugin","yes"],["x-consumer-name","evil"]],"remove_headers":["x-remove-me"],"path":"/plug/rewritten"}"#,
+            ),
+            Some(r#"{"set_headers":[["x-plugin-resp","1"]],"remove_headers":["content-type"]}"#),
+        ),
+    );
+    let block = write(
+        "block.wasm",
+        plugin_wasm(
+            Some(
+                r#"{"respond":{"status":403,"headers":[["content-type","text/plain"]],"body":"no"}}"#,
+            ),
+            None,
+        ),
+    );
+    let broken = write("broken.wasm", plugin_wasm(Some("not json"), None));
+    let broken_resp = write("broken-resp.wasm", plugin_wasm(None, Some("not json")));
+    let extra = format!(
+        r#"
+[[route]]
+name = "plug"
+path_prefix = "/plug"
+upstream = "echo"
+strip_prefix = true
+
+[[route]]
+name = "blocked"
+path_prefix = "/blocked"
+upstream = "echo"
+
+[[route]]
+name = "broken"
+path_prefix = "/broken"
+upstream = "echo"
+
+[[route]]
+name = "broken-resp"
+path_prefix = "/badresp"
+upstream = "echo"
+
+[[plugin]]
+name = "rewrite"
+file = "{rewrite}"
+routes = ["plug"]
+
+[[plugin]]
+name = "block"
+file = "{block}"
+routes = ["blocked"]
+
+[[plugin]]
+name = "broken"
+file = "{broken}"
+routes = ["broken"]
+
+[[plugin]]
+name = "broken-resp"
+file = "{broken_resp}"
+routes = ["broken-resp"]
+"#
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+
+    // Headers set and removed both ways, and the path rewritten before the
+    // route's prefix is stripped. The gateway's own headers stay its own.
+    let r = request(gw.port, "GET", "/plug/x?q=1", &[("x-remove-me", "1")]).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        r.body.starts_with("GET /rewritten?q=1 HTTP/1.1"),
+        "{}",
+        r.body
+    );
+    assert_eq!(echoed(&r.body, "x-plugin"), vec!["yes"]);
+    assert!(echoed(&r.body, "x-remove-me").is_empty(), "{}", r.body);
+    assert!(echoed(&r.body, "x-consumer-name").is_empty(), "{}", r.body);
+    assert_eq!(r.header("x-plugin-resp"), Some("1"));
+    assert_eq!(r.header("content-type"), None);
+    assert!(r.header("x-request-id").is_some());
+
+    // A plugin's own answer.
+    let r = request(gw.port, "GET", "/blocked", &[]).unwrap();
+    assert_eq!(r.status, 403);
+    assert_eq!(r.body, "no");
+    assert_eq!(r.header("content-type"), Some("text/plain"));
+    assert!(r.header("x-request-id").is_some());
+
+    // Failing plugins fail closed, on the request and on the response.
+    for path in ["/broken", "/badresp"] {
+        let r = request(gw.port, "GET", path, &[]).unwrap();
+        assert_eq!(r.status, 500, "{path}: {}", r.body);
+        assert!(r.body.contains("plugin_failed"), "{path}: {}", r.body);
+    }
+
+    // The same over HTTP/2.
+    let (_, replies) = h2_requests(
+        gw.tls_port,
+        vec![
+            ("GET", "/plug/x".to_string(), Vec::new(), None),
+            ("GET", "/blocked".to_string(), Vec::new(), None),
+            ("GET", "/badresp".to_string(), Vec::new(), None),
+        ],
+    );
+    assert_eq!(replies[0].status, 200);
+    assert!(String::from_utf8_lossy(&replies[0].body).starts_with("GET /rewritten HTTP/1.1"));
+    assert_eq!(replies[0].headers.get("x-plugin-resp").unwrap(), "1");
+    assert_eq!(replies[1].status, 403);
+    assert_eq!(replies[1].body, b"no");
+    assert_eq!(replies[2].status, 500);
+    let _ = std::fs::remove_dir_all(&dir);
+}

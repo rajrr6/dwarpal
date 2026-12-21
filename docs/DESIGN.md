@@ -256,6 +256,23 @@ another upstream by model, and hand back the provider's key header.
   `response_body_filter` feeds the counter and `logging` finishes it.
 - Routes without LLM limits take none of these steps.
 
+### Plugins
+
+`src/plugins.rs` runs WebAssembly plugins (wasmi, no imports, a fresh
+instance per call, fuel and memory limits). Both engines call
+`Plugins::on_request` after auth and rate limits and `Plugins::on_response`
+on the upstream's head.
+
+- Core engine: `prepare` runs the request plugins and writes their changes
+  into the upstream head it builds; an answer becomes `Answer::Plugin`.
+  `handle` and `handle_mux` run the response plugins before writing the
+  client's head, and answer 500 when one fails closed.
+- Pingora: `request_filter` runs the request plugins and answers for them,
+  `upstream_request_filter` applies the path and headers, and
+  `response_filter` applies the response changes or fails with 500.
+- Headers the gateway owns are written after a plugin's and keep their
+  values.
+
 ## Roadmap
 
 | Round | Scope |

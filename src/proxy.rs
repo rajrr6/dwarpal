@@ -54,6 +54,8 @@ pub struct Ctx {
     /// The LLM request body's length: it goes upstream with a length,
     /// however the client framed it.
     llm_body_len: usize,
+    /// What the request plugins changed, applied to the upstream request.
+    plugin: Option<crate::plugins::RequestAction>,
 }
 
 /// Largest request body an LLM route takes on this engine: Pingora replays
@@ -219,6 +221,7 @@ impl ProxyHttp for Gateway {
             llm_upstream: None,
             llm_headers: Vec::new(),
             llm_body_len: 0,
+            plugin: None,
         }
     }
 
@@ -479,6 +482,46 @@ impl ProxyHttp for Gateway {
                     .await;
             }
         }
+        if rt.plugins.applies_to(&route.name) {
+            let key_header = rt.cfg.server.api_key_header.as_str();
+            let req = session.req_header();
+            let headers: Vec<(&str, &str)> = req
+                .headers
+                .iter()
+                .filter(|(n, _)| !crate::fastcore::eq_hdr(n.as_str().as_bytes(), key_header))
+                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .collect();
+            let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
+            let action = rt.plugins.on_request(&crate::plugins::RequestView {
+                method: req.method.as_str(),
+                path: req.uri.path(),
+                query: req.uri.query(),
+                headers: &headers,
+                route: &route.name,
+                consumer: ctx.consumer.as_deref(),
+                client_ip: &ip,
+            });
+            if let Some(a) = action.respond {
+                ctx.outcome = "plugin";
+                let mut h = ResponseHeader::build(a.status, Some(a.headers.len() + 2))?;
+                for (k, v) in &a.headers {
+                    if k != "x-request-id" {
+                        h.append_header(k.clone(), v.as_str())?;
+                    }
+                }
+                h.insert_header("content-length", a.body.len().to_string())?;
+                h.insert_header("x-request-id", ctx.request_id.as_str())?;
+                let end = a.body.is_empty();
+                session.write_response_header(Box::new(h), end).await?;
+                if !end {
+                    session
+                        .write_response_body(Some(Bytes::from(a.body)), true)
+                        .await?;
+                }
+                return Ok(true);
+            }
+            ctx.plugin = Some(action);
+        }
         if let Some(llm) = &rt.llm
             && llm.applies_to(&route.name)
         {
@@ -519,6 +562,18 @@ impl ProxyHttp for Gateway {
         upstream_request: &mut RequestHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        // A plugin's path replaces the request's, before the route's own
+        // prefix is stripped; the query stays.
+        if let Some(p) = ctx.plugin.as_ref().and_then(|a| a.path.as_ref()) {
+            let pq = match upstream_request.uri.query() {
+                Some(q) => format!("{p}?{q}"),
+                None => p.clone(),
+            };
+            let uri = pq
+                .parse()
+                .map_err(|_| Error::explain(InternalError, "plugin path is not a valid URI"))?;
+            upstream_request.set_uri(uri);
+        }
         if let Some(route) = ctx.route()
             && route.strip_prefix
         {
@@ -563,6 +618,20 @@ impl ProxyHttp for Gateway {
             .collect();
         for name in spoofs {
             upstream_request.remove_header(&name);
+        }
+        if let Some(a) = ctx.plugin.take() {
+            for n in &a.remove_headers {
+                upstream_request.remove_header(n.as_str());
+            }
+            for (n, v) in a.set_headers {
+                if !crate::fastcore::gateway_sets(
+                    &n,
+                    &server.api_key_header,
+                    &server.consumer_header,
+                ) {
+                    upstream_request.insert_header(n, v)?;
+                }
+            }
         }
         if let Some(c) = &ctx.consumer {
             upstream_request.insert_header(server.consumer_header.clone(), c.as_str())?;
@@ -662,6 +731,34 @@ impl ProxyHttp for Gateway {
         if upstream_response.version == pingora::http::Version::HTTP_10 {
             upstream_response.set_version(pingora::http::Version::HTTP_11);
         }
+        let rt = Arc::clone(&ctx.rt);
+        if let Some(route) = ctx.route.map(|i| &rt.cfg.routes[i])
+            && rt.plugins.applies_to(&route.name)
+        {
+            let headers: Vec<(&str, &str)> = upstream_response
+                .headers
+                .iter()
+                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .collect();
+            let a = rt.plugins.on_response(&crate::plugins::ResponseView {
+                route: &route.name,
+                consumer: ctx.consumer.as_deref(),
+                status: upstream_response.status.as_u16(),
+                headers: &headers,
+            });
+            if a.fail {
+                ctx.outcome = "plugin_failed";
+                return Err(Error::explain(HTTPStatus(500), "a gateway plugin failed"));
+            }
+            for n in &a.remove_headers {
+                upstream_response.remove_header(n.as_str());
+            }
+            for (n, v) in a.set_headers {
+                if !crate::fastcore::gateway_sets_response(&n) {
+                    upstream_response.insert_header(n, v)?;
+                }
+            }
+        }
         upstream_response.insert_header("x-request-id", ctx.request_id.as_str())?;
         if let Some(d) = ctx.rate {
             upstream_response.insert_header("ratelimit-limit", d.limit.to_string())?;
@@ -713,6 +810,9 @@ impl ProxyHttp for Gateway {
             let (outcome, message) = match code {
                 503 if ctx.outcome == "no_healthy_upstream" => {
                     ("no_healthy_upstream", "no healthy upstream target")
+                }
+                500 if ctx.outcome == "plugin_failed" => {
+                    ("plugin_failed", "a gateway plugin failed")
                 }
                 400 => ("bad_request", "the request could not be read"),
                 500 => ("internal_error", "the gateway failed to handle the request"),
