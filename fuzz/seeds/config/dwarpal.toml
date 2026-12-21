@@ -1,0 +1,24 @@
+# Dwarpal, core engine (the default): one route, no auth, no rate limit,
+# no admin listener.
+[server]
+listen = "0.0.0.0:8081"
+threads = 2
+access_log = false
+
+# HTTPS, HTTP/2 and HTTP/3 for bench/run.sh with SCHEME=https, h2 or h3,
+# with the test certificate.
+[server.tls]
+listen = "0.0.0.0:8443"
+cert_file = "/certs/server.pem"
+key_file = "/certs/server.key"
+http3 = true
+
+[[upstream]]
+name = "backend"
+targets = ["127.0.0.1:9000"]
+health_check_interval_secs = 0   # NGINX OSS and Kong (as configured) run no active checks either
+
+[[route]]
+name = "api"
+path_prefix = "/api"
+upstream = "backend"

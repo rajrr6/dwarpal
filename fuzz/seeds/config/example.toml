@@ -1,0 +1,73 @@
+# Example Dwarpal config. Start with:
+#   dwarpal run --config examples/gateway.toml
+
+[server]
+listen = "0.0.0.0:8080"
+# threads = 4
+# health_path = "/__dwarpal/health"
+# api_key_header = "x-api-key"
+# consumer_header = "x-consumer-name"
+
+# Admin API and dashboard: off unless this section is present.
+# Make a token with `dwarpal new-key`, keep the key line somewhere safe and
+# put the sha256 line here. The address must be loopback (127.0.0.1 or ::1)
+# unless [admin.tls] is set (or `allow_remote = true`, for plain HTTP
+# behind a private network or a TLS proxy).
+# [admin]
+# listen = "127.0.0.1:9901"
+# token_sha256 = "<sha256 from dwarpal new-key>"
+# [admin.tls]
+# cert_file = "/etc/dwarpal/admin.pem"
+# key_file = "/etc/dwarpal/admin.key"
+# # or, to use [server.tls]'s certificate (files or ACME):
+# # server_certificate = true
+
+# Prometheus metrics at GET /metrics: off unless this section is present.
+# There is no token, so keep it on loopback unless `allow_remote = true`.
+# [metrics]
+# listen = "127.0.0.1:9464"
+
+# OpenTelemetry tracing: off unless this section is present. One span per
+# request, sent as OTLP/HTTP JSON to a collector (the OpenTelemetry
+# Collector, Jaeger, Grafana Tempo or a hosted service).
+# [tracing]
+# endpoint = "http://127.0.0.1:4318/v1/traces"
+# service_name = "dwarpal"
+# sample_ratio = 0.1               # share of new traces kept; callers' choice wins
+# headers = { x-api-key = "..." }  # for a hosted collector
+
+[[upstream]]
+name = "users"
+targets = ["127.0.0.1:3001", "127.0.0.1:3002"]   # round robin
+health_check_interval_secs = 5                     # TCP check; 0 turns it off
+
+[[upstream]]
+name = "payments"
+targets = ["127.0.0.1:4001"]
+
+# A public, read-only route, limited per client IP.
+[[route]]
+name = "users-read"
+path_prefix = "/users"
+methods = ["GET"]
+upstream = "users"
+rate_limit = { requests_per_second = 20, burst = 40 }
+
+# A key-protected route. The client's key never reaches the upstream; the
+# upstream gets the consumer's name in x-consumer-name instead.
+[[route]]
+name = "payments"
+path_prefix = "/api/payments"
+host = "api.example.com"
+upstream = "payments"
+strip_prefix = true             # /api/payments/42 -> /42
+auth = "api_key"
+rate_limit = { requests_per_second = 5, burst = 10 }
+
+# Keys are stored only as SHA-256 hashes. Make one with:
+#   printf '%s' 'your-long-random-key' | dwarpal hash-key
+[[api_key]]
+name = "demo-merchant"
+key_sha256 = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"  # sha256("foo"), demo only
+routes = ["payments"]                                      # empty = all api_key routes
+rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route's limit

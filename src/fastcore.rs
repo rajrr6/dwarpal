@@ -296,20 +296,31 @@ fn bind_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
 pub fn server_tls_config(
     certs: Arc<crate::certs::CertResolver>,
     http2: bool,
+    client_auth: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 ) -> io::Result<Arc<rustls::ServerConfig>> {
     // The same crypto provider as for upstream TLS; see `tls_config`.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+    let alpn_challenges = certs.takes_alpn_challenges();
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
-        .with_cert_resolver(certs);
+        .map_err(io::Error::other)?;
+    let builder = match client_auth {
+        Some(v) => builder.with_client_cert_verifier(v),
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_cert_resolver(certs);
     config.alpn_protocols = if http2 {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
         vec![b"http/1.1".to_vec()]
     };
+    if alpn_challenges {
+        // Last, so a browser never picks it.
+        config
+            .alpn_protocols
+            .push(crate::certs::ACME_TLS_ALPN.to_vec());
+    }
     Ok(Arc::new(config))
 }
 
@@ -317,14 +328,18 @@ pub fn server_tls_config(
 /// requires.
 pub fn quic_server_config(
     certs: Arc<crate::certs::CertResolver>,
+    client_auth: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 ) -> io::Result<quinn::ServerConfig> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
-        .with_cert_resolver(certs);
+        .map_err(io::Error::other)?;
+    let builder = match client_auth {
+        Some(v) => builder.with_client_cert_verifier(v),
+        None => builder.with_no_client_auth(),
+    };
+    let mut tls = builder.with_cert_resolver(certs);
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
@@ -415,17 +430,28 @@ fn worker_main(
             if https {
                 let acceptor = acceptor.clone().expect("acceptor with TLS listener");
                 tokio::task::spawn_local(async move {
-                    if let Ok(Ok(tls)) = timeout(TLS_HANDSHAKE, acceptor.accept(stream)).await {
-                        if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-                            let _ = serve_h2(tls, peer, shared, worker).await;
+                    if let Ok(Ok(mut tls)) = timeout(TLS_HANDSHAKE, acceptor.accept(stream)).await {
+                        let session = tls.get_ref().1;
+                        let alpn = session.alpn_protocol();
+                        // The verified client certificate, if one was sent.
+                        let client_cert = session
+                            .peer_certificates()
+                            .and_then(|c| c.first())
+                            .map(|c| crate::auth::cert_print(c));
+                        if alpn == Some(crate::certs::ACME_TLS_ALPN) {
+                            // The certificate authority's TLS-ALPN-01 check:
+                            // the handshake was the whole answer.
+                            let _ = tls.shutdown().await;
+                        } else if alpn == Some(b"h2") {
+                            let _ = serve_h2(tls, peer, client_cert, shared, worker).await;
                         } else {
-                            let _ = serve(tls, peer, true, &shared, &worker).await;
+                            let _ = serve(tls, peer, true, client_cert, &shared, &worker).await;
                         }
                     }
                 });
             } else {
                 tokio::task::spawn_local(async move {
-                    let _ = serve(stream, peer, false, &shared, &worker).await;
+                    let _ = serve(stream, peer, false, None, &shared, &worker).await;
                 });
             }
         }
@@ -1018,12 +1044,15 @@ struct Conn {
     client_ip: String,
     /// The client came in over TLS.
     https: bool,
+    /// SHA-256 of the client's verified certificate (mutual TLS).
+    client_cert: Option<[u8; 32]>,
 }
 
 async fn serve<C: AsyncRead + AsyncWrite + Unpin>(
     mut client: C,
     peer: SocketAddr,
     https: bool,
+    client_cert: Option<[u8; 32]>,
     shared: &Shared,
     worker: &Worker,
 ) -> io::Result<()> {
@@ -1034,6 +1063,7 @@ async fn serve<C: AsyncRead + AsyncWrite + Unpin>(
         hdrs: Vec::with_capacity(32),
         client_ip: peer.ip().to_string(),
         https,
+        client_cert,
     };
     let mut log = ReqLog::new();
     loop {
@@ -1264,8 +1294,10 @@ fn prepare<'r>(
     log.route = Some(route_idx);
     let route = &rt.cfg.routes[route_idx];
 
-    // API key and rate limit, as in the Pingora engine.
+    // API key or token, and rate limit, as in the Pingora engine.
     let mut consumer_limit = None;
+    // Who the rate limit counts: the consumer, under its kind of identity.
+    let mut rate_who: Option<String> = None;
     if route.auth == AuthMode::ApiKey {
         let key_header = rt.cfg.server.api_key_header.as_str();
         let presented = head
@@ -1299,12 +1331,79 @@ fn prepare<'r>(
                 consumer_limit = k.rate_limit;
             }
         }
+    } else if route.auth == AuthMode::Jwt {
+        let header = head
+            .hdrs
+            .iter()
+            .find(|h| eq_ic(slice(b, h.name), "authorization"))
+            .and_then(|h| std::str::from_utf8(slice(b, h.value)).ok())
+            .unwrap_or("");
+        match rt
+            .jwt
+            .verify(crate::jwt::bearer(header), &route.jwt_issuers)
+        {
+            Err(why) => {
+                return Plan::Answer(Answer::Error {
+                    status: 401,
+                    error: "unauthorized",
+                    message: why,
+                    extra: vec![(
+                        "www-authenticate",
+                        "Bearer error=\"invalid_token\"".to_string(),
+                    )],
+                    reuse: can_reuse,
+                });
+            }
+            Ok(s) if !s.may_call(&route.name) => {
+                log.consumer = Some(s.name);
+                return Plan::Answer(Answer::Error {
+                    status: 403,
+                    error: "forbidden",
+                    message: "this token's issuer may not call this route",
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
+            }
+            Ok(s) => {
+                rate_who = Some(format!("jwt:{}:{}", s.issuer, s.name));
+                log.consumer = Some(s.name);
+                consumer_limit = s.rate_limit;
+            }
+        }
+    } else if route.auth == AuthMode::Mtls {
+        match rt.client_certs.find(c.client_cert.as_ref().map(|p| &p[..])) {
+            None => {
+                return Plan::Answer(Answer::Error {
+                    status: 401,
+                    error: "unauthorized",
+                    message: "this route needs a known client certificate",
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
+            }
+            Some(k) if !k.may_call(&route.name) => {
+                log.consumer = Some(k.name.clone());
+                return Plan::Answer(Answer::Error {
+                    status: 403,
+                    error: "forbidden",
+                    message: "this client certificate may not call this route",
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
+            }
+            Some(k) => {
+                rate_who = Some(format!("cert:{}", k.name));
+                log.consumer = Some(k.name.clone());
+                consumer_limit = k.rate_limit;
+            }
+        }
     }
     let mut rate: Option<Decision> = None;
     if let Some(limit) = consumer_limit.or(route.rate_limit) {
-        let key = match &log.consumer {
-            Some(name) => format!("{}|key:{name}", route.name),
-            None => format!("{}|ip:{}", route.name, c.client_ip),
+        let key = match (&rate_who, &log.consumer) {
+            (Some(who), _) => format!("{}|{who}", route.name),
+            (None, Some(name)) => format!("{}|key:{name}", route.name),
+            (None, None) => format!("{}|ip:{}", route.name, c.client_ip),
         };
         let d = shared.limiter.check(&key, &limit);
         if !d.allowed {
@@ -1354,11 +1453,13 @@ fn prepare<'r>(
     out.clear();
     out.extend_from_slice(method);
     out.push(b' ');
+    let target_at = out.len();
     if route.strip_prefix {
         out.extend_from_slice(router::strip_path_prefix(&route.path_prefix, target_str).as_bytes());
     } else {
         out.extend_from_slice(target);
     }
+    let target_end = out.len();
     out.extend_from_slice(if head.minor == 1 {
         b" HTTP/1.1\r\n"
     } else {
@@ -1373,6 +1474,7 @@ fn prepare<'r>(
             || eq_hdr(name, "x-request-id")
             || eq_hdr(name, "x-forwarded-proto")
             || (log.trace.is_some() && (eq_hdr(name, "traceparent") || eq_hdr(name, "tracestate")))
+            || eq_hdr(name, crate::signing::HEADER)
         {
             continue;
         }
@@ -1410,6 +1512,18 @@ fn prepare<'r>(
     let _ = write!(out, "x-request-id: {}\r\n", log.request_id);
     if let Some(t) = &log.trace {
         t.write_headers(out);
+    }
+    if let Some(secret) = rt.signers.get(&route.upstream) {
+        let sent = String::from_utf8_lossy(&out[target_at..target_end]).into_owned();
+        let sig = crate::signing::sign(
+            secret,
+            method_str,
+            &sent,
+            host_str,
+            &log.request_id,
+            log.consumer.as_deref().unwrap_or(""),
+        );
+        let _ = write!(out, "{}: {sig}\r\n", crate::signing::HEADER);
     }
     match prev_xff {
         Some(p) if !p.is_empty() => {
@@ -1845,6 +1959,7 @@ enum H2Event {
 async fn serve_h2<C: AsyncRead + AsyncWrite + Unpin + 'static>(
     io: C,
     peer: SocketAddr,
+    client_cert: Option<[u8; 32]>,
     shared: Arc<Shared>,
     worker: Rc<Worker>,
 ) -> Result<(), h2::Error> {
@@ -1885,8 +2000,17 @@ async fn serve_h2<C: AsyncRead + AsyncWrite + Unpin + 'static>(
                     let mut log = ReqLog::new();
                     log.proto = "2";
                     let rt = shared.current();
-                    let result =
-                        handle_h2(req, respond, &ip, &mut log, &rt, &shared, &worker).await;
+                    let result = handle_h2(
+                        req,
+                        respond,
+                        &ip,
+                        client_cert,
+                        &mut log,
+                        &rt,
+                        &shared,
+                        &worker,
+                    )
+                    .await;
                     if let Err(e) = &result {
                         if log.status == 0 {
                             log.outcome = "client_closed";
@@ -2172,6 +2296,7 @@ async fn handle_h2(
     req: http::Request<h2::RecvStream>,
     respond: h2::server::SendResponse<Bytes>,
     client_ip: &str,
+    client_cert: Option<[u8; 32]>,
     log: &mut ReqLog,
     rt: &Runtime,
     shared: &Shared,
@@ -2184,7 +2309,16 @@ async fn handle_h2(
         send: None,
     };
     handle_mux(
-        parts, body, has_body, out, client_ip, log, rt, shared, worker,
+        parts,
+        body,
+        has_body,
+        out,
+        client_ip,
+        client_cert,
+        log,
+        rt,
+        shared,
+        worker,
     )
     .await
 }
@@ -2199,6 +2333,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
     has_body: bool,
     mut respond: R,
     client_ip: &str,
+    client_cert: Option<[u8; 32]>,
     log: &mut ReqLog,
     rt: &Runtime,
     shared: &Shared,
@@ -2211,6 +2346,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
         hdrs: Vec::with_capacity(32),
         client_ip: client_ip.to_string(),
         https: true,
+        client_cert,
     };
 
     // The request as HTTP/1.1. `:authority` becomes `host`, and split
@@ -2440,9 +2576,16 @@ async fn serve_h3(
 ) -> Result<(), h3::error::ConnectionError> {
     let mut h3conn = h3::server::builder()
         .max_field_section_size(MAX_HEAD as u64)
-        .build::<_, Bytes>(h3_quinn::Connection::new(conn))
+        .build::<_, Bytes>(h3_quinn::Connection::new(conn.clone()))
         .await?;
     let client_ip: Rc<str> = peer.ip().to_string().into();
+    let client_cert: Option<[u8; 32]> = conn
+        .peer_identity()
+        .and_then(|id| {
+            id.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+                .ok()
+        })
+        .and_then(|certs| certs.first().map(|c| crate::auth::cert_print(c)));
     let mut stopping = false;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     loop {
@@ -2467,7 +2610,17 @@ async fn serve_h3(
                     let mut log = ReqLog::new();
                     log.proto = "3";
                     let rt = shared.current();
-                    let result = handle_h3(req, stream, &ip, &mut log, &rt, &shared, &worker).await;
+                    let result = handle_h3(
+                        req,
+                        stream,
+                        &ip,
+                        client_cert,
+                        &mut log,
+                        &rt,
+                        &shared,
+                        &worker,
+                    )
+                    .await;
                     if let Err(e) = &result {
                         if log.status == 0 {
                             log.outcome = "client_closed";
@@ -2550,6 +2703,7 @@ async fn handle_h3(
     req: http::Request<()>,
     stream: H3Stream<h3_quinn::BidiStream<Bytes>>,
     client_ip: &str,
+    client_cert: Option<[u8; 32]>,
     log: &mut ReqLog,
     rt: &Runtime,
     shared: &Shared,
@@ -2576,6 +2730,7 @@ async fn handle_h3(
         has_body,
         H3Responder { send },
         client_ip,
+        client_cert,
         log,
         rt,
         shared,
@@ -2793,6 +2948,7 @@ pub mod fuzzing {
             hdrs: Vec::new(),
             client_ip: "192.0.2.1".to_string(),
             https,
+            client_cert: None,
         };
         let head = match parse_request(&c.buf, &mut c.hdrs) {
             Ok(Parsed::Done(h)) => h,

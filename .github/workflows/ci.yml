@@ -41,11 +41,16 @@ jobs:
       - run: docker run --rm -v "$PWD/examples/gateway.toml:/etc/dwarpal/gateway.toml:ro" dwarpal:ci validate --config /etc/dwarpal/gateway.toml
 
   acme:
-    name: automatic certificates (Pebble, ${{ matrix.engine }} engine)
+    name: automatic certificates (Pebble, ${{ matrix.challenge }}, ${{ matrix.engine }} engine)
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        engine: [core, pingora]
+        include:
+          - { engine: core, challenge: http-01 }
+          - { engine: core, challenge: tls-alpn-01 }
+          - { engine: core, challenge: dns-01 }
+          - { engine: pingora, challenge: http-01 }
+          - { engine: pingora, challenge: dns-01 }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,6 +63,7 @@ jobs:
       - run: tests/acme/pebble.sh
         env:
           ENGINE: ${{ matrix.engine }}
+          CHALLENGE: ${{ matrix.challenge }}
 
   tracing:
     name: tracing into Jaeger

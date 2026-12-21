@@ -86,6 +86,44 @@ impl KeyStore {
     }
 }
 
+/// Clients known by their certificate's SHA-256, for `auth = "mtls"`.
+pub struct CertStore {
+    by_print: std::collections::HashMap<[u8; 32], Consumer>,
+}
+
+impl CertStore {
+    /// Expects certificates already checked by `Config::validate`.
+    pub fn new(certs: &[crate::config::ClientCertConfig]) -> CertStore {
+        let by_print = certs
+            .iter()
+            .filter_map(|c| {
+                let hex_print = c.cert_sha256.to_ascii_lowercase().replace(':', "");
+                let print: [u8; 32] = hex::decode(hex_print).ok()?.try_into().ok()?;
+                Some((
+                    print,
+                    Consumer {
+                        name: c.name.clone(),
+                        rate_limit: c.rate_limit,
+                        routes: c.routes.clone(),
+                    },
+                ))
+            })
+            .collect();
+        CertStore { by_print }
+    }
+
+    /// The client whose verified leaf certificate has this SHA-256.
+    pub fn find(&self, print: Option<&[u8]>) -> Option<&Consumer> {
+        let print: [u8; 32] = print?.try_into().ok()?;
+        self.by_print.get(&print)
+    }
+}
+
+/// SHA-256 of a certificate's DER bytes.
+pub fn cert_print(der: &[u8]) -> [u8; 32] {
+    Sha256::digest(der).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

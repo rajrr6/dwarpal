@@ -8,6 +8,27 @@ listen = "0.0.0.0:8080"
 # api_key_header = "x-api-key"
 # consumer_header = "x-consumer-name"
 
+# HTTPS, HTTP/2 and (core engine) HTTP/3 on a second listener: off unless
+# this section is present. Give certificate files, reloaded when they
+# change, or get the certificate over ACME.
+# [server.tls]
+# listen = "0.0.0.0:8443"
+# cert_file = "/etc/dwarpal/cert.pem"
+# key_file = "/etc/dwarpal/key.pem"
+# http3 = true
+#
+# [server.tls.acme]                       # instead of cert_file and key_file
+# domains = ["api.example.com", "*.example.com"]
+# contact = ["ops@example.com"]
+# cache_dir = "/var/lib/dwarpal/acme"     # private: holds keys
+# terms_agreed = true                     # you accept the CA's terms
+# challenge = "dns-01"                    # http-01 (default), tls-alpn-01 or dns-01
+#
+# [server.tls.acme.dns]                   # for dns-01, needed for wildcards
+# provider = "cloudflare"                 # or "command"
+# api_token_file = "/etc/dwarpal/cloudflare-token"
+# # command = ["/usr/local/bin/dns-hook"] # called: add|remove <name> <value>
+
 # Admin API and dashboard: off unless this section is present.
 # Make a token with `dwarpal new-key`, keep the key line somewhere safe and
 # put the sha256 line here. The address must be loopback (127.0.0.1 or ::1)
@@ -71,3 +92,24 @@ name = "demo-merchant"
 key_sha256 = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"  # sha256("foo"), demo only
 routes = ["payments"]                                      # empty = all api_key routes
 rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route's limit
+
+# JWT bearer tokens from an identity provider, for routes with
+# auth = "jwt" (add `auth = "jwt"` to a [[route]]).
+# [[jwt_issuer]]
+# name = "auth0"
+# issuer = "https://example.auth0.com/"
+# audience = ["https://api.example.com"]
+# jwks_url = "https://example.auth0.com/.well-known/jwks.json"
+
+# Mutual TLS: clients with a certificate from this CA, each pinned by its
+# SHA-256, for routes with auth = "mtls". Needs [server.tls].
+# [server.tls.client_auth]
+# ca_file = "/etc/dwarpal/clients-ca.pem"
+#
+# [[client_cert]]
+# name = "partner-bank"
+# cert_sha256 = "<sha256 of the client's certificate>"
+# routes = ["payments"]
+
+# Signed requests to an upstream: add to its [[upstream]]
+# sign_secret_file = "/etc/dwarpal/payments-hmac"
