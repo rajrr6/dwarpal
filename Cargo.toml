@@ -9,6 +9,10 @@ readme = "README.md"
 keywords = ["api-gateway", "proxy", "rate-limit", "pingora"]
 categories = ["network-programming", "web-programming::http-server"]
 
+[features]
+# Exposes internals to the fuzz targets in fuzz/. Not for normal builds.
+fuzzing = []
+
 [dependencies]
 arc-swap = "1.9.5"
 async-trait = "0.1.92"

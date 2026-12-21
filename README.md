@@ -197,7 +197,8 @@ cargo test
 
 `tests/gateway.rs` starts the real binary against a small echo backend and
 checks routing, auth, header handling and rate limits end to end, and that
-admin API changes and reloads take effect live.
+admin API changes and reloads take effect live. The core engine's HTTP
+handling is also fuzzed; see [fuzz/](fuzz/README.md).
 
 ## License
 

@@ -564,8 +564,10 @@ fn body_framing(buf: &[u8], hdrs: &[Hdr]) -> Result<Framing, &'static str> {
                 .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|v| v.parse::<u64>().ok())
                 .ok_or("invalid content-length")?;
-            if length.is_some_and(|l| l != v) {
-                return Err("conflicting content-length");
+            // Repeats are refused even when they agree, as NGINX does: two
+            // servers may read "0" and "0000" differently.
+            if length.is_some() {
+                return Err("repeated content-length");
             }
             length = Some(v);
         } else if eq_ic(name, "transfer-encoding") {
@@ -1273,6 +1275,16 @@ fn prepare<'r>(
         }
         if eq_ic(name, "x-forwarded-for") {
             prev_xff = Some(slice(b, h.value));
+            continue;
+        }
+        if eq_ic(name, "content-length") {
+            // One canonical value: `body_framing` has checked there is one
+            // and that it is all digits.
+            let n: u64 = std::str::from_utf8(slice(b, h.value).trim_ascii())
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let _ = write!(out, "content-length: {n}\r\n");
             continue;
         }
         out.extend_from_slice(name);
@@ -2532,7 +2544,11 @@ mod tests {
             ),
             (
                 b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
-                Err("conflicting content-length"),
+                Err("repeated content-length"),
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 0000\r\n\r\n",
+                Err("repeated content-length"),
             ),
             (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n", Err("invalid content-length")),
             (
@@ -2581,5 +2597,73 @@ mod tests {
         assert!(valid_request_id(b"abc-123_x.y"));
         assert!(!valid_request_id(b""));
         assert!(!valid_request_id(b"a b"));
+    }
+}
+
+/// Entry points for the fuzz targets in `fuzz/`. Not a stable API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// Parses a request head and works out its body framing. Returns `None`
+    /// when the head is incomplete or rejected, else whether the framing
+    /// was accepted.
+    pub fn request_head(data: &[u8]) -> Option<bool> {
+        let mut hdrs = Vec::new();
+        match parse_request(data, &mut hdrs) {
+            Ok(Parsed::Done(h)) => Some(body_framing(data, &h.hdrs).is_ok()),
+            _ => None,
+        }
+    }
+
+    /// Decodes a chunked body: what was consumed (or the error), whether
+    /// the body ended, and the data.
+    pub fn chunked(data: &[u8]) -> (Result<usize, &'static str>, bool, Vec<u8>) {
+        let mut c = Chunked::default();
+        let mut out = Vec::new();
+        let r = c.decode(data, &mut |d| out.extend_from_slice(d));
+        (r, c.done(), out)
+    }
+
+    /// Decodes `data` in two calls, split at `at`, the way bodies arrive.
+    pub fn chunked_split(data: &[u8], at: usize) -> (Result<usize, &'static str>, bool, Vec<u8>) {
+        let at = at.min(data.len());
+        let mut c = Chunked::default();
+        let mut out = Vec::new();
+        let first = match c.decode(&data[..at], &mut |d| out.extend_from_slice(d)) {
+            Ok(n) => n,
+            Err(e) => return (Err(e), false, out),
+        };
+        if c.done() {
+            return (Ok(first), true, out);
+        }
+        let r = c
+            .decode(&data[at..], &mut |d| out.extend_from_slice(d))
+            .map(|n| first + n);
+        (r, c.done(), out)
+    }
+
+    /// Runs one request through `prepare`. Returns the upstream request
+    /// head when the request would be forwarded.
+    pub fn prepare_request(data: &[u8], shared: &Shared, https: bool) -> Option<Vec<u8>> {
+        let mut c = Conn {
+            buf: BytesMut::from(data),
+            ubuf: BytesMut::new(),
+            out: Vec::new(),
+            hdrs: Vec::new(),
+            client_ip: "192.0.2.1".to_string(),
+            https,
+        };
+        let head = match parse_request(&c.buf, &mut c.hdrs) {
+            Ok(Parsed::Done(h)) => h,
+            _ => return None,
+        };
+        let mut log = ReqLog::new();
+        let rt = shared.current();
+        match prepare(&mut c, &head, &mut log, &rt, shared) {
+            Plan::Forward(_) => Some(c.out),
+            Plan::Answer(_) => None,
+        }
     }
 }

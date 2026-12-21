@@ -146,6 +146,15 @@ impl ProxyHttp for Gateway {
             .map(str::to_string)
             .unwrap_or_else(new_request_id);
 
+        // The same framing checks as the core engine and NGINX, against
+        // request smuggling. Pingora on its own accepts some of these.
+        if let Some(problem) = framing_problem(req, !session.is_http2()) {
+            session.set_keepalive(None);
+            return self
+                .respond_json(session, ctx, 400, "bad_request", problem, &[])
+                .await;
+        }
+
         let path = req.uri.path();
         let is_health = path == rt.cfg.server.health_path;
         let found = rt.router.find(request_host(req), req.method.as_str(), path);
@@ -454,6 +463,35 @@ impl ProxyHttp for Gateway {
             });
         }
     }
+}
+
+/// A body framing or `host` header shape used for request smuggling, if
+/// the request has one: a repeated `content-length` (even when the copies
+/// agree), a `transfer-encoding` other than one `chunked`, both
+/// `transfer-encoding` and `content-length`, or not exactly one `host` on
+/// HTTP/1.1.
+fn framing_problem(req: &RequestHeader, http1: bool) -> Option<&'static str> {
+    let lengths = req.headers.get_all("content-length").iter().count();
+    let encodings: Vec<_> = req.headers.get_all("transfer-encoding").iter().collect();
+    if lengths > 1 {
+        return Some("repeated content-length");
+    }
+    if encodings.len() > 1 {
+        return Some("repeated transfer-encoding");
+    }
+    if let Some(te) = encodings.first() {
+        if !te.as_bytes().trim_ascii().eq_ignore_ascii_case(b"chunked") {
+            return Some("unsupported transfer-encoding");
+        }
+        if lengths == 1 {
+            return Some("both transfer-encoding and content-length");
+        }
+    }
+    let hosts = req.headers.get_all("host").iter().count();
+    if http1 && (hosts > 1 || (req.version == http::Version::HTTP_11 && hosts != 1)) {
+        return Some("a request needs exactly one host header");
+    }
+    None
 }
 
 #[cfg(test)]

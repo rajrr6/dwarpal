@@ -720,16 +720,38 @@ fn add_body_route(gw: &Gateway, delay: Duration) -> Arc<AtomicUsize> {
 
 #[test]
 fn core_rejects_request_smuggling_shapes() {
+    rejects_request_smuggling_shapes("core");
+}
+
+#[test]
+fn pingora_rejects_request_smuggling_shapes() {
+    rejects_request_smuggling_shapes("pingora");
+}
+
+fn rejects_request_smuggling_shapes(engine: &str) {
     let backend = start_echo_backend();
-    let gw = start_gateway("core", backend, free_port());
-    let cases: [&[u8]; 4] = [
-        b"POST /public HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-        b"POST /public HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde",
-        b"POST /public HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
-        b"GET /public HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    let gw = start_gateway(engine, backend, free_port());
+    add_body_route(&gw, Duration::ZERO);
+    let cases: [&[u8]; 5] = [
+        b"POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde",
+        // Found by fuzzing: the same length twice, written differently.
+        b"POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 0000\r\n\r\n",
+        b"POST /body HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
+        b"GET /body HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
     ];
-    for c in cases {
+    for (i, c) in cases.iter().enumerate() {
         let text = raw(gw.port, c);
+        if engine == "pingora" && i == 0 {
+            // Pingora handles both headers as RFC 9112 asks: the chunked
+            // framing wins, Content-Length is dropped before the upstream
+            // sees it, and the connection closes afterwards.
+            assert!(
+                text.to_ascii_lowercase().contains("connection: close"),
+                "{text}"
+            );
+            continue;
+        }
         assert!(text.starts_with("HTTP/1.1 400"), "{text}");
         assert!(
             text.to_ascii_lowercase().contains("connection: close"),
