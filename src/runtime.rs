@@ -18,7 +18,7 @@ use crate::stats::Stats;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use pingora::lb::LoadBalancer;
-use pingora::lb::health_check::TcpHealthCheck;
+use pingora::lb::health_check::{HttpHealthCheck, TcpHealthCheck};
 use pingora::lb::selection::RoundRobin;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
@@ -99,7 +99,7 @@ impl Runtime {
                         )
                     })?;
                     if u.health_check_interval_secs > 0 {
-                        lb.set_health_check(TcpHealthCheck::new());
+                        lb.set_health_check(health_check(u));
                     }
                     let lb = Arc::new(lb);
                     if u.health_check_interval_secs > 0 {
@@ -217,6 +217,51 @@ impl From<ConfigError> for ApplyError {
     fn from(e: ConfigError) -> Self {
         ApplyError::Invalid(e.0)
     }
+}
+
+/// An upstream's health check: HTTP when it names a path, TCP otherwise.
+fn health_check(
+    u: &crate::config::UpstreamConfig,
+) -> Box<dyn pingora::lb::health_check::HealthCheck + Send + Sync> {
+    let within = Duration::from_millis(u.health_check_timeout_ms);
+    let (fail, pass) = (
+        usize::from(u.health_check_failures),
+        usize::from(u.health_check_successes),
+    );
+    let Some(path) = &u.health_check_path else {
+        let mut c = TcpHealthCheck::new();
+        c.peer_template.options.connection_timeout = Some(within);
+        c.consecutive_failure = fail;
+        c.consecutive_success = pass;
+        return c;
+    };
+    let host = u.health_check_host();
+    let mut c = HttpHealthCheck::new(&host, u.tls);
+    if u.tls {
+        c.peer_template.sni = u.sni.clone();
+    }
+    c.peer_template.options.connection_timeout = Some(within);
+    c.peer_template.options.total_connection_timeout = Some(within);
+    c.peer_template.options.read_timeout = Some(within);
+    c.consecutive_failure = fail;
+    c.consecutive_success = pass;
+    // The path and host were checked when the config loaded.
+    if let Ok(req) = pingora::http::RequestHeader::build("GET", path.as_bytes(), None) {
+        c.req = req;
+        let _ = c.req.insert_header("host", host.as_str());
+        let _ = c.req.insert_header("user-agent", "dwarpal-health-check");
+    }
+    c.validator = Some(Box::new(|resp| {
+        if (200..400).contains(&resp.status.as_u16()) {
+            Ok(())
+        } else {
+            pingora::Error::e_explain(
+                pingora::ErrorType::CustomCode("health check status", resp.status.as_u16()),
+                "the health check did not answer 2xx or 3xx",
+            )
+        }
+    }));
+    Box::new(c)
 }
 
 /// Longest wait for the first health check of new upstreams before a change
