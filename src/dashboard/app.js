@@ -226,14 +226,22 @@ function editRoute(r) {
   el(f, "rps").value = r.rate_limit ? r.rate_limit.requests_per_second : "";
   el(f, "burst").value = r.rate_limit ? r.rate_limit.burst : "";
   el(f, "strip_prefix").checked = r.strip_prefix;
+  // Settings the form has no field for (address lists, JWT issuers) are
+  // kept when the same route is saved again.
+  f._orig = r;
   f.scrollIntoView({ behavior: "smooth" });
 }
 
 $("#route-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
+  const name = el(f, "name").value.trim();
+  const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
+  delete orig.host;
+  delete orig.rate_limit;
   const route = {
-    name: el(f, "name").value.trim(),
+    ...orig,
+    name,
     path_prefix: el(f, "path_prefix").value.trim(),
     methods: list(el(f, "methods").value).map((m) => m.toUpperCase()),
     upstream: el(f, "upstream").value,
@@ -247,6 +255,7 @@ $("#route-form").addEventListener("submit", async (e) => {
     await api("PUT", "routes/" + encodeURIComponent(route.name), route);
     toast("Saved route " + route.name + ". It is live now.");
     f.reset();
+    f._orig = null;
     await loadConfig();
   } catch (err) { toast(err.message, true); }
 });

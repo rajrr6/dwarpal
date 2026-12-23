@@ -390,6 +390,20 @@ impl ProxyHttp for Gateway {
         };
         ctx.route = Some(index);
         let route = &rt.cfg.routes[index];
+        if let Some(rules) = &rt.ip_rules[index]
+            && !rules.admits(ctx.client_ip)
+        {
+            return self
+                .respond_json(
+                    session,
+                    ctx,
+                    403,
+                    "forbidden",
+                    "this address may not use this route",
+                    &[],
+                )
+                .await;
+        }
 
         let mut consumer_limit = None;
         if route.auth == AuthMode::ApiKey {

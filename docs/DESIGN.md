@@ -202,6 +202,13 @@ Prefixes match on whole path segments (`/users` matches `/users/1`, not
 `/usersx`). If a path matches but no route allows the method, the answer is
 405 rather than 404.
 
+A route's `allow_ips` and `deny_ips` (`src/iplist.rs`) are checked right
+after the match, before auth: a client in `deny_ips` gets 403, and when
+`allow_ips` is not empty only its clients get through. The address checked
+is the TCP peer, so behind a load balancer it is the balancer's; an IPv4
+address mapped into IPv6 counts as IPv4. Lists are parsed once per config,
+and a block with bits past its prefix (`10.0.0.1/8`) is refused as a typo.
+
 ### Upstream timeouts and retries
 
 Each upstream sets `connect_timeout_ms` (TCP and TLS together) and

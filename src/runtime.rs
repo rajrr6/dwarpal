@@ -48,6 +48,9 @@ pub struct Runtime {
     /// WebAssembly plugins, compiled from their files when this runtime
     /// was built.
     pub plugins: Plugins,
+    /// Each route's client address lists, by route index; `None` for a
+    /// route without lists.
+    pub ip_rules: Vec<Option<crate::iplist::IpRules>>,
 }
 
 impl fmt::Debug for Runtime {
@@ -121,7 +124,14 @@ impl Runtime {
             }
         }
         let plugins = Plugins::load(&cfg.plugins).map_err(std::io::Error::other)?;
+        let ip_rules = cfg
+            .routes
+            .iter()
+            .map(|r| crate::iplist::IpRules::new(&r.allow_ips, &r.deny_ips))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)?;
         let rt = Runtime {
+            ip_rules,
             llm,
             plugins,
             router: Router::new(&cfg.routes),

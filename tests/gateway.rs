@@ -2854,3 +2854,50 @@ fn upstream_retries_and_timeouts(engine: &str) {
     assert_eq!(r.status, 504, "{}", r.body);
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
+
+#[test]
+fn route_address_lists_core() {
+    route_address_lists("core");
+}
+
+#[test]
+fn route_address_lists_pingora() {
+    route_address_lists("pingora");
+}
+
+fn route_address_lists(engine: &str) {
+    let backend = start_echo_backend();
+    let gw = start_gateway(engine, backend, free_port());
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    for (name, lists, status) in [
+        ("inside", r#""allow_ips":["127.0.0.0/8"]"#, 200),
+        (
+            "outside",
+            r#""allow_ips":["10.0.0.0/8","2001:db8::/32"]"#,
+            403,
+        ),
+        ("denied", r#""deny_ips":["127.0.0.1"]"#, 403),
+        (
+            "deny-wins",
+            r#""allow_ips":["127.0.0.0/8"],"deny_ips":["127.0.0.1"]"#,
+            403,
+        ),
+    ] {
+        let route =
+            format!(r#"{{"name":"{name}","path_prefix":"/{name}","upstream":"echo",{lists}}}"#);
+        let r =
+            request_with_body(gw.admin, "PUT", &format!("/api/routes/{name}"), &h, &route).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+        let r = request(gw.port, "GET", &format!("/{name}/x"), &[]).unwrap();
+        assert_eq!(r.status, status, "{name}: {}", r.body);
+        if status == 403 {
+            assert!(r.body.contains("forbidden"), "{}", r.body);
+        }
+    }
+    // A list that doesn't parse is refused, and nothing changes.
+    let bad = r#"{"name":"bad","path_prefix":"/bad","upstream":"echo","allow_ips":["10.0.0.1/8"]}"#;
+    let r = request_with_body(gw.admin, "PUT", "/api/routes/bad", &h, bad).unwrap();
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("bits set past its prefix"), "{}", r.body);
+}
