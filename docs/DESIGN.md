@@ -260,6 +260,15 @@ Signed upstream requests (`src/signing.rs`) are an HMAC over the parts of
 the request the gateway decided or wrote: method, target as sent, host,
 request id and consumer. A client's own `x-dwarpal-signature` is dropped.
 
+With `sign_body = true` the upstream's requests are read whole first (up to
+`sign_body_max_bytes`, 413 past it; Pingora reads at most 64 KiB), the same
+way as on LLM routes, and sent with a length and `content-digest:
+sha-256=:<base64>:` (RFC 9530). The signature then carries a second tag,
+`v2`, over the same lines plus the digest, so a service that checks `v2`
+knows the body is the one the gateway saw. `v1` stays as it was, so
+services that check only `v1` keep working. A client's own
+`content-digest` is replaced. WebSocket upgrades are signed with `v1` only.
+
 ### Rate limiting
 
 A token bucket per `(route, consumer)`, or `(route, client IP)` for public

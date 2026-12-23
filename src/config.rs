@@ -363,6 +363,14 @@ pub struct UpstreamConfig {
     /// so the service can tell the request came through the gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_secret_file: Option<String>,
+    /// With `sign_secret_file`: read each request body whole, send it with
+    /// `content-digest`, and sign the digest too (`v2` in the signature).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_body: bool,
+    /// Largest request body read for `sign_body`; past it the gateway
+    /// answers 413. Default 1 MiB (the Pingora engine reads at most 64 KiB).
+    #[serde(default = "default_sign_body_max")]
+    pub sign_body_max_bytes: usize,
     /// Longest wait, in milliseconds, to open a connection to a target
     /// (TCP, and the TLS handshake when `tls` is true).
     #[serde(default = "default_connect_timeout")]
@@ -403,6 +411,10 @@ const MAX_IP_BLOCKS: usize = 1_000;
 
 fn default_health_interval() -> u64 {
     5
+}
+
+fn default_sign_body_max() -> usize {
+    1024 * 1024
 }
 
 fn default_connect_timeout() -> u64 {
@@ -1164,6 +1176,18 @@ impl Config {
             if u.sign_secret_file.as_deref().is_some_and(str::is_empty) {
                 return err(format!("upstream '{}' sign_secret_file is empty", u.name));
             }
+            if u.sign_body && u.sign_secret_file.is_none() {
+                return err(format!(
+                    "upstream '{}' sign_body needs sign_secret_file",
+                    u.name
+                ));
+            }
+            if u.sign_body_max_bytes == 0 || u.sign_body_max_bytes > 64 * 1024 * 1024 {
+                return err(format!(
+                    "upstream '{}' sign_body_max_bytes must be between 1 and 67108864 (64 MiB)",
+                    u.name
+                ));
+            }
             if u.connect_timeout_ms == 0 || u.connect_timeout_ms > MAX_CONNECT_MS {
                 return err(format!(
                     "upstream '{}' connect_timeout_ms must be 1 to {MAX_CONNECT_MS}",
@@ -1495,9 +1519,11 @@ impl Config {
                     return err(format!("plugin '{}' names unknown route '{r}'", p.name));
                 }
             }
-            if p.fuel == 0 || p.fuel > 10_000_000_000 {
+            // A call runs on the worker thread, so its fuel is capped at about
+            // a second of work: every connection on that worker waits for it.
+            if p.fuel == 0 || p.fuel > 1_000_000_000 {
                 return err(format!(
-                    "plugin '{}' fuel must be between 1 and 10000000000",
+                    "plugin '{}' fuel must be between 1 and 1000000000",
                     p.name
                 ));
             }
@@ -1780,6 +1806,20 @@ key_sha256 = "{HASH}"
             let e = Config::from_toml(&with(line)).unwrap_err();
             assert!(e.0.contains(word), "{line}: {e}");
         }
+    }
+
+    #[test]
+    fn signing_bodies_needs_a_secret() {
+        let with = |line: &str| {
+            base().replace(
+                "targets = [\"127.0.0.1:3000\"]",
+                &format!("targets = [\"127.0.0.1:3000\"]\n{line}"),
+            )
+        };
+        let e = Config::from_toml(&with("sign_body = true")).unwrap_err();
+        assert!(e.0.contains("sign_body needs sign_secret_file"), "{e}");
+        let e = Config::from_toml(&with("sign_body_max_bytes = 0")).unwrap_err();
+        assert!(e.0.contains("sign_body_max_bytes"), "{e}");
     }
 
     #[test]

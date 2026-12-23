@@ -371,6 +371,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[server.tls.client_auth]` | `ca_file`, `required` | ask HTTPS clients for a certificate signed by these CAs; `required = true` refuses the handshake without one (default `false`: only `mtls` routes need one) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
 | | `sign_secret_file` | sign every request to this upstream with the secret in this file (32 bytes or more) |
+| | `sign_body`, `sign_body_max_bytes` | also sign the body: each request body is read whole (up to `sign_body_max_bytes`, default 1 MiB, 413 past it), sent with `content-digest`, and signed as `v2` alongside `v1` |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | seconds between health checks, `0` turns them off (default `5`); a check opens a TCP connection unless `health_check_path` is set |
 | | `health_check_path`, `health_check_host` | make the check an HTTP GET to this path (over TLS with `tls`), passing on any 2xx or 3xx; the Host header defaults to `sni` or the first target's host |
@@ -401,7 +402,8 @@ there (and drops any copy a client sent). The hex is HMAC-SHA256, keyed with
 the secret, over these seven lines joined by `\n`: `v1`, the time, the
 method, the request target as sent (path and query, after `strip_prefix`),
 the `host` header, `x-request-id`, and the consumer (empty when there is
-none). The body is not covered. In Python:
+none). The body is covered only with `sign_body = true` (below). In
+Python:
 
 ```python
 import hashlib, hmac, time
@@ -415,6 +417,32 @@ def from_gateway(secret: bytes, sig: str, method, target, host, request_id, cons
     want = hmac.new(secret, msg.encode(), hashlib.sha256).hexdigest()
     return hmac.compare_digest(want, fields["v1"])
 ```
+
+With `sign_body = true`, the gateway reads each body whole, sends it with
+`content-digest: sha-256=:<base64 of the body's SHA-256>:`, and adds `v2`:
+the same HMAC over the same seven lines with `v2` in place of `v1`, plus an
+eighth line, the `content-digest` value. Check the digest against the body
+you received, then `v2`:
+
+```python
+import base64
+
+def body_from_gateway(secret: bytes, sig: str, digest: str, body: bytes, method, target, host, request_id, consumer=""):
+    want_digest = "sha-256=:" + base64.b64encode(hashlib.sha256(body).digest()).decode() + ":"
+    if not hmac.compare_digest(want_digest, digest):
+        return False
+    fields = dict(part.split("=", 1) for part in sig.split(","))
+    t = int(fields["t"])
+    if abs(time.time() - t) > 300:
+        return False
+    msg = "\n".join(["v2", str(t), method, target, host, request_id, consumer, digest])
+    want = hmac.new(secret, msg.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, fields.get("v2", ""))
+```
+
+A copy of a signed request still works within the time window, so a service
+that must refuse repeats should remember the `(t, v2)` pairs it has seen for
+that long.
 
 ## Gateway responses
 
@@ -476,6 +504,7 @@ is merged:
 | #37 HTTP health checks | not run: health checks run in the background, off the request path | | | |
 | #38 LLM provider fallback, PII redaction, memory ceiling | not run: only routes with `[[llm.route]]` change | | | |
 | #39 rate limits shared through Redis | not run: the benchmark route has no rate limit; on limited routes each allowed request adds one to a counter | | | |
+| #40 signed request bodies, lower plugin fuel cap | this build against main, HTTP, median of 5, second run after looking up the route's upstream once (the first read −4%, −2%, −6%). The benchmark route doesn't sign; its only new work is one flag check | 0% | −7% | +2% |
 
 ### Main at 7ff2099, every protocol (Dec 22)
 

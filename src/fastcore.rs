@@ -1518,11 +1518,8 @@ fn prepare<'r>(
     let target_str = plugin_target.as_deref().unwrap_or(target_str);
 
     // Pick a healthy target.
-    let sni: Option<&str> = rt
-        .cfg
-        .upstream(&route.upstream)
-        .filter(|u| u.tls)
-        .map(|u| u.sni.as_str());
+    let up_cfg = rt.cfg.upstream(&route.upstream);
+    let sni: Option<&str> = up_cfg.filter(|u| u.tls).map(|u| u.sni.as_str());
     // An LLM route's answer is read for its token counts, so it must come
     // back unencoded.
     let llm = rt.llm.as_ref().is_some_and(|l| l.applies_to(&route.name));
@@ -1632,7 +1629,11 @@ fn prepare<'r>(
     if let Some(t) = &log.trace {
         t.write_headers(out);
     }
-    if let Some(secret) = rt.signers.get(&route.upstream) {
+    // A route whose upstream signs bodies is signed once the body is read.
+    let whole_body = !llm && upgrade_to.is_none() && up_cfg.is_some_and(|u| u.sign_body);
+    if let Some(secret) = rt.signers.get(&route.upstream)
+        && !whole_body
+    {
         let sent = String::from_utf8_lossy(&out[target_at..target_end]).into_owned();
         let sig = crate::signing::sign(
             secret,
@@ -1663,13 +1664,14 @@ fn prepare<'r>(
         rate,
         target: target_addr,
         sni,
-        up: rt.cfg.upstream(&route.upstream),
+        up: up_cfg,
         idempotent: matches!(method, b"GET" | b"HEAD" | b"OPTIONS"),
         upgrade_to,
         keepalive,
         framing,
         is_head: method == b"HEAD",
         llm,
+        whole_body,
         plugins,
     })
 }
@@ -1860,6 +1862,9 @@ struct Forward<'r> {
     /// The route has LLM token limits: the body is read whole and checked
     /// before anything goes upstream.
     llm: bool,
+    /// The upstream signs bodies: the body is read whole, and the head
+    /// gets its digest and signature then.
+    whole_body: bool,
     /// Plugins run on this route's responses.
     plugins: bool,
 }
@@ -2047,6 +2052,140 @@ fn next_target(
 // passed to `Llm::check` before anything goes upstream. The check may refuse
 // it, send it to another upstream by model, and add the provider's key. The
 // answer's body is then watched for the token counts the provider reports.
+
+/// Rewrites the upstream head `prepare` built for a body the gateway holds
+/// whole, and puts the body after it: the length, the host, any headers to
+/// set and the signature change, with the body's digest when the signing
+/// upstream has `sign_body`; everything else stays.
+#[allow(clippy::too_many_arguments)]
+fn write_whole_head(
+    c: &mut Conn,
+    method: &str,
+    log: &ReqLog,
+    rt: &Runtime,
+    sign_with: &str,
+    new_host: Option<&str>,
+    set_headers: &[(String, String)],
+    body: &[u8],
+    had_body: bool,
+) {
+    let old = std::mem::take(&mut c.out);
+    let mut lines = old.split(|&b| b == b'\n');
+    let request_line = lines.next().unwrap_or(b"");
+    let out = &mut c.out;
+    out.extend_from_slice(request_line);
+    out.push(b'\n');
+    let mut host = String::new();
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        if eq_ic(name, "host") {
+            if new_host.is_some() {
+                continue;
+            }
+            host = String::from_utf8_lossy(line[colon + 1..].trim_ascii()).into_owned();
+        }
+        if eq_ic(name, "content-length")
+            || eq_ic(name, "transfer-encoding")
+            || eq_ic(name, "content-digest")
+            || eq_hdr(name, crate::signing::HEADER)
+            || set_headers.iter().any(|(n, _)| eq_hdr(name, n))
+        {
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    if let Some(h) = new_host {
+        let _ = write!(out, "host: {h}\r\n");
+        host = h.to_string();
+    }
+    for (n, v) in set_headers {
+        let _ = write!(out, "{n}: {v}\r\n");
+    }
+    if let Some(secret) = rt.signers.get(sign_with) {
+        let digest = rt
+            .cfg
+            .upstream(sign_with)
+            .is_some_and(|u| u.sign_body)
+            .then(|| crate::signing::content_digest(body));
+        if let Some(d) = &digest {
+            let _ = write!(out, "content-digest: {d}\r\n");
+        }
+        let line = String::from_utf8_lossy(request_line);
+        let target = line.split(' ').nth(1).unwrap_or("/");
+        let sig = crate::signing::sign_body(
+            secret,
+            method,
+            target,
+            &host,
+            &log.request_id,
+            log.consumer.as_deref().unwrap_or(""),
+            digest.as_deref(),
+        );
+        let _ = write!(out, "{}: {sig}\r\n", crate::signing::HEADER);
+    }
+    if !body.is_empty() || had_body {
+        let _ = write!(out, "content-length: {}\r\n", body.len());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+}
+
+/// For an upstream with `sign_body`: reads the body whole and writes the
+/// head with its digest and signature.
+async fn body_gate<R: AsyncRead + Unpin>(
+    c: &mut Conn,
+    f: &mut Forward<'_>,
+    method: &str,
+    src: &mut R,
+    log: &mut ReqLog,
+    rt: &Runtime,
+) -> Result<(), Answer> {
+    let route = &rt.cfg.routes[log.route.expect("a forwarded request has a route")];
+    let max = f.up.map_or(0, |u| u.sign_body_max_bytes);
+    let body = match read_whole(f.framing, src, &mut c.buf, max).await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return Err(Answer::Refused {
+                status: 413,
+                error: "body_too_large",
+                message: format!("the request body is larger than {max} bytes"),
+                extra: Vec::new(),
+                reuse: false,
+            });
+        }
+        Err(e) => {
+            log.error = Some(e.to_string());
+            return Err(Answer::Error {
+                status: 400,
+                error: "bad_request",
+                message: "the request body could not be read",
+                extra: Vec::new(),
+                reuse: false,
+            });
+        }
+    };
+    write_whole_head(
+        c,
+        method,
+        log,
+        rt,
+        &route.upstream,
+        None,
+        &[],
+        &body,
+        f.framing != Framing::None,
+    );
+    f.framing = Framing::None;
+    Ok(())
+}
 
 /// The target of an LLM request whose route's own upstream had no healthy
 /// one: the LLM check picks it.
@@ -2287,65 +2426,17 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
         log.target = Some(addr);
     }
 
-    // Rewrite the head: body framing, the host, the provider's key and the
-    // signature change; everything else stays as `prepare` wrote it.
-    let old = std::mem::take(&mut c.out);
-    let mut lines = old.split(|&b| b == b'\n');
-    let request_line = lines.next().unwrap_or(b"");
-    let out = &mut c.out;
-    out.extend_from_slice(request_line);
-    out.push(b'\n');
-    let mut host = String::new();
-    for line in lines {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() {
-            break;
-        }
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            continue;
-        };
-        let name = &line[..colon];
-        if eq_ic(name, "host") {
-            if new_host.is_some() {
-                continue;
-            }
-            host = String::from_utf8_lossy(line[colon + 1..].trim_ascii()).into_owned();
-        }
-        if eq_ic(name, "content-length")
-            || eq_ic(name, "transfer-encoding")
-            || eq_hdr(name, crate::signing::HEADER)
-            || set_headers.iter().any(|(n, _)| eq_hdr(name, n))
-        {
-            continue;
-        }
-        out.extend_from_slice(line);
-        out.extend_from_slice(b"\r\n");
-    }
-    if let Some(h) = new_host {
-        let _ = write!(out, "host: {h}\r\n");
-        host = h.to_string();
-    }
-    for (n, v) in &set_headers {
-        let _ = write!(out, "{n}: {v}\r\n");
-    }
-    if let Some(secret) = rt.signers.get(sign_with) {
-        let line = String::from_utf8_lossy(request_line);
-        let target = line.split(' ').nth(1).unwrap_or("/");
-        let sig = crate::signing::sign(
-            secret,
-            method,
-            target,
-            &host,
-            &log.request_id,
-            log.consumer.as_deref().unwrap_or(""),
-        );
-        let _ = write!(out, "{}: {sig}\r\n", crate::signing::HEADER);
-    }
-    if !body.is_empty() || f.framing != Framing::None {
-        let _ = write!(out, "content-length: {}\r\n", body.len());
-    }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(&body);
+    write_whole_head(
+        c,
+        method,
+        log,
+        rt,
+        sign_with,
+        new_host,
+        &set_headers,
+        &body,
+        f.framing != Framing::None,
+    );
     f.framing = Framing::None;
     Ok(guard)
 }
@@ -2391,6 +2482,15 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
                 });
             }
         }
+    } else if f.whole_body {
+        let method = std::str::from_utf8(slice(&c.buf, head.method))
+            .unwrap_or("")
+            .to_string();
+        c.buf.advance(head.len);
+        if let Err(a) = body_gate(c, &mut f, &method, client, log, rt).await {
+            answer_h1(client, log, &a).await?;
+            return Ok(Next::Close);
+        }
     } else {
         c.buf.advance(head.len);
     }
@@ -2406,6 +2506,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         is_head,
         llm: f_llm,
         plugins,
+        ..
     } = f;
     // A request body already read in full goes out with the head.
     let body_now = match framing {
@@ -3217,6 +3318,10 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             Ok(g) => llm_guard = Some(g),
             Err(a) => return answer_mux(&mut respond, log, &a).await,
         }
+    } else if f.whole_body
+        && let Err(a) = body_gate(&mut c, &mut f, parts.method.as_str(), &mut src, log, rt).await
+    {
+        return answer_mux(&mut respond, log, &a).await;
     }
     let (mut upstream, resp, target) = match exchange(
         worker,
