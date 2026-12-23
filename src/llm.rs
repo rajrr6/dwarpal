@@ -340,12 +340,21 @@ impl Llm {
     pub fn reserve_body(&self) -> Option<BodyPermit> {
         let bytes = self.max_body_bytes;
         let cap = self.max_buffered_bytes;
-        self.state
-            .buffered
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                (held + bytes <= cap).then_some(held + bytes)
-            })
-            .ok()?;
+        let mut held = self.state.buffered.load(Ordering::Relaxed);
+        loop {
+            if held + bytes > cap {
+                return None;
+            }
+            match self.state.buffered.compare_exchange_weak(
+                held,
+                held + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(now) => held = now,
+            }
+        }
         Some(BodyPermit {
             state: Arc::clone(&self.state),
             bytes,
