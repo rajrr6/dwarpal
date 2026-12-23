@@ -1,0 +1,19 @@
+[book]
+title = "Dwarpal"
+description = "A config-driven API gateway in Rust"
+authors = ["The Dwarpal Authors"]
+language = "en"
+src = "build/src"
+
+[build]
+build-dir = "build/html"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/rajrr6/dwarpal"
+edit-url-template = "https://github.com/rajrr6/dwarpal/edit/main/{path}"
+site-url = "/dwarpal/"
+no-section-label = true
+
+[output.html.search]
+enable = true

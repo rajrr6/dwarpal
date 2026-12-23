@@ -10,6 +10,9 @@ service it goes to, whether the caller is allowed in, and whether the caller
 is over its limit. The long-term aim is a gateway with AI-aware traffic
 controls and payments-grade security built in rather than bolted on.
 
+Documentation: <https://rajrr6.github.io/dwarpal/>, with a
+[getting-started guide](https://rajrr6.github.io/dwarpal/getting-started.html).
+
 > Status: **v0.1.0, the first release.** The core request path works and is tested. It is not
 > production-hardened yet. See the [roadmap](#roadmap).
 
@@ -596,6 +599,14 @@ cargo test
 checks routing, auth, header handling and rate limits end to end, and that
 admin API changes and reloads take effect live. The core engine's HTTP
 handling is also fuzzed; see [fuzz/](fuzz/README.md).
+
+The docs site is built from this README and `docs/`, so they stay the one
+source; `site/pages/` holds the pages that exist only on the site. Build it
+with [mdBook](https://rust-lang.github.io/mdBook/) (0.4):
+
+```sh
+python3 site/build.py && mdbook serve site
+```
 
 To release, set the version in `Cargo.toml` and the chart's `appVersion`,
 add `docs/releases/v<version>.md`, merge, and push the tag `v<version>`.
