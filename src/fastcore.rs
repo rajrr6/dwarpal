@@ -1322,6 +1322,17 @@ fn prepare<'r>(
     };
     log.route = Some(route_idx);
     let route = &rt.cfg.routes[route_idx];
+    if let Some(rules) = &rt.ip_rules[route_idx]
+        && !rules.admits(c.client_ip.parse().ok())
+    {
+        return Plan::Answer(Answer::Error {
+            status: 403,
+            error: "forbidden",
+            message: "this address may not use this route",
+            extra: Vec::new(),
+            reuse: can_reuse,
+        });
+    }
 
     // API key or token, and rate limit, as in the Pingora engine.
     let mut consumer_limit = None;

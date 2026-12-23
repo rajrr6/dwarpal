@@ -347,6 +347,10 @@ pub struct UpstreamConfig {
     pub retries: u8,
 }
 
+/// Most addresses and blocks a route's allow and deny lists may hold
+/// together: each request checks them in turn.
+const MAX_IP_BLOCKS: usize = 1_000;
+
 fn default_health_interval() -> u64 {
     5
 }
@@ -456,6 +460,13 @@ pub struct RouteConfig {
     pub jwt_issuers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
+    /// Client addresses or CIDR blocks allowed on this route. Empty means
+    /// any client not in `deny_ips`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_ips: Vec<String>,
+    /// Client addresses or CIDR blocks refused on this route, checked first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_ips: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -1084,6 +1095,15 @@ impl Config {
                     "route name '{}' may use only letters, digits, - _ .",
                     r.name
                 ));
+            }
+            if r.allow_ips.len() + r.deny_ips.len() > MAX_IP_BLOCKS {
+                return err(format!(
+                    "route '{}' lists more than {MAX_IP_BLOCKS} addresses",
+                    r.name
+                ));
+            }
+            if let Err(e) = crate::iplist::IpRules::new(&r.allow_ips, &r.deny_ips) {
+                return err(format!("route '{}': {e}", r.name));
             }
             if !route_names.insert(r.name.as_str()) {
                 return err(format!("route '{}' is defined twice", r.name));
