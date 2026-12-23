@@ -553,8 +553,10 @@ pub fn client_verifier(
 
 /// The certificates the listeners use, by listener, for the admin
 /// dashboard.
-fn registry() -> &'static std::sync::Mutex<Vec<(String, Arc<CertResolver>)>> {
-    static R: OnceLock<std::sync::Mutex<Vec<(String, Arc<CertResolver>)>>> = OnceLock::new();
+type Registry = std::sync::Mutex<Vec<(String, Arc<CertResolver>)>>;
+
+fn registry() -> &'static Registry {
+    static R: OnceLock<Registry> = OnceLock::new();
     R.get_or_init(Default::default)
 }
 
