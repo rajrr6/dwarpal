@@ -1518,11 +1518,8 @@ fn prepare<'r>(
     let target_str = plugin_target.as_deref().unwrap_or(target_str);
 
     // Pick a healthy target.
-    let sni: Option<&str> = rt
-        .cfg
-        .upstream(&route.upstream)
-        .filter(|u| u.tls)
-        .map(|u| u.sni.as_str());
+    let up_cfg = rt.cfg.upstream(&route.upstream);
+    let sni: Option<&str> = up_cfg.filter(|u| u.tls).map(|u| u.sni.as_str());
     // An LLM route's answer is read for its token counts, so it must come
     // back unencoded.
     let llm = rt.llm.as_ref().is_some_and(|l| l.applies_to(&route.name));
@@ -1633,12 +1630,7 @@ fn prepare<'r>(
         t.write_headers(out);
     }
     // A route whose upstream signs bodies is signed once the body is read.
-    let whole_body = !llm
-        && upgrade_to.is_none()
-        && rt
-            .cfg
-            .upstream(&route.upstream)
-            .is_some_and(|u| u.sign_body);
+    let whole_body = !llm && upgrade_to.is_none() && up_cfg.is_some_and(|u| u.sign_body);
     if let Some(secret) = rt.signers.get(&route.upstream)
         && !whole_body
     {
@@ -1672,7 +1664,7 @@ fn prepare<'r>(
         rate,
         target: target_addr,
         sni,
-        up: rt.cfg.upstream(&route.upstream),
+        up: up_cfg,
         idempotent: matches!(method, b"GET" | b"HEAD" | b"OPTIONS"),
         upgrade_to,
         keepalive,
