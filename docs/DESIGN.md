@@ -274,7 +274,22 @@ services that check only `v1` keep working. A client's own
 A token bucket per `(route, consumer)`, or `(route, client IP)` for public
 routes. A consumer's own limit replaces the route's. Buckets live in memory per
 instance; when the map passes 100,000 entries, buckets idle for a minute are
-dropped. Shared state across instances (for example Redis) is planned.
+dropped.
+
+With `[rate_limit_store]`, instances share their limits through Redis
+(`src/sharedlimit.rs`). Requests are still decided from the local buckets,
+so none waits on the network. Every `sync_ms` a background task sends one
+pipelined batch: `INCRBY` with what each bucket used within the last minute
+spent here, and `PEXPIRE` to keep the counter 10 minutes. Redis answers
+with the total all instances spent; the part this instance didn't spend is
+taken out of its bucket, which may go down to minus its burst. A bucket
+then refills at its rate once across all instances. Between reports each
+instance can still let its own burst through, so with N instances a burst
+can reach about N times `burst`; the steady rate holds to within one
+report. When Redis is down, each instance limits alone, keeps its counts
+for the next report, and warns at most once a minute. The connection is
+plain TCP with an optional password (AUTH), so Redis belongs on a private
+network.
 
 ### LLM routes
 

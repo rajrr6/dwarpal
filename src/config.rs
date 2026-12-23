@@ -42,6 +42,38 @@ pub struct Config {
     pub jwt_issuers: Vec<JwtIssuerConfig>,
     #[serde(default, rename = "client_cert", skip_serializing_if = "Vec::is_empty")]
     pub client_certs: Vec<ClientCertConfig>,
+    /// Rate limits shared across gateway instances through Redis. Off (each
+    /// instance limits on its own) when this section is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_store: Option<RateLimitStoreConfig>,
+}
+
+/// Where gateway instances add up what each spent of a rate limit.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitStoreConfig {
+    /// `host:port` of a Redis server (or one that speaks its protocol, such
+    /// as Valkey). The connection is plain TCP: keep it on a private network.
+    pub redis: String,
+    /// Environment variable holding the server's password, sent with AUTH.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_env: String,
+    /// Start of every key the gateway writes.
+    #[serde(default = "default_store_prefix")]
+    pub key_prefix: String,
+    /// How often, in milliseconds, each instance reports what it spent and
+    /// learns what the others did. Between reports each instance can let
+    /// through up to its own share of a burst.
+    #[serde(default = "default_sync_ms")]
+    pub sync_ms: u64,
+}
+
+fn default_store_prefix() -> String {
+    "dwarpal:rl:".to_string()
+}
+
+fn default_sync_ms() -> u64 {
+    100
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -1210,6 +1242,29 @@ impl Config {
             }
         }
 
+        if let Some(st) = &self.rate_limit_store {
+            if !valid_target(&st.redis) {
+                return err("rate_limit_store.redis must be host:port");
+            }
+            if !(20..=5_000).contains(&st.sync_ms) {
+                return err("rate_limit_store.sync_ms must be 20 to 5000");
+            }
+            if st.key_prefix.is_empty()
+                || st.key_prefix.len() > 64
+                || st.key_prefix.bytes().any(|b| b <= b' ' || b == 0x7f)
+            {
+                return err("rate_limit_store.key_prefix must be 1 to 64 visible characters");
+            }
+            if !st.password_env.is_empty()
+                && !st
+                    .password_env
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return err("rate_limit_store.password_env must be an environment variable name");
+            }
+        }
+
         let mut route_names = HashSet::new();
         let mut needs_keys = false;
         for r in &self.routes {
@@ -1765,6 +1820,35 @@ key_sha256 = "{HASH}"
         assert!(e.0.contains("sign_body needs sign_secret_file"), "{e}");
         let e = Config::from_toml(&with("sign_body_max_bytes = 0")).unwrap_err();
         assert!(e.0.contains("sign_body_max_bytes"), "{e}");
+    }
+
+    #[test]
+    fn the_rate_limit_store_is_checked() {
+        let with = |section: &str| format!("{}\n{section}", base());
+        let ok = Config::from_toml(&with(
+            "[rate_limit_store]\nredis = \"10.0.0.5:6379\"\npassword_env = \"REDIS_PASSWORD\"",
+        ))
+        .unwrap();
+        let st = ok.rate_limit_store.unwrap();
+        assert_eq!((st.sync_ms, st.key_prefix.as_str()), (100, "dwarpal:rl:"));
+        for (section, word) in [
+            ("[rate_limit_store]\nredis = \"redis\"", "host:port"),
+            (
+                "[rate_limit_store]\nredis = \"a:1\"\nsync_ms = 10",
+                "sync_ms",
+            ),
+            (
+                "[rate_limit_store]\nredis = \"a:1\"\nkey_prefix = \"a b\"",
+                "key_prefix",
+            ),
+            (
+                "[rate_limit_store]\nredis = \"a:1\"\npassword_env = \"A-B\"",
+                "password_env",
+            ),
+        ] {
+            let e = Config::from_toml(&with(section)).unwrap_err();
+            assert!(e.0.contains(word), "{section}: {e}");
+        }
     }
 
     #[test]
