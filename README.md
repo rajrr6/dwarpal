@@ -609,7 +609,9 @@ python3 site/build.py && mdbook serve site
 ```
 
 To release, set the version in `Cargo.toml` and the chart's `appVersion`,
-add `docs/releases/v<version>.md`, merge, and push the tag `v<version>`.
+add `docs/releases/v<version>.md`, merge, and push the tag `v<version>`
+(or publish a release on GitHub's site with a new tag `v<version>` on
+`main`; the workflow fills in its notes and files).
 The release workflow builds the binaries, the multi-arch image and the
 chart, publishes the image and chart to the GitHub container registry, and
 makes the GitHub release. It also runs as a dry run, publishing nothing, on
