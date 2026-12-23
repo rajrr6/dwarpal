@@ -260,14 +260,19 @@ Signed upstream requests (`src/signing.rs`) are an HMAC over the parts of
 the request the gateway decided or wrote: method, target as sent, host,
 request id and consumer. A client's own `x-dwarpal-signature` is dropped.
 
+Each signature also carries `n`, 16 random bytes the gateway makes per
+request, and a `v2` tag over the nonce, the same fields as `v1`, and the
+body's digest (or an empty line). `v1` is unchanged. The request id `v1`
+covers may be the client's own, so `v2`'s nonce is what lets a service
+refuse a copied request.
+
 With `sign_body = true` the upstream's requests are read whole first (up to
 `sign_body_max_bytes`, 413 past it; Pingora reads at most 64 KiB), the same
 way as on LLM routes, and sent with a length and `content-digest:
-sha-256=:<base64>:` (RFC 9530). The signature then carries a second tag,
-`v2`, over the same lines plus the digest, so a service that checks `v2`
-knows the body is the one the gateway saw. `v1` stays as it was, so
-services that check only `v1` keep working. A client's own
-`content-digest` is replaced. WebSocket upgrades are signed with `v1` only.
+sha-256=:<base64>:` (RFC 9530), which `v2` covers, so a service that checks
+`v2` knows the body is the one the gateway saw. A client's own
+`content-digest` is replaced. WebSocket upgrades are never read whole, so
+their `v2` has an empty digest line.
 
 ### Rate limiting
 
@@ -337,8 +342,14 @@ pattern can't stall a worker.
 
 `src/plugins.rs` runs WebAssembly plugins (wasmi, no imports, a fresh
 instance per call, fuel and memory limits). Both engines call
-`Plugins::on_request` after auth and rate limits and `Plugins::on_response`
-on the upstream's head.
+`Plugins::on_request_away` after auth and rate limits and
+`Plugins::on_response_away` on the upstream's head. These copy what the
+plugins see and run them with `spawn_blocking`, so the thread serving
+connections waits on a future and goes on serving others. A call that runs
+past the timeouts of the route's plugins added together counts as failed:
+500, unless every plugin on the route fails open. A plugin past its time
+keeps its pool thread until its fuel runs out, which the fuel cap
+(1,000,000,000) bounds. Routes without plugins skip all of this.
 
 - Core engine: `prepare` runs the request plugins and writes their changes
   into the upstream head it builds; an answer becomes `Answer::Plugin`.

@@ -293,15 +293,20 @@ name = "security-headers"
 file = "plugins/security-headers.wasm"
 routes = ["orders"]     # default: every route
 fail_open = false       # default: a failing plugin answers 500
-fuel = 10000000         # work allowed per call
+fuel = 10000000         # work allowed per call (at most 1000000000)
 max_memory_mb = 16      # memory allowed per call
+timeout_ms = 1000       # longest wait for one call; past it the call has failed
 ```
 
 - Plugins import nothing, so they cannot reach files, the network or the
   clock. Each call runs in a fresh instance, so no state carries over
   between requests.
-- A call that traps, runs out of fuel or memory, or returns an action that
-  is not valid fails closed with 500 unless `fail_open = true`.
+- A call that traps, runs out of fuel or memory, takes longer than
+  `timeout_ms`, or returns an action that is not valid fails closed with 500
+  unless `fail_open = true`.
+- Calls run on a pool of threads of their own, never on the threads that
+  serve connections, so a slow plugin holds only the request it is working
+  on.
 - Plugins may not touch framing or connection headers (`content-length`,
   `transfer-encoding`, `host`, …), and a path they set must be a plain,
   canonical path.
@@ -353,7 +358,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[[llm.route]]` | `route`, `tokens_per_minute`, `max_tokens_per_request` | token budget per key (or client IP) on one route, and the most output tokens one request may ask for |
 | `[[llm.route.provider]]` | `upstream`, `models`, `key_env`, `key_header`, `key_prefix` | send matching models to this upstream, signed in with the key from this environment variable |
 | `[[plugin]]` | `name`, `file`, `routes` | a WebAssembly plugin, run on these routes (default: all) |
-| | `fail_open`, `fuel`, `max_memory_mb` | what to do when it fails (default: answer 500), and its work and memory limits per call (default 10,000,000 and 16 MiB) |
+| | `fail_open`, `fuel`, `max_memory_mb`, `timeout_ms` | what to do when it fails (default: answer 500), and its work, memory and time limits per call (default 10,000,000, 16 MiB and 1000 ms). Calls run on a thread pool of their own, so a slow plugin holds only its own request |
 | `[portal]` | `listen` | developer portal (optional); `listen` must be loopback unless `[portal.tls]` is set |
 | | `public_url`, `gateway_url`, `title` | the portal's own address (for invite links), the gateway's address (for examples), the page title |
 | | `allow_remote` | allow a non-loopback portal address over plain HTTP (default `false`) |
@@ -397,52 +402,51 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 ## Signed requests
 
 With `sign_secret_file` on an upstream, the gateway adds
-`x-dwarpal-signature: t=<unix seconds>,v1=<hex>` to every request it sends
-there (and drops any copy a client sent). The hex is HMAC-SHA256, keyed with
-the secret, over these seven lines joined by `\n`: `v1`, the time, the
-method, the request target as sent (path and query, after `strip_prefix`),
-the `host` header, `x-request-id`, and the consumer (empty when there is
-none). The body is covered only with `sign_body = true` (below). In
-Python:
+`x-dwarpal-signature: t=<unix seconds>,n=<nonce>,v1=<hex>,v2=<hex>` to every
+request it sends there (and drops any copy a client sent). `n` is 32 hex
+digits the gateway makes at random for each request. Both tags are
+HMAC-SHA256, keyed with the secret, over lines joined by `\n`:
+
+- `v1`: `v1`, the time, the method, the request target as sent (path and
+  query, after `strip_prefix`), the `host` header, `x-request-id`, and the
+  consumer (empty when there is none). Older services that check `v1` keep
+  working.
+- `v2`: `v2`, the time, the nonce, then the same five lines as `v1`, then
+  the `content-digest` value, or an empty line when the upstream doesn't
+  sign bodies.
+
+Check `v2`. A copy of a signed request still carries a valid tag within the
+time window, so a service that must refuse repeats keeps the nonces it has
+seen for that long and refuses one it has seen before. In Python:
 
 ```python
-import hashlib, hmac, time
+import base64, hashlib, hmac, time
 
-def from_gateway(secret: bytes, sig: str, method, target, host, request_id, consumer=""):
+def from_gateway(secret: bytes, sig: str, method, target, host, request_id,
+                 consumer="", digest="", body=None, seen=None):
     fields = dict(part.split("=", 1) for part in sig.split(","))
-    t = int(fields["t"])
+    t, n = int(fields["t"]), fields["n"]
     if abs(time.time() - t) > 300:
         return False
-    msg = "\n".join(["v1", str(t), method, target, host, request_id, consumer])
-    want = hmac.new(secret, msg.encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(want, fields["v1"])
+    if body is not None:  # the upstream has sign_body = true
+        want = "sha-256=:" + base64.b64encode(hashlib.sha256(body).digest()).decode() + ":"
+        if not hmac.compare_digest(want, digest):
+            return False
+    msg = "\n".join(["v2", str(t), n, method, target, host, request_id, consumer, digest])
+    tag = hmac.new(secret, msg.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(tag, fields.get("v2", "")):
+        return False
+    if seen is not None:  # a set of nonces from the last 5 minutes
+        if n in seen:
+            return False
+        seen.add(n)
+    return True
 ```
 
-With `sign_body = true`, the gateway reads each body whole, sends it with
-`content-digest: sha-256=:<base64 of the body's SHA-256>:`, and adds `v2`:
-the same HMAC over the same seven lines with `v2` in place of `v1`, plus an
-eighth line, the `content-digest` value. Check the digest against the body
-you received, then `v2`:
-
-```python
-import base64
-
-def body_from_gateway(secret: bytes, sig: str, digest: str, body: bytes, method, target, host, request_id, consumer=""):
-    want_digest = "sha-256=:" + base64.b64encode(hashlib.sha256(body).digest()).decode() + ":"
-    if not hmac.compare_digest(want_digest, digest):
-        return False
-    fields = dict(part.split("=", 1) for part in sig.split(","))
-    t = int(fields["t"])
-    if abs(time.time() - t) > 300:
-        return False
-    msg = "\n".join(["v2", str(t), method, target, host, request_id, consumer, digest])
-    want = hmac.new(secret, msg.encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(want, fields.get("v2", ""))
-```
-
-A copy of a signed request still works within the time window, so a service
-that must refuse repeats should remember the `(t, v2)` pairs it has seen for
-that long.
+With `sign_body = true`, the gateway reads each body whole (up to
+`sign_body_max_bytes`) and sends it with
+`content-digest: sha-256=:<base64 of the body's SHA-256>:`, which `v2`
+covers. Without it, the body is not covered.
 
 ## Gateway responses
 
@@ -505,6 +509,7 @@ is merged:
 | #38 LLM provider fallback, PII redaction, memory ceiling | not run: only routes with `[[llm.route]]` change | | | |
 | #39 rate limits shared through Redis | not run: the benchmark route has no rate limit; on limited routes each allowed request adds one to a counter | | | |
 | #40 signed request bodies, lower plugin fuel cap | this build against main, HTTP, median of 5, second run after looking up the route's upstream once (the first read −4%, −2%, −6%). The benchmark route doesn't sign; its only new work is one flag check | 0% | −7% | +2% |
+| #41 plugins off the request threads, a nonce under the signature | this build against main, HTTP, median of 5, on a route without plugins or signing | +7% | −2% | +10% |
 
 ### Main at 7ff2099, every protocol (Dec 22)
 

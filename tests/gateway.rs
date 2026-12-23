@@ -2149,16 +2149,33 @@ hmac_secret_file = "{jwt}"
         .unwrap();
     let request_id = echoed(&r.body, "x-request-id")[0].clone();
     let host = echoed(&r.body, "host")[0].clone();
-    let want = dwarpal::signing::sign_at(
+    let nonce = sigs[0]
+        .split(',')
+        .find_map(|p| p.strip_prefix("n="))
+        .unwrap();
+    assert_eq!(nonce.len(), 32, "{}", sigs[0]);
+    let want = dwarpal::signing::sign_parts(
         sign_secret,
         t,
+        nonce,
         "GET",
         "/me/orders?page=2",
         &host,
         &request_id,
         "user-42",
+        None,
     );
     assert_eq!(sigs[0], want);
+    // The same request again gets another nonce.
+    let again = request(
+        gw.port,
+        "GET",
+        "/me/orders?page=2",
+        &[("authorization", &auth)],
+    )
+    .unwrap();
+    let sig2 = echoed(&again.body, "x-dwarpal-signature")[0].clone();
+    assert!(!sig2.contains(&format!("n={nonce},")), "{sig2}");
     // Routes on other upstreams carry no signature.
     let r = request(gw.port, "GET", "/public/x", &[]).unwrap();
     assert!(echoed(&r.body, "x-dwarpal-signature").is_empty());
@@ -3196,9 +3213,11 @@ upstream = "bodysigned"
         assert_eq!(digest, dwarpal::signing::content_digest(body.as_bytes()));
         let sig = seen_header(head, "x-dwarpal-signature").unwrap();
         let t: i64 = sig[2..].split(',').next().unwrap().parse().unwrap();
+        let nonce = sig.split(',').find_map(|p| p.strip_prefix("n=")).unwrap();
         let want = dwarpal::signing::sign_parts(
             secret,
             t,
+            nonce,
             "POST",
             "/pay/now",
             &seen_header(head, "host").unwrap(),
@@ -3241,5 +3260,72 @@ upstream = "bodysigned"
     let r = request_with_body(gw.port, "POST", "/pay/now", &[], &big).unwrap();
     assert_eq!(r.status, 413, "{}", r.body);
     assert_eq!(seen.lock().unwrap().len(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slow_plugins_hold_only_their_request_core() {
+    slow_plugins_hold_only_their_request("core");
+}
+
+#[test]
+fn slow_plugins_hold_only_their_request_pingora() {
+    slow_plugins_hold_only_their_request("pingora");
+}
+
+fn slow_plugins_hold_only_their_request(engine: &str) {
+    let dir = std::env::temp_dir().join(format!("dwarpal-spin-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A request hook that loops until its fuel runs out.
+    let spin = wat::parse_str(
+        r#"(module
+  (memory (export "memory") 1)
+  (func (export "dwarpal_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "dwarpal_on_request") (param i32 i32) (result i64)
+    (loop $l (br $l))
+    (i64.const 0)))"#,
+    )
+    .unwrap();
+    let path = dir.join("spin.wasm");
+    std::fs::write(&path, spin).unwrap();
+    let extra = format!(
+        r#"
+[[route]]
+name = "spin"
+path_prefix = "/spin"
+upstream = "echo"
+
+[[plugin]]
+name = "spin"
+file = "{}"
+routes = ["spin"]
+fuel = 1000000000
+timeout_ms = 200
+"#,
+        path.display()
+    );
+    let backend = start_echo_backend();
+    let gw = start_gateway_with(engine, backend, free_port(), &extra);
+    // More slow requests than the gateway has worker threads, all at once.
+    let port = gw.port;
+    let slow: Vec<_> = (0..4)
+        .map(|_| thread::spawn(move || request(port, "GET", "/spin/x", &[]).unwrap()))
+        .collect();
+    thread::sleep(Duration::from_millis(50));
+    // Other routes are served meanwhile.
+    let t = Instant::now();
+    let r = request(gw.port, "GET", "/public/x", &[]).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        t.elapsed() < Duration::from_millis(150),
+        "{:?}",
+        t.elapsed()
+    );
+    // The slow ones fail closed once their time is up.
+    for h in slow {
+        let r = h.join().unwrap();
+        assert_eq!(r.status, 500, "{}", r.body);
+        assert!(r.body.contains("plugin_failed"), "{}", r.body);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

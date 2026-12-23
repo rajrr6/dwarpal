@@ -44,6 +44,8 @@
 use crate::config::PluginConfig;
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
 use wasmi::{Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 /// Largest body a plugin may answer with.
@@ -69,6 +71,62 @@ pub struct ResponseView<'a> {
     pub consumer: Option<&'a str>,
     pub status: u16,
     pub headers: &'a [(&'a str, &'a str)],
+}
+
+/// A request as plugins see it, owned, so it can go to another thread.
+#[derive(Debug, Clone, Default)]
+pub struct OwnedRequest {
+    pub method: String,
+    pub path: String,
+    pub query: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub route: String,
+    pub consumer: Option<String>,
+    pub client_ip: String,
+}
+
+impl OwnedRequest {
+    fn run(&self, plugins: &Plugins) -> RequestAction {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        plugins.on_request(&RequestView {
+            method: &self.method,
+            path: &self.path,
+            query: self.query.as_deref(),
+            headers: &headers,
+            route: &self.route,
+            consumer: self.consumer.as_deref(),
+            client_ip: &self.client_ip,
+        })
+    }
+}
+
+/// A response as plugins see it, owned.
+#[derive(Debug, Clone, Default)]
+pub struct OwnedResponse {
+    pub route: String,
+    pub consumer: Option<String>,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+}
+
+impl OwnedResponse {
+    fn run(&self, plugins: &Plugins) -> ResponseAction {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        plugins.on_response(&ResponseView {
+            route: &self.route,
+            consumer: self.consumer.as_deref(),
+            status: self.status,
+            headers: &headers,
+        })
+    }
 }
 
 /// What to do with a request, after every plugin on its route ran.
@@ -107,6 +165,7 @@ struct Plugin {
     name: String,
     routes: Vec<String>,
     fail_open: bool,
+    timeout: Duration,
     fuel: u64,
     max_memory: usize,
     module: Module,
@@ -265,6 +324,7 @@ impl Plugins {
                 name: c.name.clone(),
                 routes: c.routes.clone(),
                 fail_open: c.fail_open,
+                timeout: Duration::from_millis(c.timeout_ms),
                 fuel: c.fuel,
                 max_memory: c.max_memory_mb as usize * 1024 * 1024,
                 module,
@@ -334,6 +394,74 @@ impl Plugins {
             .read(&store, out_ptr, &mut out)
             .map_err(|_| "action is outside memory")?;
         Ok(Some(out))
+    }
+
+    /// The plugins with this hook on this route: the longest a call may
+    /// take (their timeouts added), and whether all of them fail open.
+    fn budget(&self, route: &str, request: bool) -> (Duration, bool) {
+        let on = self.plugins.iter().filter(|p| {
+            (if request {
+                p.has_request
+            } else {
+                p.has_response
+            }) && p.runs_on(route)
+        });
+        on.fold((Duration::ZERO, true), |(t, open), p| {
+            (t + p.timeout, open && p.fail_open)
+        })
+    }
+
+    /// As `on_request`, on a thread of the blocking pool, so the thread
+    /// serving connections never runs plugin code. A call that takes longer
+    /// than the route's plugins allow counts as failed: it fails closed
+    /// unless every plugin on the route fails open.
+    pub async fn on_request_away(self: Arc<Self>, req: OwnedRequest) -> RequestAction {
+        let (within, open) = self.budget(&req.route, true);
+        let route = req.route.clone();
+        let me = Arc::clone(&self);
+        let job = tokio::task::spawn_blocking(move || req.run(&me));
+        match tokio::time::timeout(within, job).await {
+            Ok(Ok(action)) => action,
+            outcome => {
+                let why = if outcome.is_err() {
+                    "took too long"
+                } else {
+                    "stopped"
+                };
+                eprintln!("dwarpal: plugins on route '{route}' {why} on a request");
+                if open {
+                    RequestAction::default()
+                } else {
+                    RequestAction {
+                        respond: Some(failure()),
+                        ..RequestAction::default()
+                    }
+                }
+            }
+        }
+    }
+
+    /// As `on_response`, on a thread of the blocking pool.
+    pub async fn on_response_away(self: Arc<Self>, resp: OwnedResponse) -> ResponseAction {
+        let (within, open) = self.budget(&resp.route, false);
+        let route = resp.route.clone();
+        let me = Arc::clone(&self);
+        let job = tokio::task::spawn_blocking(move || resp.run(&me));
+        match tokio::time::timeout(within, job).await {
+            Ok(Ok(action)) => action,
+            outcome => {
+                let why = if outcome.is_err() {
+                    "took too long"
+                } else {
+                    "stopped"
+                };
+                eprintln!("dwarpal: plugins on route '{route}' {why} on a response");
+                ResponseAction {
+                    fail: !open,
+                    ..ResponseAction::default()
+                }
+            }
+        }
     }
 
     /// Runs every plugin on the request's route, in config order. Each sees
@@ -582,6 +710,7 @@ mod tests {
             fail_open,
             fuel: 1_000_000,
             max_memory_mb: 2,
+            timeout_ms: 1_000,
         }
     }
 
@@ -845,6 +974,9 @@ mod tests {
             ),
             (format!("{ok}routes = [\"nope\"]\n"), "unknown route"),
             (format!("{ok}fuel = 0\n"), "fuel"),
+            (format!("{ok}fuel = 1000000001\n"), "fuel"),
+            (format!("{ok}timeout_ms = 0\n"), "timeout_ms"),
+            (format!("{ok}timeout_ms = 10001\n"), "timeout_ms"),
             (format!("{ok}max_memory_mb = 2048\n"), "max_memory_mb"),
             (
                 "[[plugin]]\nname = \"a b\"\nfile = \"x\"\n".into(),

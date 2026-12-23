@@ -5,27 +5,30 @@
 //! tell that a request came through the gateway and was not changed on the
 //! way: the gateway's own headers (consumer, request id) included.
 //!
-//! The header is `x-dwarpal-signature: t=<unix seconds>,v1=<hex>`, where
-//! the hex is HMAC-SHA256 with the shared secret over these lines, joined
-//! with `\n`:
+//! The header is `x-dwarpal-signature: t=<unix seconds>,n=<nonce>,v1=<hex>,v2=<hex>`.
+//! `n` is 32 hex digits the gateway makes at random for each request, so
+//! unlike `x-request-id`, which a client may choose, it never repeats. Both
+//! tags are HMAC-SHA256 with the shared secret, over lines joined with `\n`:
 //!
 //! ```text
-//! v1
-//! <t>
-//! <method>
-//! <request target as sent upstream, path and query>
-//! <host header>
-//! <x-request-id>
-//! <consumer, or empty>
+//! v1                       v2
+//! <t>                      <t>
+//! <method>                 <n>
+//! <request target>         <method>
+//! <host header>            <request target>
+//! <x-request-id>           <host header>
+//! <consumer, or empty>     <x-request-id>
+//!                          <consumer, or empty>
+//!                          <content-digest, or empty>
 //! ```
 //!
-//! With `sign_body = true` on the upstream, the gateway reads each request
-//! body whole, sends it with `content-digest: sha-256=:<base64>:` (RFC
-//! 9530), and adds a second tag, `v2`, over the same lines followed by one
-//! more: the `content-digest` value. So the header reads
-//! `t=<unix seconds>,v1=<hex>,v2=<hex>`, and a service that checks `v2` and
-//! the digest knows the body wasn't changed either. Without it, the body is
-//! not covered.
+//! The request target is the path and query as sent upstream. `v1` is the
+//! older tag and stays as it was. `v2` adds the nonce, so a service that
+//! remembers the nonces it has seen within its time window can refuse a
+//! copy of a request. With `sign_body = true` on the upstream, the gateway
+//! also reads each body whole, sends it with `content-digest:
+//! sha-256=:<base64>:` (RFC 9530), and `v2` covers that too; without it the
+//! last line is empty and the body is not covered.
 //!
 //! A service should check the time is recent (say within 5 minutes) and
 //! compare the tag in constant time.
@@ -58,7 +61,10 @@ pub fn sign_at(
     request_id: &str,
     consumer: &str,
 ) -> String {
-    sign_parts(secret, t, method, target, host, request_id, consumer, None)
+    let msg = format!("v1\n{t}\n{method}\n{target}\n{host}\n{request_id}\n{consumer}");
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+    let tag = ring::hmac::sign(&key, msg.as_bytes());
+    format!("t={t},v1={}", hex::encode(tag.as_ref()))
 }
 
 /// The `content-digest` value of a body: its SHA-256, base64, as RFC 9530
@@ -73,12 +79,20 @@ pub fn content_digest(body: &[u8]) -> String {
     )
 }
 
-/// The header value, with a `v2` tag over the body's digest when there is
-/// one.
+/// A fresh nonce: 16 random bytes as hex.
+pub fn nonce() -> String {
+    let mut b = [0u8; 16];
+    // The system's random source failing is not something to go on from.
+    getrandom::fill(&mut b).expect("system random source");
+    hex::encode(b)
+}
+
+/// The header value, with both tags.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_parts(
     secret: &[u8],
     t: i64,
+    nonce: &str,
     method: &str,
     target: &str,
     host: &str,
@@ -86,17 +100,19 @@ pub fn sign_parts(
     consumer: &str,
     digest: Option<&str>,
 ) -> String {
-    let msg = format!("v1\n{t}\n{method}\n{target}\n{host}\n{request_id}\n{consumer}");
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    let tag = ring::hmac::sign(&key, msg.as_bytes());
-    let mut out = format!("t={t},v1={}", hex::encode(tag.as_ref()));
-    if let Some(d) = digest {
-        let msg2 = format!("v2\n{t}\n{method}\n{target}\n{host}\n{request_id}\n{consumer}\n{d}");
-        let tag2 = ring::hmac::sign(&key, msg2.as_bytes());
-        out.push_str(",v2=");
-        out.push_str(&hex::encode(tag2.as_ref()));
-    }
-    out
+    let v1 = format!("v1\n{t}\n{method}\n{target}\n{host}\n{request_id}\n{consumer}");
+    let v2 = format!(
+        "v2\n{t}\n{nonce}\n{method}\n{target}\n{host}\n{request_id}\n{consumer}\n{}",
+        digest.unwrap_or("")
+    );
+    let tag1 = ring::hmac::sign(&key, v1.as_bytes());
+    let tag2 = ring::hmac::sign(&key, v2.as_bytes());
+    format!(
+        "t={t},n={nonce},v1={},v2={}",
+        hex::encode(tag1.as_ref()),
+        hex::encode(tag2.as_ref())
+    )
 }
 
 fn now() -> i64 {
@@ -106,7 +122,8 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// As `sign_parts`, now.
+/// The header value for one request, now, with a fresh nonce, and the
+/// body's digest when the upstream signs bodies.
 pub fn sign_body(
     secret: &[u8],
     method: &str,
@@ -119,6 +136,7 @@ pub fn sign_body(
     sign_parts(
         secret,
         now(),
+        &nonce(),
         method,
         target,
         host,
@@ -128,7 +146,7 @@ pub fn sign_body(
     )
 }
 
-/// As `sign_at`, now.
+/// As `sign_body`, for a request whose body is not signed.
 pub fn sign(
     secret: &[u8],
     method: &str,
@@ -137,7 +155,7 @@ pub fn sign(
     request_id: &str,
     consumer: &str,
 ) -> String {
-    sign_at(secret, now(), method, target, host, request_id, consumer)
+    sign_body(secret, method, target, host, request_id, consumer, None)
 }
 
 #[cfg(test)]
@@ -175,14 +193,16 @@ mod tests {
     }
 
     #[test]
-    fn signs_the_body_digest_as_v2() {
+    fn v2_covers_the_nonce_and_the_body_digest() {
         let d = content_digest(b"hello");
         assert_eq!(d, "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:");
-        // Checked with: printf 'v2\n1800000000\nPOST\n/pay\napi.example.com\nreq-1\nalice\n<digest>' |
+        let n = "00112233445566778899aabbccddeeff";
+        // Checked with: printf 'v2\n1800000000\n<n>\nPOST\n/pay\napi.example.com\nreq-1\nalice\n<digest>' |
         //   openssl dgst -sha256 -hmac 0123456789abcdef0123456789abcdef
         let v = sign_parts(
             b"0123456789abcdef0123456789abcdef",
             1_800_000_000,
+            n,
             "POST",
             "/pay",
             "api.example.com",
@@ -192,9 +212,31 @@ mod tests {
         );
         assert_eq!(
             v,
-            "t=1800000000,v1=350a288cf99adef793f7a6d77a549ee40fb88f7d020096121fb8124b1bb7b58c,\
-             v2=1e6bb9550dff7a4bf8112d123473c94b626864a60ea5e40ae0a34ba72c0459c5"
+            "t=1800000000,n=00112233445566778899aabbccddeeff,\
+             v1=350a288cf99adef793f7a6d77a549ee40fb88f7d020096121fb8124b1bb7b58c,\
+             v2=25f4477f1c8c5f87399ec4c33293f0f654d327d4ae48ce9cdd6af8027d87d5e9"
         );
+        // No body digest: the last line is empty. v1 is the same as before.
+        let v = sign_parts(
+            b"0123456789abcdef0123456789abcdef",
+            1_800_000_000,
+            n,
+            "GET",
+            "/v1/orders?x=1",
+            "api.example.com",
+            "req-1",
+            "alice",
+            None,
+        );
+        assert_eq!(
+            v,
+            "t=1800000000,n=00112233445566778899aabbccddeeff,\
+             v1=b95766db7af33b10c61f20c4c5d0b1f82a195fc66e2670b5f8d4ce0ee628ee95,\
+             v2=76165b475e55d1c276cf14d29c7b1ea7a7655018d5018fd4aa9f725cc7075b41"
+        );
+        // Nonces don't repeat.
+        assert_ne!(nonce(), nonce());
+        assert_eq!(nonce().len(), 32);
     }
 
     #[test]

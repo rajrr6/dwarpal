@@ -747,10 +747,19 @@ pub struct PluginConfig {
     /// Memory allowed per call, in MiB.
     #[serde(default = "default_plugin_memory")]
     pub max_memory_mb: u32,
+    /// Longest wait for one call, in milliseconds. Calls run on a thread
+    /// of their own, not the one serving connections, so a slow plugin
+    /// holds only its own request; past this the call counts as failed.
+    #[serde(default = "default_plugin_timeout")]
+    pub timeout_ms: u64,
 }
 
 fn default_plugin_fuel() -> u64 {
     10_000_000
+}
+
+fn default_plugin_timeout() -> u64 {
+    1_000
 }
 
 fn default_plugin_memory() -> u32 {
@@ -1524,6 +1533,12 @@ impl Config {
             if p.fuel == 0 || p.fuel > 1_000_000_000 {
                 return err(format!(
                     "plugin '{}' fuel must be between 1 and 1000000000",
+                    p.name
+                ));
+            }
+            if p.timeout_ms == 0 || p.timeout_ms > 10_000 {
+                return err(format!(
+                    "plugin '{}' timeout_ms must be between 1 and 10000",
                     p.name
                 ));
             }
