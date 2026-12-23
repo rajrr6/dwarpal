@@ -45,6 +45,7 @@ use crate::config::PluginConfig;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use wasmi::{Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
@@ -171,12 +172,31 @@ struct Plugin {
     module: Module,
     has_request: bool,
     has_response: bool,
+    calls: AtomicU64,
+    failures: AtomicU64,
+}
+
+/// What the dashboard shows of one plugin, counted since the config loaded.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PluginInfo {
+    pub name: String,
+    /// Routes it runs on; empty means every route.
+    pub routes: Vec<String>,
+    pub on_request: bool,
+    pub on_response: bool,
+    pub fail_open: bool,
+    pub fuel: u64,
+    pub timeout_ms: u64,
+    pub calls: u64,
+    pub failures: u64,
 }
 
 /// The plugins of one config, compiled.
 pub struct Plugins {
     engine: Engine,
     plugins: Vec<Plugin>,
+    /// Calls that ran past their time, which no one plugin is blamed for.
+    timeouts: AtomicU64,
 }
 
 impl std::fmt::Debug for Plugins {
@@ -275,6 +295,7 @@ impl Plugins {
         Plugins {
             engine: Engine::default(),
             plugins: Vec::new(),
+            timeouts: AtomicU64::new(0),
         }
     }
 
@@ -330,9 +351,15 @@ impl Plugins {
                 module,
                 has_request,
                 has_response,
+                calls: AtomicU64::new(0),
+                failures: AtomicU64::new(0),
             });
         }
-        Ok(Plugins { engine, plugins })
+        Ok(Plugins {
+            engine,
+            plugins,
+            timeouts: AtomicU64::new(0),
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -396,6 +423,26 @@ impl Plugins {
         Ok(Some(out))
     }
 
+    /// Each plugin with its counts, and the calls that ran past their time.
+    pub fn summary(&self) -> (Vec<PluginInfo>, u64) {
+        let list = self
+            .plugins
+            .iter()
+            .map(|p| PluginInfo {
+                name: p.name.clone(),
+                routes: p.routes.clone(),
+                on_request: p.has_request,
+                on_response: p.has_response,
+                fail_open: p.fail_open,
+                fuel: p.fuel,
+                timeout_ms: p.timeout.as_millis() as u64,
+                calls: p.calls.load(Ordering::Relaxed),
+                failures: p.failures.load(Ordering::Relaxed),
+            })
+            .collect();
+        (list, self.timeouts.load(Ordering::Relaxed))
+    }
+
     /// The plugins with this hook on this route: the longest a call may
     /// take (their timeouts added), and whether all of them fail open.
     fn budget(&self, route: &str, request: bool) -> (Duration, bool) {
@@ -429,6 +476,7 @@ impl Plugins {
                     "stopped"
                 };
                 eprintln!("dwarpal: plugins on route '{route}' {why} on a request");
+                self.timeouts.fetch_add(1, Ordering::Relaxed);
                 if open {
                     RequestAction::default()
                 } else {
@@ -456,6 +504,7 @@ impl Plugins {
                     "stopped"
                 };
                 eprintln!("dwarpal: plugins on route '{route}' {why} on a response");
+                self.timeouts.fetch_add(1, Ordering::Relaxed);
                 ResponseAction {
                     fail: !open,
                     ..ResponseAction::default()
@@ -493,12 +542,14 @@ impl Plugins {
                 "client_ip": view.client_ip,
             })
             .to_string();
+            p.calls.fetch_add(1, Ordering::Relaxed);
             let result = self
                 .call(p, "dwarpal_on_request", input.as_bytes())
                 .and_then(|out| parse_request_action(out.as_deref()));
             let step = match result {
                 Ok(step) => step,
                 Err(e) => {
+                    p.failures.fetch_add(1, Ordering::Relaxed);
                     eprintln!("dwarpal: plugin '{}' failed on a request: {e}", p.name);
                     if p.fail_open {
                         continue;
@@ -557,12 +608,14 @@ impl Plugins {
                 "headers": headers,
             })
             .to_string();
+            p.calls.fetch_add(1, Ordering::Relaxed);
             let result = self
                 .call(p, "dwarpal_on_response", input.as_bytes())
                 .and_then(|out| parse_response_action(out.as_deref()));
             let (set, remove) = match result {
                 Ok(step) => step,
                 Err(e) => {
+                    p.failures.fetch_add(1, Ordering::Relaxed);
                     eprintln!("dwarpal: plugin '{}' failed on a response: {e}", p.name);
                     if p.fail_open {
                         continue;

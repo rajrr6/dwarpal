@@ -181,7 +181,10 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     // and for any listener that shares it.
     let server_certs = match &tls {
         Some(t) => match dwarpal::certs::resolver_for(t) {
-            Ok(c) => Some(c),
+            Ok(c) => {
+                dwarpal::certs::register("proxy", &c);
+                Some(c)
+            }
             Err(e) => {
                 eprintln!("dwarpal: cannot load the HTTPS certificate: {e}");
                 return ExitCode::from(1);
@@ -193,8 +196,10 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         let certs = if t.server_certificate {
             Arc::clone(server_certs.as_ref().expect("validated"))
         } else {
-            dwarpal::certs::from_files(&t.cert_file, &t.key_file)
-                .map_err(|e| format!("cannot load the {section} certificate: {e}"))?
+            let c = dwarpal::certs::from_files(&t.cert_file, &t.key_file)
+                .map_err(|e| format!("cannot load the {section} certificate: {e}"))?;
+            dwarpal::certs::register(section, &c);
+            c
         };
         Ok(tls_settings(certs))
     };

@@ -629,6 +629,23 @@ impl Llm {
             .unwrap_or_default()
     }
 
+    /// Every route and consumer with use counted, sorted by route then
+    /// consumer. The consumer is empty for open-route traffic.
+    pub fn all_usage(&self) -> Vec<(String, String, TokenUsage)> {
+        let mut out: Vec<(String, String, TokenUsage)> = self
+            .state
+            .usage
+            .iter()
+            .map(|e| {
+                let (route, consumer) = e.key().clone();
+                let u = e.value().lock().unwrap_or_else(|p| p.into_inner()).clone();
+                (route, consumer, u)
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        out
+    }
+
     /// Tokens one consumer used, over all routes.
     pub fn consumer_tokens(&self, consumer: &str) -> u64 {
         self.state
