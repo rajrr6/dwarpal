@@ -288,6 +288,27 @@ another upstream by model, and hand back the provider's key header.
   `response_body_filter` feeds the counter and `logging` finishes it.
 - Routes without LLM limits take none of these steps.
 
+`Llm::check` takes the providers that serve the request's model in config
+order and picks the first whose key variable is set and whose upstream has a
+healthy target (the engine passes that test in), so a provider that is down
+falls back to the next before anything is sent. A provider that fails after
+the request reached it is not retried on another: the body may have been
+charged there.
+
+Before reading a body the engine takes room for it from
+`max_buffered_bytes`, counted as `max_body_bytes` per request whatever the
+body's size, and gives it back when the request ends; with no room left the
+answer is 503 with `Retry-After: 1`. So many slow clients sending large
+bodies at once can't take the gateway's memory.
+
+With `redact` or `redact_patterns`, `src/redact.rs` runs over the body
+before anything else reads it: over JSON string values, or the whole text
+for a body that isn't JSON. When something changed, the engine sends the
+redacted body (the core engine writes it after the head; Pingora swaps it in
+`request_body_filter`) with its own length. Patterns are compiled once per
+config with a size limit, and the regex engine runs in linear time, so a
+pattern can't stall a worker.
+
 ### Plugins
 
 `src/plugins.rs` runs WebAssembly plugins (wasmi, no imports, a fresh

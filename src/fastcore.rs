@@ -1523,25 +1523,30 @@ fn prepare<'r>(
         .upstream(&route.upstream)
         .filter(|u| u.tls)
         .map(|u| u.sni.as_str());
-    let Some(target_addr) = rt
-        .balancers
-        .get(&route.upstream)
-        .and_then(|lb| lb.select(b"", 256))
-        .and_then(|backend| backend.addr.as_inet().copied())
-    else {
-        return Plan::Answer(Answer::Error {
-            status: 503,
-            error: "no_healthy_upstream",
-            message: "no healthy upstream target",
-            extra: Vec::new(),
-            reuse: false,
-        });
-    };
-    log.target = Some(target_addr);
-
     // An LLM route's answer is read for its token counts, so it must come
     // back unencoded.
     let llm = rt.llm.as_ref().is_some_and(|l| l.applies_to(&route.name));
+    let picked = rt
+        .balancers
+        .get(&route.upstream)
+        .and_then(|lb| lb.select(b"", 256))
+        .and_then(|backend| backend.addr.as_inet().copied());
+    let target_addr = match picked {
+        Some(a) => a,
+        // An LLM route may send the request to another provider's upstream:
+        // the LLM check picks the target then.
+        None if llm => NO_TARGET,
+        None => {
+            return Plan::Answer(Answer::Error {
+                status: 503,
+                error: "no_healthy_upstream",
+                message: "no healthy upstream target",
+                extra: Vec::new(),
+                reuse: false,
+            });
+        }
+    };
+    log.target = (target_addr != NO_TARGET).then_some(target_addr);
 
     // Build the upstream request head. An HTTP/1.0 client's request goes
     // out as HTTP/1.0 too, so the upstream never answers it chunked.
@@ -2043,6 +2048,18 @@ fn next_target(
 // it, send it to another upstream by model, and add the provider's key. The
 // answer's body is then watched for the token counts the provider reports.
 
+/// The target of an LLM request whose route's own upstream had no healthy
+/// one: the LLM check picks it.
+const NO_TARGET: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
+
+/// Whether an upstream has a healthy target now.
+pub(crate) fn upstream_available(rt: &Runtime, name: &str) -> bool {
+    rt.balancers
+        .get(name)
+        .is_some_and(|lb| lb.select_with(b"", 256, |_, healthy| healthy).is_some())
+}
+
 /// Reads a request body whole. `None` when it is larger than `max`.
 async fn read_whole<R: AsyncRead + Unpin>(
     framing: Framing,
@@ -2095,6 +2112,8 @@ async fn read_whole<R: AsyncRead + Unpin>(
 struct LlmGuard<'r> {
     llm: &'r crate::llm::Llm,
     ticket: Option<crate::llm::Ticket>,
+    /// The room this request's body holds, given back at the end.
+    _permit: crate::llm::BodyPermit,
 }
 
 impl LlmGuard<'_> {
@@ -2156,6 +2175,15 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
 ) -> Result<LlmGuard<'r>, Answer> {
     let llm = rt.llm.as_ref().expect("an LLM route needs [llm]");
     let route = &rt.cfg.routes[log.route.expect("an LLM route was matched")];
+    let Some(permit) = llm.reserve_body() else {
+        return Err(Answer::Refused {
+            status: 503,
+            error: "busy",
+            message: "too many large requests are in progress; try again shortly".into(),
+            extra: vec![("retry-after", "1".into())],
+            reuse: false,
+        });
+    };
     let body = match read_whole(f.framing, src, &mut c.buf, llm.max_body_bytes()).await {
         Ok(Some(b)) => b,
         Ok(None) => {
@@ -2186,6 +2214,7 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
         .map(|(n, v)| (n.as_str(), v.as_str()))
         .collect();
     let who = llm_consumer(log);
+    let available = |name: &str| upstream_available(rt, name);
     let decision = llm.check(&crate::llm::LlmRequest {
         route: &route.name,
         consumer: who.as_deref(),
@@ -2194,8 +2223,9 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
         path,
         headers: &refs,
         body: &body,
+        available: &available,
     });
-    let (upstream, set_headers, ticket) = match decision {
+    let (upstream, set_headers, body, ticket) = match decision {
         crate::llm::Decision::Refuse {
             status,
             error,
@@ -2216,21 +2246,22 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
         crate::llm::Decision::Allow {
             upstream,
             set_headers,
+            body: redacted,
             ticket,
-        } => (upstream, set_headers, ticket),
+        } => (upstream, set_headers, redacted.unwrap_or(body), ticket),
     };
     let guard = LlmGuard {
         llm,
         ticket: Some(ticket),
+        _permit: permit,
     };
 
     // Another upstream for this model: its target, its TLS name as the
     // host it is asked for, and its signing secret.
     let mut sign_with = route.upstream.as_str();
     let mut new_host: Option<&str> = None;
-    if let Some(name) = upstream.as_deref()
-        && name != route.upstream
-    {
+    let name = upstream.as_deref().unwrap_or(&route.upstream);
+    if name != route.upstream || f.target == NO_TARGET {
         let Some(u) = rt.cfg.upstream(name) else {
             return Err(Answer::bad_upstream());
         };

@@ -618,12 +618,21 @@ pub struct LlmConfig {
     /// answers 413. Default 1 MiB.
     #[serde(default = "default_llm_body")]
     pub max_body_bytes: usize,
+    /// Most memory all LLM requests in progress may hold for their bodies
+    /// together, counted as `max_body_bytes` each. Past it a request gets
+    /// 503 until others finish. Default 256 MiB.
+    #[serde(default = "default_llm_buffered")]
+    pub max_buffered_bytes: usize,
     #[serde(default, rename = "route", skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<LlmRouteConfig>,
 }
 
 fn default_llm_body() -> usize {
     1024 * 1024
+}
+
+fn default_llm_buffered() -> usize {
+    256 * 1024 * 1024
 }
 
 /// LLM limits for one route.
@@ -638,9 +647,18 @@ pub struct LlmRouteConfig {
     /// Refuse a request that asks for more output tokens than this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens_per_request: Option<u64>,
-    /// Where to send each model. Empty: the route's own upstream.
+    /// Where to send each model. Empty: the route's own upstream. When
+    /// several providers serve a model, the first one that is set up and has
+    /// a healthy target gets the request.
     #[serde(default, rename = "provider", skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<LlmProviderConfig>,
+    /// Personal data taken out of request bodies before they go to the
+    /// provider: any of `email`, `card`, `phone`, `ipv4`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redact: Vec<String>,
+    /// Regular expressions of the route's own to redact, as `[redacted]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redact_patterns: Vec<String>,
 }
 
 /// One LLM provider: which models go to it and how to sign in.
@@ -1541,6 +1559,9 @@ impl Config {
         if l.max_body_bytes == 0 || l.max_body_bytes > 64 * 1024 * 1024 {
             return err("llm.max_body_bytes must be between 1 and 67108864 (64 MiB)");
         }
+        if l.max_buffered_bytes < l.max_body_bytes {
+            return err("llm.max_buffered_bytes must be at least llm.max_body_bytes");
+        }
         let mut seen = HashSet::new();
         for r in &l.routes {
             if !route_names.contains(r.route.as_str()) {
@@ -1560,6 +1581,9 @@ impl Config {
                     "llm route '{}' max_tokens_per_request must be at least 1",
                     r.route
                 ));
+            }
+            if let Err(e) = crate::redact::Redactor::new(&r.redact, &r.redact_patterns) {
+                return err(format!("llm route '{}': {e}", r.route));
             }
             for p in &r.providers {
                 if self.upstream(&p.upstream).is_none() {

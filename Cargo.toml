@@ -28,6 +28,7 @@ h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1"
 httparse = "1.10.1"
+regex = "1.13.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 x509-parser = "0.16.0"
 log = "0.4.35"
