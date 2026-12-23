@@ -26,6 +26,7 @@ pub mod plugins;
 pub mod portal;
 pub mod proxy;
 pub mod ratelimit;
+pub mod redact;
 pub mod router;
 pub mod runtime;
 pub mod sharedlimit;

@@ -702,6 +702,7 @@ dependencies = [
  "pingora",
  "quinn",
  "rcgen",
+ "regex",
  "ring",
  "rustls",
  "rustls-native-certs 0.7.3",

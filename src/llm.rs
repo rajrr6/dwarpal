@@ -28,6 +28,7 @@ use crate::config::{LlmConfig, LlmProviderConfig, LlmRouteConfig};
 use dashmap::DashMap;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -50,6 +51,9 @@ pub struct LlmRequest<'a> {
     pub path: &'a str,
     pub headers: &'a [(&'a str, &'a str)],
     pub body: &'a [u8],
+    /// Whether an `[[upstream]]` has a healthy target now. A provider whose
+    /// upstream has none is skipped for the next one that serves the model.
+    pub available: &'a dyn Fn(&str) -> bool,
 }
 
 /// What [`Llm::check`] decided.
@@ -62,6 +66,9 @@ pub enum Decision {
         /// Headers to set on the upstream request, such as the provider's
         /// key. They replace any the client sent.
         set_headers: Vec<(String, String)>,
+        /// The body to send instead of the client's, when the route
+        /// redacts and something was redacted.
+        body: Option<Vec<u8>>,
         ticket: Ticket,
     },
     Refuse {
@@ -165,6 +172,22 @@ struct Bucket {
 struct State {
     buckets: DashMap<String, Mutex<Bucket>>,
     usage: DashMap<(String, String), Mutex<TokenUsage>>,
+    /// Bytes held for LLM request bodies now, counted as `max_body_bytes`
+    /// per request.
+    buffered: AtomicUsize,
+}
+
+/// Room for one request body, given back when dropped.
+#[derive(Debug)]
+pub struct BodyPermit {
+    state: Arc<State>,
+    bytes: usize,
+}
+
+impl Drop for BodyPermit {
+    fn drop(&mut self) {
+        self.state.buffered.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 struct Provider {
@@ -180,12 +203,14 @@ struct Route {
     tokens_per_minute: u64,
     max_tokens_per_request: Option<u64>,
     providers: Vec<Provider>,
+    redactor: Option<crate::redact::Redactor>,
 }
 
 /// The LLM limits for one config. Rebuilt on reload with
 /// [`Llm::rebuild`], keeping buckets and counts.
 pub struct Llm {
     max_body_bytes: usize,
+    max_buffered_bytes: usize,
     routes: HashMap<String, Route>,
     state: Arc<State>,
 }
@@ -238,6 +263,10 @@ fn route(r: &LlmRouteConfig, env: &dyn Fn(&str) -> Option<String>) -> Route {
         tokens_per_minute: r.tokens_per_minute,
         max_tokens_per_request: r.max_tokens_per_request,
         providers: r.providers.iter().map(|p| provider(p, env)).collect(),
+        // The patterns were checked when the config loaded.
+        redactor: crate::redact::Redactor::new(&r.redact, &r.redact_patterns)
+            .ok()
+            .flatten(),
     }
 }
 
@@ -284,6 +313,7 @@ impl Llm {
     fn with_env(cfg: &LlmConfig, state: Arc<State>, env: &dyn Fn(&str) -> Option<String>) -> Llm {
         Llm {
             max_body_bytes: cfg.max_body_bytes,
+            max_buffered_bytes: cfg.max_buffered_bytes,
             routes: cfg
                 .routes
                 .iter()
@@ -304,16 +334,50 @@ impl Llm {
         self.max_body_bytes
     }
 
+    /// Room to read one request body, or `None` when the requests in
+    /// progress already hold `max_buffered_bytes`. Take it before reading,
+    /// and keep it until the request ends.
+    pub fn reserve_body(&self) -> Option<BodyPermit> {
+        let bytes = self.max_body_bytes;
+        let cap = self.max_buffered_bytes;
+        let mut held = self.state.buffered.load(Ordering::Relaxed);
+        loop {
+            if held + bytes > cap {
+                return None;
+            }
+            match self.state.buffered.compare_exchange_weak(
+                held,
+                held + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(now) => held = now,
+            }
+        }
+        Some(BodyPermit {
+            state: Arc::clone(&self.state),
+            bytes,
+        })
+    }
+
     /// Decides whether a request may go on, and where.
     pub fn check(&self, req: &LlmRequest<'_>) -> Decision {
         let Some(route) = self.routes.get(req.route) else {
             return Decision::Allow {
                 upstream: None,
                 set_headers: Vec::new(),
+                body: None,
                 ticket: self.ticket(req, String::new(), 0, 0),
             };
         };
-        let json: Option<Value> = serde_json::from_slice(req.body).ok();
+        let mut json: Option<Value> = serde_json::from_slice(req.body).ok();
+        // Personal data out before anything else reads the body, so it
+        // never reaches a provider.
+        let body = route
+            .redactor
+            .as_ref()
+            .and_then(|r| r.redact_body(req.body, json.as_mut()));
         let output = json.as_ref().and_then(asked_output);
         if let (Some(max), Some(asked)) = (route.max_tokens_per_request, output)
             && asked > max
@@ -335,29 +399,42 @@ impl Llm {
         let (upstream, set_headers) = if route.providers.is_empty() {
             (None, Vec::new())
         } else {
-            let chosen = route.providers.iter().find(|p| {
-                p.models.is_empty() || model.is_some_and(|m| p.models.iter().any(|g| glob(g, m)))
-            });
-            let Some(p) = chosen else {
+            // Every provider that serves the model, in config order; the
+            // first one that is set up and has a healthy target wins.
+            let mut serving = route
+                .providers
+                .iter()
+                .filter(|p| {
+                    p.models.is_empty()
+                        || model.is_some_and(|m| p.models.iter().any(|g| glob(g, m)))
+                })
+                .peekable();
+            if serving.peek().is_none() {
                 let message = match model {
                     Some(m) => format!("no provider on this route serves model '{m}'"),
                     None => "the request names no model, and this route needs one".into(),
                 };
                 return self.refuse(req, 400, "unknown_model", message, None);
-            };
-            if let Some(var) = &p.missing_key {
-                eprintln!(
-                    "dwarpal: llm provider '{}' key variable {var} is not set",
-                    p.upstream
-                );
+            }
+            let chosen = serving.find(|p| {
+                if let Some(var) = &p.missing_key {
+                    eprintln!(
+                        "dwarpal: llm provider '{}' key variable {var} is not set",
+                        p.upstream
+                    );
+                    return false;
+                }
+                (req.available)(&p.upstream)
+            });
+            let Some(p) = chosen else {
                 return self.refuse(
                     req,
                     503,
                     "provider_unavailable",
-                    "the provider for this model is not set up".into(),
+                    "no provider for this model is set up and reachable".into(),
                     None,
                 );
-            }
+            };
             (Some(p.upstream.clone()), p.header.iter().cloned().collect())
         };
 
@@ -387,6 +464,7 @@ impl Llm {
         Decision::Allow {
             upstream,
             set_headers,
+            body,
             ticket: self.ticket(req, bucket, estimate, estimate),
         }
     }
@@ -581,6 +659,18 @@ targets = ["127.0.0.1:3001"]
 name = "provider-b"
 targets = ["127.0.0.1:3002"]
 
+[[upstream]]
+name = "primary"
+targets = ["127.0.0.1:3003"]
+
+[[upstream]]
+name = "backup"
+targets = ["127.0.0.1:3004"]
+
+[[upstream]]
+name = "last"
+targets = ["127.0.0.1:3005"]
+
 [[route]]
 name = "chat"
 path_prefix = "/chat"
@@ -637,6 +727,7 @@ key_header = "x-api-key"
             path: "/chat/completions",
             headers: &[],
             body: body.as_bytes(),
+            available: &|_| true,
         }
     }
 
@@ -646,6 +737,7 @@ key_header = "x-api-key"
                 upstream,
                 set_headers,
                 ticket,
+                ..
             } => (upstream, set_headers, ticket),
             Decision::Refuse { message, .. } => panic!("refused: {message}"),
         }
@@ -722,6 +814,90 @@ key_header = "x-api-key"
             refusal(l.check(&req(r#"{"model":"gpt-5"}"#, Some("a")))),
             (503, "provider_unavailable", None)
         );
+    }
+
+    const FALLBACK: &str = r#"
+[llm]
+
+[[llm.route]]
+route = "chat"
+tokens_per_minute = 1000
+redact = ["email"]
+
+[[llm.route.provider]]
+upstream = "primary"
+models = ["gpt-*"]
+key_env = "OPENAI_KEY"
+
+[[llm.route.provider]]
+upstream = "backup"
+models = ["gpt-*"]
+key_env = "UNSET_KEY"
+
+[[llm.route.provider]]
+upstream = "last"
+models = ["gpt-*"]
+"#;
+
+    #[test]
+    fn falls_back_to_the_next_provider_that_can_serve() {
+        let l = llm(FALLBACK);
+        let body = r#"{"model":"gpt-5"}"#;
+        let (up, headers, _) = allow(l.check(&req(body, Some("a"))));
+        assert_eq!(up.as_deref(), Some("primary"));
+        assert_eq!(headers[0].1, "Bearer sk-openai");
+        // The primary has no healthy target; the backup has no key: the
+        // last one gets it, with no key of the others.
+        let down = |name: &str| name != "primary";
+        let r = LlmRequest {
+            available: &down,
+            ..req(body, Some("a"))
+        };
+        let (up, headers, _) = allow(l.check(&r));
+        assert_eq!(up.as_deref(), Some("last"));
+        assert!(headers.is_empty());
+        // None can: 503, and the model is still known.
+        let none = |_: &str| false;
+        let r = LlmRequest {
+            available: &none,
+            ..req(body, Some("a"))
+        };
+        assert_eq!(refusal(l.check(&r)), (503, "provider_unavailable", None));
+        assert_eq!(
+            refusal(l.check(&req(r#"{"model":"other"}"#, Some("a")))),
+            (400, "unknown_model", None)
+        );
+    }
+
+    #[test]
+    fn buffered_bodies_have_a_ceiling() {
+        let l = llm(&FALLBACK.replace(
+            "[llm]\n",
+            "[llm]\nmax_body_bytes = 100\nmax_buffered_bytes = 250\n",
+        ));
+        let a = l.reserve_body().unwrap();
+        let b = l.reserve_body().unwrap();
+        assert!(l.reserve_body().is_none());
+        drop(a);
+        let c = l.reserve_body().unwrap();
+        drop((b, c));
+        assert!(l.reserve_body().is_some());
+    }
+
+    #[test]
+    fn redacts_the_body_before_it_goes_out() {
+        let l = llm(FALLBACK);
+        let d = l.check(&req(
+            r#"{"model":"gpt-5","messages":[{"role":"user","content":"write to me@x.io"}]}"#,
+            Some("a"),
+        ));
+        let Decision::Allow { body: Some(b), .. } = d else {
+            panic!("no redacted body");
+        };
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["messages"][0]["content"], "write to [email]");
+        let d = l.check(&req(r#"{"model":"gpt-5","messages":[]}"#, Some("a")));
+        assert!(matches!(d, Decision::Allow { body: None, .. }));
     }
 
     #[test]

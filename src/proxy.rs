@@ -57,6 +57,11 @@ pub struct Ctx {
     /// The LLM request body's length: it goes upstream with a length,
     /// however the client framed it.
     llm_body_len: usize,
+    /// The redacted body, sent in place of the client's.
+    llm_body: Option<Bytes>,
+    /// The room this request's body holds, given back when the request
+    /// ends.
+    llm_permit: Option<crate::llm::BodyPermit>,
     /// What the request plugins changed, applied to the upstream request.
     plugin: Option<crate::plugins::RequestAction>,
     /// Targets that failed for this request, and how many more the
@@ -198,6 +203,19 @@ impl Gateway {
         ctx: &mut Ctx,
         llm: &crate::llm::Llm,
     ) -> Result<bool> {
+        let Some(permit) = llm.reserve_body() else {
+            return self
+                .respond_json(
+                    session,
+                    ctx,
+                    503,
+                    "busy",
+                    "too many large requests are in progress; try again shortly",
+                    &[("retry-after", "1".to_string())],
+                )
+                .await;
+        };
+        ctx.llm_permit = Some(permit);
         let max = llm.max_body_bytes().min(PINGORA_LLM_BODY);
         session.enable_retry_buffering();
         let mut body = Vec::new();
@@ -230,6 +248,8 @@ impl Gateway {
                 Some("api_key") | None => name.clone(),
                 Some(auth) => format!("{auth}:{name}"),
             });
+        let rt = Arc::clone(&ctx.rt);
+        let available = |name: &str| crate::fastcore::upstream_available(&rt, name);
         let decision = llm.check(&crate::llm::LlmRequest {
             route: &route_name,
             consumer: who.as_deref(),
@@ -238,6 +258,7 @@ impl Gateway {
             path: req.uri.path(),
             headers: &headers,
             body: &body,
+            available: &available,
         });
         match decision {
             crate::llm::Decision::Refuse {
@@ -255,12 +276,14 @@ impl Gateway {
             crate::llm::Decision::Allow {
                 upstream,
                 set_headers,
+                body: redacted,
                 ticket,
             } => {
                 ctx.llm = Some(ticket);
                 ctx.llm_upstream = upstream.filter(|u| *u != route_upstream);
                 ctx.llm_headers = set_headers;
-                ctx.llm_body_len = body.len();
+                ctx.llm_body_len = redacted.as_ref().map_or(body.len(), Vec::len);
+                ctx.llm_body = redacted.map(Bytes::from);
                 Ok(false)
             }
         }
@@ -288,6 +311,8 @@ impl ProxyHttp for Gateway {
             llm_upstream: None,
             llm_headers: Vec::new(),
             llm_body_len: 0,
+            llm_body: None,
+            llm_permit: None,
             plugin: None,
             tried: Vec::new(),
             retries_left: None,
@@ -695,6 +720,21 @@ impl ProxyHttp for Gateway {
             e.set_retry(true);
         }
         e
+    }
+
+    /// A redacted LLM body goes out in place of the client's, whole, at
+    /// the end of the request body (each try, if a target is retried).
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        if let Some(new) = &ctx.llm_body {
+            *body = end_of_stream.then(|| new.clone());
+        }
+        Ok(())
     }
 
     async fn upstream_request_filter(
