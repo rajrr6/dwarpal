@@ -59,6 +59,60 @@ pub struct Ctx {
     llm_body_len: usize,
     /// What the request plugins changed, applied to the upstream request.
     plugin: Option<crate::plugins::RequestAction>,
+    /// Targets that failed for this request, and how many more the
+    /// upstream lets it try (set when the first target is picked).
+    tried: Vec<SocketAddr>,
+    retries_left: Option<u8>,
+}
+
+impl Ctx {
+    /// The upstream this request goes to: the one an LLM check picked by
+    /// model, or the route's.
+    fn upstream_name(&self) -> Option<&str> {
+        self.llm_upstream
+            .as_deref()
+            .or_else(|| self.route().map(|r| r.upstream.as_str()))
+    }
+
+    /// Marks the current target failed and takes one retry, when the
+    /// upstream has another healthy target not tried yet.
+    fn take_retry(&mut self) -> bool {
+        if self.retries_left.unwrap_or(0) == 0 {
+            return false;
+        }
+        let Some(failed) = self.target else {
+            return false;
+        };
+        let rt = Arc::clone(&self.rt);
+        let Some(lb) = self.upstream_name().and_then(|n| rt.balancers.get(n)) else {
+            return false;
+        };
+        let tried = &self.tried;
+        let other = lb
+            .select_with(b"", 256, |b, healthy| {
+                healthy
+                    && b.addr
+                        .as_inet()
+                        .is_some_and(|a| *a != failed && !tried.contains(a))
+            })
+            .is_some();
+        if other {
+            self.tried.push(failed);
+            self.retries_left = self.retries_left.map(|n| n - 1);
+        }
+        other
+    }
+}
+
+/// GET, HEAD or OPTIONS with no body: safe to send to another target.
+fn safe_to_resend(req: &RequestHeader) -> bool {
+    let method_ok = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    let no_body = !req.headers.contains_key("transfer-encoding")
+        && req
+            .headers
+            .get("content-length")
+            .is_none_or(|v| v.as_bytes() == b"0");
+    method_ok && no_body
 }
 
 /// Largest request body an LLM route takes on this engine: Pingora replays
@@ -235,6 +289,8 @@ impl ProxyHttp for Gateway {
             llm_headers: Vec::new(),
             llm_body_len: 0,
             plugin: None,
+            tried: Vec::new(),
+            retries_left: None,
         }
     }
 
@@ -563,16 +619,68 @@ impl ProxyHttp for Gateway {
             .balancers
             .get(&upstream.name)
             .ok_or_else(|| Error::explain(InternalError, "upstream balancer missing"))?;
-        let backend = lb.select(b"", 256).ok_or_else(|| {
+        if ctx.retries_left.is_none() {
+            ctx.retries_left = Some(upstream.retries);
+        }
+        let backend = if ctx.tried.is_empty() {
+            lb.select(b"", 256)
+        } else {
+            let tried = &ctx.tried;
+            lb.select_with(b"", 256, |b, healthy| {
+                healthy && b.addr.as_inet().is_some_and(|a| !tried.contains(a))
+            })
+        };
+        let backend = backend.ok_or_else(|| {
             ctx.outcome = "no_healthy_upstream";
             Error::explain(HTTPStatus(503), "no healthy upstream target")
         })?;
         ctx.target = backend.addr.as_inet().copied();
-        Ok(Box::new(HttpPeer::new(
-            backend,
-            upstream.tls,
-            upstream.sni.clone(),
-        )))
+        let mut peer = HttpPeer::new(backend, upstream.tls, upstream.sni.clone());
+        peer.options.connection_timeout = Some(upstream.connect_timeout());
+        peer.options.total_connection_timeout = Some(upstream.connect_timeout());
+        peer.options.read_timeout = Some(upstream.read_timeout());
+        Ok(Box::new(peer))
+    }
+
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Ctx,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        // Nothing reached the target, so any request may go to another.
+        if ctx.take_retry() {
+            e.set_retry(true);
+        }
+        e
+    }
+
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut Session,
+        e: Box<Error>,
+        ctx: &mut Ctx,
+        client_reused: bool,
+    ) -> Box<Error> {
+        let mut e = e.more_context(format!("Peer: {peer}"));
+        if !session.req_header().method.is_idempotent() || session.as_ref().retry_buffer_truncated()
+        {
+            e.set_retry(false);
+        } else {
+            e.retry.decide_reuse(client_reused);
+        }
+        // A fresh connection that failed before any answer: another target,
+        // for requests safe to send twice.
+        if !e.retry()
+            && session.as_ref().response_written().is_none()
+            && safe_to_resend(session.req_header())
+            && ctx.take_retry()
+        {
+            e.set_retry(true);
+        }
+        e
     }
 
     async fn upstream_request_filter(
@@ -820,6 +928,11 @@ impl ProxyHttp for Gateway {
     async fn fail_to_proxy(&self, session: &mut Session, e: &Error, ctx: &mut Ctx) -> FailToProxy {
         let code = match e.etype() {
             HTTPStatus(code) => *code,
+            ReadTimedout | ConnectTimedout | WriteTimedout
+                if *e.esource() == ErrorSource::Upstream =>
+            {
+                504
+            }
             _ => match e.esource() {
                 ErrorSource::Upstream => 502,
                 ErrorSource::Downstream => match e.etype() {
@@ -839,6 +952,10 @@ impl ProxyHttp for Gateway {
                 500 if ctx.outcome == "plugin_failed" => {
                     ("plugin_failed", "a gateway plugin failed")
                 }
+                504 => (
+                    "upstream_error",
+                    "the upstream service did not answer in time",
+                ),
                 400 => ("bad_request", "the request could not be read"),
                 500 => ("internal_error", "the gateway failed to handle the request"),
                 _ => ("upstream_error", "the upstream service failed to answer"),

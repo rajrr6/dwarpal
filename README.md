@@ -361,6 +361,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `sign_secret_file` | sign every request to this upstream with the secret in this file (32 bytes or more) |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | TCP check interval, `0` turns it off (default `5`) |
+| | `connect_timeout_ms`, `read_timeout_secs` | longest wait to connect to a target (default `5000`), and for the response head and between reads of the body (default `60`); a timeout answers `504` |
+| | `retries` | other targets to try when one fails (default `1`, at most `5`): always when a target can't be connected to, and for GET, HEAD and OPTIONS with no body when a target fails before answering |
 | `[[route]]` | `name`, `path_prefix`, `upstream` | what to match and where it goes |
 | | `host`, `methods` | optional extra match rules |
 | | `strip_prefix` | remove `path_prefix` before forwarding |

@@ -19,7 +19,7 @@
 //! over HTTP/1.1.
 
 use crate::access_log::{self, AccessLog};
-use crate::config::AuthMode;
+use crate::config::{AuthMode, UpstreamConfig};
 use crate::otel;
 use crate::ratelimit::Decision;
 use crate::router::{self, RouteMatch};
@@ -51,8 +51,17 @@ const POOL_PER_TARGET: usize = 256;
 /// their head.
 const COALESCE: u64 = 64 * 1024;
 const CLIENT_IDLE: Duration = Duration::from_secs(60);
+/// Connect and read timeouts for an upstream the config doesn't name, as
+/// its defaults are.
 const UPSTREAM_CONNECT: Duration = Duration::from_secs(5);
 const UPSTREAM_READ: Duration = Duration::from_secs(60);
+
+/// The connect and read timeouts of an upstream.
+fn up_times(up: Option<&UpstreamConfig>) -> (Duration, Duration) {
+    up.map_or((UPSTREAM_CONNECT, UPSTREAM_READ), |u| {
+        (u.connect_timeout(), u.read_timeout())
+    })
+}
 
 /// What one worker owns: idle upstream connections, by target. Plain and
 /// TLS connections are kept apart, and TLS ones by server name too.
@@ -1638,6 +1647,8 @@ fn prepare<'r>(
         rate,
         target: target_addr,
         sni,
+        up: rt.cfg.upstream(&route.upstream),
+        idempotent: matches!(method, b"GET" | b"HEAD" | b"OPTIONS"),
         upgrade_to,
         keepalive,
         framing,
@@ -1821,6 +1832,11 @@ struct Forward<'r> {
     rate: Option<Decision>,
     target: SocketAddr,
     sni: Option<&'r str>,
+    /// The upstream's settings: timeouts, and how many other targets to try.
+    up: Option<&'r UpstreamConfig>,
+    /// GET, HEAD or OPTIONS: safe to send to another target if one fails
+    /// before answering.
+    idempotent: bool,
     upgrade_to: Option<(usize, usize)>,
     keepalive: bool,
     framing: Framing,
@@ -1918,39 +1934,94 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
 
 /// Sends one request upstream: a pooled connection first, a fresh one if a
 /// pooled one fails before any response byte arrives. Only requests sent
-/// whole are retried. Returns the connection and the response head, which
-/// is in `ubuf`.
+/// whole are retried. When a target can't be connected to, or an idempotent
+/// request fails before any answer, another target of the same upstream is
+/// tried, up to the upstream's `retries`. Returns the connection, the
+/// response head, which is in `ubuf`, and the target that answered.
 #[allow(clippy::too_many_arguments)]
 async fn exchange<R: AsyncRead + Unpin>(
     worker: &Worker,
-    target: SocketAddr,
+    rt: &Runtime,
+    up: Option<&UpstreamConfig>,
+    idempotent: bool,
+    mut target: SocketAddr,
     sni: Option<&str>,
     head: &[u8],
     body: Framing,
     src: &mut R,
     buf: &mut BytesMut,
     ubuf: &mut BytesMut,
-) -> io::Result<(Up, RespHead)> {
-    let mut attempt = 0;
+) -> io::Result<(Up, RespHead, SocketAddr)> {
+    let (connect_in, read_in) = up_times(up);
+    let mut retries = up.map_or(0, |u| u.retries);
+    let mut tried: Vec<SocketAddr> = Vec::new();
+    let mut stale = 0;
     loop {
-        attempt += 1;
         let (mut conn, pooled) = match worker.take(target, sni) {
             Some(s) => (s, true),
-            None => (connect(target, sni).await?, false),
+            None => match connect(target, sni, connect_in).await {
+                Ok(c) => (c, false),
+                Err(e) => match next_target(rt, up, &mut tried, target, &mut retries) {
+                    Some(next) => {
+                        target = next;
+                        continue;
+                    }
+                    None => return Err(e),
+                },
+            },
         };
         ubuf.clear();
         let sent = async {
             conn.write_all(head).await?;
             copy_body(body, src, buf, &mut conn, CLIENT_IDLE, false, true, None).await?;
-            read_response_head(&mut conn, ubuf).await
+            read_response_head(&mut conn, ubuf, read_in).await
         }
         .await;
         match sent {
-            Ok(r) => return Ok((conn, r)),
-            Err(_) if pooled && attempt < 3 && body == Framing::None && ubuf.is_empty() => {}
-            Err(e) => return Err(e),
+            Ok(r) => return Ok((conn, r, target)),
+            Err(_) if pooled && stale < 2 && body == Framing::None && ubuf.is_empty() => {
+                stale += 1;
+            }
+            Err(e) => {
+                if idempotent
+                    && body == Framing::None
+                    && ubuf.is_empty()
+                    && let Some(next) = next_target(rt, up, &mut tried, target, &mut retries)
+                {
+                    target = next;
+                    continue;
+                }
+                return Err(e);
+            }
         }
     }
+}
+
+/// Another healthy target of the upstream, not tried yet for this request,
+/// while retries are left.
+fn next_target(
+    rt: &Runtime,
+    up: Option<&UpstreamConfig>,
+    tried: &mut Vec<SocketAddr>,
+    failed: SocketAddr,
+    retries: &mut u8,
+) -> Option<SocketAddr> {
+    if *retries == 0 {
+        return None;
+    }
+    let up = up?;
+    tried.push(failed);
+    let next = rt
+        .balancers
+        .get(&up.name)?
+        .select_with(b"", 256, |b, healthy| {
+            healthy && b.addr.as_inet().is_some_and(|a| !tried.contains(a))
+        })?
+        .addr
+        .as_inet()
+        .copied()?;
+    *retries -= 1;
+    Some(next)
 }
 
 // ---------------------------------------------------------------------------
@@ -2168,6 +2239,7 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
         };
         f.target = addr;
         f.sni = if u.tls { Some(u.sni.as_str()) } else { None };
+        f.up = Some(u);
         new_host = f.sni;
         sign_with = u.name.as_str();
         log.target = Some(addr);
@@ -2284,6 +2356,8 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         rate,
         target: target_addr,
         sni,
+        up,
+        idempotent,
         upgrade_to,
         mut keepalive,
         framing,
@@ -2301,8 +2375,11 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         f => f,
     };
 
-    let (mut upstream, resp) = match exchange(
+    let (mut upstream, resp, target_addr) = match exchange(
         worker,
+        rt,
+        up,
+        idempotent,
         target_addr,
         sni,
         &c.out,
@@ -2313,7 +2390,10 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     )
     .await
     {
-        Ok(x) => x,
+        Ok(x) => {
+            log.target = Some(x.2);
+            x
+        }
         Err(e) => {
             log.error = Some(e.to_string());
             answer_h1(client, log, &Answer::upstream_failure(&e)).await?;
@@ -2500,7 +2580,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         &mut upstream,
         &mut c.ubuf,
         client,
-        UPSTREAM_READ,
+        up_times(up).1,
         rechunk,
         false,
         if f_llm { Some(&mut feed) } else { None },
@@ -2863,6 +2943,7 @@ async fn mux_body<R: Responder>(
     ubuf: &mut BytesMut,
     out: &mut R,
     mut llm: Option<&mut LlmGuard<'_>>,
+    read_in: Duration,
 ) -> io::Result<()> {
     let mut feed = |d: &[u8]| {
         if let Some(g) = llm.as_mut() {
@@ -2881,7 +2962,7 @@ async fn mux_body<R: Responder>(
             if left == 0 {
                 break;
             }
-            read_more(upstream, ubuf, UPSTREAM_READ).await?;
+            read_more(upstream, ubuf, read_in).await?;
         },
         Framing::Chunked => {
             let mut c = Chunked::default();
@@ -2900,7 +2981,7 @@ async fn mux_body<R: Responder>(
                 if c.done() {
                     break;
                 }
-                read_more(upstream, ubuf, UPSTREAM_READ).await?;
+                read_more(upstream, ubuf, read_in).await?;
             }
         }
         Framing::UntilClose => loop {
@@ -2909,7 +2990,7 @@ async fn mux_body<R: Responder>(
                 out.data(ubuf.split().freeze()).await?;
             }
             ubuf.reserve(16 * 1024);
-            let n = timeout(UPSTREAM_READ, upstream.read_buf(ubuf))
+            let n = timeout(read_in, upstream.read_buf(ubuf))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read timed out"))??;
             if n == 0 {
@@ -3095,8 +3176,11 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             Err(a) => return answer_mux(&mut respond, log, &a).await,
         }
     }
-    let (mut upstream, resp) = match exchange(
+    let (mut upstream, resp, target) = match exchange(
         worker,
+        rt,
+        f.up,
+        f.idempotent,
         f.target,
         f.sni,
         &c.out,
@@ -3107,7 +3191,10 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
     )
     .await
     {
-        Ok(x) => x,
+        Ok(x) => {
+            log.target = Some(x.2);
+            x
+        }
         Err(e) => {
             log.error = Some(e.to_string());
             return answer_mux(&mut respond, log, &Answer::upstream_failure(&e)).await;
@@ -3215,6 +3302,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             &mut c.ubuf,
             &mut respond,
             llm_guard.as_mut(),
+            up_times(f.up).1,
         )
         .await
     {
@@ -3222,7 +3310,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
         return Err(e);
     }
     if up_keepalive && c.ubuf.is_empty() {
-        worker.give_back(f.target, f.sni, upstream);
+        worker.give_back(target, f.sni, upstream);
     }
     Ok(())
 }
@@ -3436,8 +3524,8 @@ async fn handle_h3(
     .await
 }
 
-async fn connect(addr: SocketAddr, sni: Option<&str>) -> io::Result<Up> {
-    let tcp = timeout(UPSTREAM_CONNECT, TcpStream::connect(addr))
+async fn connect(addr: SocketAddr, sni: Option<&str>, within: Duration) -> io::Result<Up> {
+    let tcp = timeout(within, TcpStream::connect(addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
     let _ = tcp.set_nodelay(true);
@@ -3447,7 +3535,7 @@ async fn connect(addr: SocketAddr, sni: Option<&str>) -> io::Result<Up> {
     let server_name = rustls::pki_types::ServerName::try_from(name.to_string())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let connector = tokio_rustls::TlsConnector::from(tls_config()?);
-    let tls = timeout(UPSTREAM_CONNECT, connector.connect(server_name, tcp))
+    let tls = timeout(within, connector.connect(server_name, tcp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
     Ok(Up::Tls(Box::new(tls)))
@@ -3470,6 +3558,7 @@ struct RespHead {
 async fn read_response_head<S: AsyncRead + Unpin>(
     conn: &mut S,
     ubuf: &mut BytesMut,
+    read_in: Duration,
 ) -> io::Result<RespHead> {
     loop {
         if !ubuf.is_empty() {
@@ -3507,7 +3596,7 @@ async fn read_response_head<S: AsyncRead + Unpin>(
                 }
             }
         }
-        read_more(conn, ubuf, UPSTREAM_READ).await?;
+        read_more(conn, ubuf, read_in).await?;
     }
 }
 

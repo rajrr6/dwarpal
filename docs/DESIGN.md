@@ -202,6 +202,21 @@ Prefixes match on whole path segments (`/users` matches `/users/1`, not
 `/usersx`). If a path matches but no route allows the method, the answer is
 405 rather than 404.
 
+### Upstream timeouts and retries
+
+Each upstream sets `connect_timeout_ms` (TCP and TLS together) and
+`read_timeout_secs` (the response head, and each read of the body after
+it). A timeout answers 504, any other upstream failure 502.
+
+`retries` is how many other targets of the same upstream a request may try.
+A target that can't be connected to is skipped for any request, since
+nothing reached it. A target that took the request and failed before any
+response byte is skipped only for GET, HEAD and OPTIONS with no body, so a
+POST is never sent twice. Each retry goes to a healthy target this request
+has not tried; with one target there is nothing to retry. Separately, a
+pooled connection the upstream had closed is replaced by a fresh one to the
+same target, as before.
+
 ### Auth
 
 Config holds `key_sha256`, never a plain key. On each request the presented
