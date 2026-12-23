@@ -377,6 +377,24 @@ pub struct UpstreamConfig {
     /// body, which are safe to send twice.
     #[serde(default = "default_retries")]
     pub retries: u8,
+    /// With a path, health checks are HTTP: a GET to it (over TLS when
+    /// `tls` is true) passes on any 2xx or 3xx answer. Without, they only
+    /// open a TCP connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check_path: Option<String>,
+    /// Host header of the HTTP check. Default: `sni`, or the first
+    /// target's host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check_host: Option<String>,
+    /// Longest wait for one check, in milliseconds.
+    #[serde(default = "default_check_timeout")]
+    pub health_check_timeout_ms: u64,
+    /// Checks in a row that must fail before a target is taken out, and
+    /// pass before it is put back.
+    #[serde(default = "default_check_count")]
+    pub health_check_failures: u8,
+    #[serde(default = "default_check_count")]
+    pub health_check_successes: u8,
 }
 
 /// Most addresses and blocks a route's allow and deny lists may hold
@@ -399,6 +417,17 @@ fn default_retries() -> u8 {
     1
 }
 
+fn default_check_timeout() -> u64 {
+    1_000
+}
+
+fn default_check_count() -> u8 {
+    1
+}
+
+/// Most checks in a row an upstream may ask for before a change.
+const MAX_CHECK_COUNT: u8 = 10;
+
 /// Longest connect timeout an upstream may set: one minute.
 const MAX_CONNECT_MS: u64 = 60_000;
 /// Longest read timeout an upstream may set: one hour.
@@ -413,6 +442,24 @@ impl UpstreamConfig {
 
     pub fn read_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.read_timeout_secs)
+    }
+
+    /// Host header of the HTTP health check.
+    pub fn health_check_host(&self) -> String {
+        if let Some(h) = &self.health_check_host {
+            return h.clone();
+        }
+        if !self.sni.is_empty() {
+            return self.sni.clone();
+        }
+        let t = self.targets.first().map(String::as_str).unwrap_or("");
+        match t.rsplit_once(':') {
+            Some((host, _)) => host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string(),
+            None => t.to_string(),
+        }
     }
 }
 
@@ -1111,6 +1158,40 @@ impl Config {
                     u.name
                 ));
             }
+            if let Some(p) = &u.health_check_path
+                && (!p.starts_with('/') || p.bytes().any(|b| b <= b' ' || b == 0x7f))
+            {
+                return err(format!(
+                    "upstream '{}' health_check_path must start with '/' and have no spaces",
+                    u.name
+                ));
+            }
+            if u.health_check_host
+                .as_deref()
+                .is_some_and(|h| h.is_empty() || http::HeaderValue::from_str(h).is_err())
+            {
+                return err(format!(
+                    "upstream '{}' health_check_host is not a valid host",
+                    u.name
+                ));
+            }
+            if u.health_check_timeout_ms == 0 || u.health_check_timeout_ms > MAX_CONNECT_MS {
+                return err(format!(
+                    "upstream '{}' health_check_timeout_ms must be 1 to {MAX_CONNECT_MS}",
+                    u.name
+                ));
+            }
+            for (n, what) in [
+                (u.health_check_failures, "health_check_failures"),
+                (u.health_check_successes, "health_check_successes"),
+            ] {
+                if n == 0 || n > MAX_CHECK_COUNT {
+                    return err(format!(
+                        "upstream '{}' {what} must be 1 to {MAX_CHECK_COUNT}",
+                        u.name
+                    ));
+                }
+            }
             if u.retries > MAX_RETRIES {
                 return err(format!(
                     "upstream '{}' retries must be at most {MAX_RETRIES}",
@@ -1643,6 +1724,38 @@ key_sha256 = "{HASH}"
         assert_eq!(cfg.upstreams[0].connect_timeout_ms, 5_000);
         assert_eq!(cfg.upstreams[0].read_timeout_secs, 60);
         assert_eq!(cfg.upstreams[0].retries, 1);
+        assert_eq!(cfg.upstreams[0].health_check_path, None);
+        assert_eq!(cfg.upstreams[0].health_check_host(), "127.0.0.1");
+    }
+
+    #[test]
+    fn http_health_check_settings_are_checked() {
+        let with = |line: &str| {
+            base().replace(
+                "targets = [\"127.0.0.1:3000\"]",
+                &format!("targets = [\"127.0.0.1:3000\"]\n{line}"),
+            )
+        };
+        let ok = Config::from_toml(&with(
+            "health_check_path = \"/healthz\"\nhealth_check_failures = 3\nhealth_check_host = \"svc.internal\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            ok.upstreams[0].health_check_path.as_deref(),
+            Some("/healthz")
+        );
+        assert_eq!(ok.upstreams[0].health_check_host(), "svc.internal");
+        for (line, word) in [
+            ("health_check_path = \"healthz\"", "health_check_path"),
+            ("health_check_path = \"/a b\"", "health_check_path"),
+            ("health_check_host = \"\"", "health_check_host"),
+            ("health_check_timeout_ms = 0", "health_check_timeout_ms"),
+            ("health_check_failures = 0", "health_check_failures"),
+            ("health_check_successes = 11", "health_check_successes"),
+        ] {
+            let e = Config::from_toml(&with(line)).unwrap_err();
+            assert!(e.0.contains(word), "{line}: {e}");
+        }
     }
 
     #[test]

@@ -362,7 +362,9 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
 | | `sign_secret_file` | sign every request to this upstream with the secret in this file (32 bytes or more) |
 | | `tls`, `sni` | connect to targets over TLS |
-| | `health_check_interval_secs` | TCP check interval, `0` turns it off (default `5`) |
+| | `health_check_interval_secs` | seconds between health checks, `0` turns them off (default `5`); a check opens a TCP connection unless `health_check_path` is set |
+| | `health_check_path`, `health_check_host` | make the check an HTTP GET to this path (over TLS with `tls`), passing on any 2xx or 3xx; the Host header defaults to `sni` or the first target's host |
+| | `health_check_timeout_ms`, `health_check_failures`, `health_check_successes` | longest wait for one check (default `1000`), and checks in a row that must fail to take a target out and pass to put it back (default `1` each, at most `10`) |
 | | `connect_timeout_ms`, `read_timeout_secs` | longest wait to connect to a target (default `5000`), and for the response head and between reads of the body (default `60`); a timeout answers `504` |
 | | `retries` | other targets to try when one fails (default `1`, at most `5`): always when a target can't be connected to, and for GET, HEAD and OPTIONS with no body when a target fails before answering |
 | `[[route]]` | `name`, `path_prefix`, `upstream` | what to match and where it goes |
@@ -460,6 +462,9 @@ is merged:
 | #32 consumer source header, LLM budgets by sign-in mode, security review | this build against main, HTTP, median of 5 (a first run of 3 read −4%, 0%, +2%) | −2% | +4% | +1% |
 | #33 full benchmark of main | not run: benchmark results and docs only | | | |
 | #35 upstream timeouts and retries | this build against main, HTTP, median of 5. Retries run only when a target fails | −1% | −1% | 0% |
+| #36 client address allow and deny lists | this build against main, HTTP, median of 5, on a route without lists | +3% | +4% | +3% |
+| #37 HTTP health checks | not run: health checks run in the background, off the request path | | | |
+| #39 rate limits shared through Redis | not run: the benchmark route has no rate limit; on limited routes each allowed request adds one to a counter | | | |
 
 ### Main at 7ff2099, every protocol (Dec 22)
 
