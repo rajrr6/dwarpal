@@ -32,3 +32,12 @@ code { font-family: ui-monospace, Menlo, Consolas, monospace; word-break:break-a
 .toast { position:fixed; bottom:16px; right:16px; background:var(--fg); color:var(--bg); padding:10px 14px; border-radius:8px; max-width:420px; }
 #login form { display:flex; gap:8px; max-width:420px; }
 dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; } dt { color:var(--muted); }
+.chart { margin:8px 0 20px; }
+.chart-head { display:flex; flex-wrap:wrap; gap:16px; align-items:baseline; }
+.chart-head h3 { margin:0; }
+.swatch { display:inline-block; width:12px; height:3px; border-radius:2px; margin:0 6px 3px 0; }
+.chart-plot { position:relative; }
+.chart-plot svg { display:block; background:var(--card); border:1px solid var(--line); border-radius:8px; }
+.chart-tip { position:absolute; pointer-events:none; background:var(--fg); color:var(--bg); padding:6px 8px; border-radius:6px; white-space:nowrap; z-index:2; }
+.controls { display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin-bottom:4px; }
+.controls select { width:auto; }
