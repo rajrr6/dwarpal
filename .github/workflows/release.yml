@@ -1,6 +1,7 @@
 name: Release
 
-# Runs when a version tag such as v0.1.0 is pushed. Builds Linux binaries
+# Runs when a version tag such as v0.1.0 is pushed, or made by publishing a
+# release on GitHub's site. Builds Linux binaries
 # for x86_64 and arm64, a multi-arch image and the Helm chart, publishes the
 # image and chart to the GitHub container registry, and makes a GitHub
 # release with docs/releases/<tag>.md as its notes.
@@ -182,6 +183,16 @@ jobs:
           path: out
           merge-multiple: true
       - run: ls -la out
-      - run: gh release create "$GITHUB_REF_NAME" --title "Dwarpal $GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md" out/*
+      # The tag may come from a release made on GitHub's site, which then
+      # already exists: give it the notes and the files.
+      - run: |
+          title="Dwarpal $GITHUB_REF_NAME"
+          notes="docs/releases/$GITHUB_REF_NAME.md"
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes-file "$notes"
+            gh release upload "$GITHUB_REF_NAME" out/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$title" --notes-file "$notes" out/*
+          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
