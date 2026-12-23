@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2976,4 +2976,90 @@ models = ["gpt-*"]
             .contains(&format!("content-length: {}", sent.len())),
         "{head}"
     );
+}
+
+/// A backend that answers every request with its `name` as the body, and
+/// `/healthz` with 200 or 503 as `healthy` says.
+fn start_named_backend(name: &'static str, healthy: Arc<AtomicBool>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let healthy = Arc::clone(&healthy);
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let status = if head.starts_with("GET /healthz ") && !healthy.load(Ordering::SeqCst)
+                {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{name}",
+                        name.len()
+                    )
+                    .as_bytes(),
+                );
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn http_health_checks_core() {
+    http_health_checks("core");
+}
+
+#[test]
+fn http_health_checks_pingora() {
+    http_health_checks("pingora");
+}
+
+fn http_health_checks(engine: &str) {
+    let backend = start_echo_backend();
+    let gw = start_gateway(engine, backend, free_port());
+    let a_ok = Arc::new(AtomicBool::new(false));
+    let a = start_named_backend("a", Arc::clone(&a_ok));
+    let b = start_named_backend("b", Arc::new(AtomicBool::new(true)));
+    // TCP checks would pass both; the HTTP check takes `a` out.
+    add_route(
+        &gw,
+        "checked",
+        &format!(
+            r#"{{"name":"checked","targets":["127.0.0.1:{a}","127.0.0.1:{b}"],"health_check_interval_secs":1,"health_check_path":"/healthz","retries":0}}"#
+        ),
+    );
+    let bodies = || {
+        (0..6)
+            .map(|_| request(gw.port, "GET", "/checked/x", &[]).unwrap().body)
+            .collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if bodies().iter().all(|b| b == "b") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "target a was never taken out");
+        thread::sleep(Duration::from_millis(300));
+    }
+    // Once its check passes, `a` is back.
+    a_ok.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if bodies().iter().any(|b| b == "a") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "target a never came back");
+        thread::sleep(Duration::from_millis(300));
+    }
 }

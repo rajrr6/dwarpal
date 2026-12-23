@@ -209,6 +209,16 @@ is the TCP peer, so behind a load balancer it is the balancer's; an IPv4
 address mapped into IPv6 counts as IPv4. Lists are parsed once per config,
 and a block with bits past its prefix (`10.0.0.1/8`) is refused as a typo.
 
+### Health checks
+
+Each upstream with `health_check_interval_secs` above 0 is checked in the
+background. The check opens a TCP connection, or, with `health_check_path`,
+sends `GET <path>` with the upstream's TLS settings and passes on 2xx or
+3xx. A target must fail `health_check_failures` checks in a row to be taken
+out and pass `health_check_successes` in a row to come back. A target out
+of service gets no requests and no retries; when every target is out the
+route answers 503. Both engines share the same checker.
+
 ### Upstream timeouts and retries
 
 Each upstream sets `connect_timeout_ms` (TCP and TLS together) and
