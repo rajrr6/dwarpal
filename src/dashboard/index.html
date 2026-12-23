@@ -6,6 +6,7 @@
 <title>Dwarpal admin</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
+<script src="/pages.js" defer></script>
 </head>
 <body>
 <header>
@@ -15,6 +16,9 @@
     <button data-tab="routes">Routes</button>
     <button data-tab="upstreams">Upstreams</button>
     <button data-tab="keys">API keys</button>
+    <button data-tab="portal">Portal</button>
+    <button data-tab="llm">LLM</button>
+    <button data-tab="plugins">Plugins</button>
     <button data-tab="settings">Settings</button>
     <button id="logout" class="link">Sign out</button>
   </nav>
@@ -107,9 +111,25 @@
     </div>
   </section>
 
+  <section id="portal" class="tab" hidden>
+    <h2>Portal invites</h2>
+    <div id="portal-body"></div>
+  </section>
+
+  <section id="llm" class="tab" hidden>
+    <h2>LLM routes</h2>
+    <div id="llm-body"></div>
+  </section>
+
+  <section id="plugins" class="tab" hidden>
+    <h2>Plugins</h2>
+    <div id="plugins-body"></div>
+  </section>
+
   <section id="settings" class="tab" hidden>
     <h2>Settings</h2>
     <dl id="status"></dl>
+    <div id="settings-more"></div>
     <p class="muted">Changes made here are saved to the config file. Edits to the file itself take effect when you reload.</p>
     <button id="reload">Reload config from file</button>
   </section>

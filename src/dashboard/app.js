@@ -110,6 +110,8 @@ function show(tab) {
   document.querySelectorAll(".tab").forEach((s) => (s.hidden = s.id !== tab));
   document.querySelectorAll("#tabs button[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   if (tab === "settings") loadStatus();
+  // Pages in pages.js load their own data when shown.
+  if (window.dwarpalPages && window.dwarpalPages[tab]) window.dwarpalPages[tab]();
 }
 document.querySelectorAll("#tabs button[data-tab]").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
 

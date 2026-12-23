@@ -30,6 +30,7 @@ use subtle::ConstantTimeEq;
 const INDEX_HTML: &str = include_str!("dashboard/index.html");
 const APP_JS: &str = include_str!("dashboard/app.js");
 const APP_CSS: &str = include_str!("dashboard/app.css");
+const PAGES_JS: &str = include_str!("dashboard/pages.js");
 
 /// Largest request body the admin API reads.
 const MAX_BODY: usize = 1024 * 1024;
@@ -240,6 +241,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
     let (content_type, body) = match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => ("text/html; charset=utf-8", INDEX_HTML),
         ("GET", "/app.js") => ("text/javascript; charset=utf-8", APP_JS),
+        ("GET", "/pages.js") => ("text/javascript; charset=utf-8", PAGES_JS),
         ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),
         _ => return None,
     };
@@ -771,6 +773,9 @@ key_env = "SURELY_NOT_SET_KEY"
         ))
         .unwrap();
         let a = AdminApp::new(Arc::new(Shared::new(Runtime::build(cfg).unwrap(), None)));
+        let page = a.handle(req("GET", "/pages.js", "", None, "1.1.1.1")).await;
+        assert_eq!(page.status, 200);
+        assert!(page.content_type.starts_with("text/javascript"));
         let r = a
             .handle(req("GET", "/api/config", "", Some(TOKEN), "1.1.1.1"))
             .await;
