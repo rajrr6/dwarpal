@@ -520,6 +520,7 @@ is merged:
 | #39 rate limits shared through Redis | not run: the benchmark route has no rate limit; on limited routes each allowed request adds one to a counter | | | |
 | #40 signed request bodies, lower plugin fuel cap | this build against main, HTTP, median of 5, second run after looking up the route's upstream once (the first read −4%, −2%, −6%). The benchmark route doesn't sign; its only new work is one flag check | 0% | −7% | +2% |
 | #41 plugins off the request threads, a nonce under the signature | this build against main, HTTP, median of 5, on a route without plugins or signing | +7% | −2% | +10% |
+| #42 dashboard for every feature; no false plugin timeouts | not run: the dashboard and admin API are off the request path, and the plugin fix only skips work on plugin routes | | | |
 
 ### Main at 7ff2099, every protocol (Dec 22)
 

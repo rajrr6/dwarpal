@@ -464,6 +464,10 @@ impl Plugins {
     /// unless every plugin on the route fails open.
     pub async fn on_request_away(self: Arc<Self>, req: OwnedRequest) -> RequestAction {
         let (within, open) = self.budget(&req.route, true);
+        if within.is_zero() {
+            // No plugin on this route has this hook.
+            return RequestAction::default();
+        }
         let route = req.route.clone();
         let me = Arc::clone(&self);
         let job = tokio::task::spawn_blocking(move || req.run(&me));
@@ -492,6 +496,10 @@ impl Plugins {
     /// As `on_response`, on a thread of the blocking pool.
     pub async fn on_response_away(self: Arc<Self>, resp: OwnedResponse) -> ResponseAction {
         let (within, open) = self.budget(&resp.route, false);
+        if within.is_zero() {
+            // No plugin on this route has this hook.
+            return ResponseAction::default();
+        }
         let route = resp.route.clone();
         let me = Arc::clone(&self);
         let job = tokio::task::spawn_blocking(move || resp.run(&me));
@@ -1002,6 +1010,30 @@ mod tests {
             ]
         );
         assert_eq!(r.remove_headers, ["server"]);
+    }
+
+    // Paused time makes a zero time limit run out at once, as it can on a
+    // busy gateway.
+    #[tokio::test(start_paused = true)]
+    async fn a_hook_no_plugin_has_is_not_a_timeout() {
+        // The example plugin has only a response hook.
+        let wat = include_str!("../examples/plugins/security-headers.wat");
+        let p = Arc::new(load(&[(cfg("example", &[], false), wat.into())]).unwrap());
+        for _ in 0..50 {
+            let a = Arc::clone(&p)
+                .on_request_away(OwnedRequest {
+                    method: "GET".into(),
+                    path: "/orders".into(),
+                    query: None,
+                    headers: vec![],
+                    route: "orders".into(),
+                    consumer: None,
+                    client_ip: "127.0.0.1".into(),
+                })
+                .await;
+            assert!(a.respond.is_none());
+        }
+        assert_eq!(p.summary().1, 0);
     }
 
     #[test]
