@@ -1,0 +1,48 @@
+name: Docs
+
+# Builds the docs site from the README and docs/ on every pull request, and
+# publishes it to GitHub Pages from main. Publishing needs Pages turned on
+# with "GitHub Actions" as the source (Settings, Pages).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: docs site builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook@0.4.52
+      - run: python3 site/build.py
+      - run: mdbook build site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/build/html
+
+  deploy:
+    name: publish to GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
