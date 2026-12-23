@@ -47,24 +47,27 @@ One gap is real wherever more than one way to sign in is used (item 1), and one 
 - **What:** a key variable containing a line break would have split the upstream request head on the core engine. Only someone who sets the gateway's environment can do this, which is why it scores low.
 - **Fix (in this change):** a key that is not a valid header value counts as missing, so the provider answers 503, as for an unset key. Unit test added.
 
-### 3. Signed requests cover the head, not the body (5/10, limit)
+### 3. Signed requests cover the head, not the body (5/10, fixed by opt-in in #40)
 
 - **Where:** `src/signing.rs`.
 - **What:** the signature covers the method, target, host, request id and consumer, and a timestamp. It does not cover the body. The request id is the client's own when it sends a valid one, so it is not a nonce.
 - **Impact:** someone who can see a signed request between the gateway and the upstream can replay it, with any body, until the upstream's time window closes.
 - **Suggested follow-up:** sign a body digest (`content-digest`, RFC 9530) when the body is read whole, as on LLM routes; generate the request id the signature covers instead of reusing the client's; and say in the README that upstreams should keep the window short and use TLS from the gateway.
+- **Since:** an upstream with `sign_body = true` gets every request body read whole (up to `sign_body_max_bytes`), sent with `content-digest`, and signed again as `v2` over the digest too. A copy of a signed request still replays as is within the time window, so an upstream that must refuse repeats should remember the `(t, v2)` pairs it has seen for the length of its window.
 
-### 4. Plugins run on the worker thread (4/10, hardening)
+### 4. Plugins run on the worker thread (4/10, hardened in #40)
 
 - **Where:** `Plugins::on_request` and `on_response` are called inline in `prepare` and `handle` (core) and in the Pingora filters.
 - **What:** the fuel limit stops a runaway plugin, but a plugin allowed `fuel = 10000000000` can hold one worker for seconds, and every connection on that worker waits.
 - **Suggested follow-up:** cap `fuel` lower (for example 1,000,000,000), or run plugin calls on a blocking pool with a time limit.
+- **Since:** `fuel` is capped at 1,000,000,000 per call.
 
-### 5. LLM request bodies are held in memory (3/10, hardening)
+### 5. LLM request bodies are held in memory (3/10, hardened in #38)
 
 - **Where:** `read_whole` (core) and `llm_check` (Pingora).
 - **What:** each request on an LLM route keeps its whole body, up to `max_body_bytes` (default 1 MiB, at most 64 MiB), in memory until the check is done. Many slow uploads at the maximum can use a lot of memory.
 - **Suggested follow-up:** keep the default, document the product of `max_body_bytes` and expected concurrency, and consider a gateway-wide cap on bytes buffered at once.
+- **Since:** `llm.max_buffered_bytes` (default 256 MiB) caps the room all LLM requests in progress hold, counted as `max_body_bytes` each; past it a request gets 503.
 
 ### 6. Smaller items (2/10 or less)
 
@@ -113,7 +116,5 @@ One gap is real wherever more than one way to sign in is used (item 1), and one 
 
 ## Suggested next steps
 
-1. Sign a body digest and a gateway-made request id (item 3).
-2. Cap plugin fuel lower or move calls off the worker thread (item 4).
-3. Add a gateway-wide cap on buffered LLM bytes (item 5).
-4. Re-run this review after each feature that adds a new way to sign in or a new listener.
+1. Done: body digests (item 3, opt-in), the lower fuel cap (item 4) and the cap on buffered LLM bytes (item 5). Still open: a gateway-made request id under the signature, and plugin calls off the worker thread.
+2. Re-run this review after each feature that adds a new way to sign in or a new listener.

@@ -3063,3 +3063,92 @@ fn http_health_checks(engine: &str) {
         thread::sleep(Duration::from_millis(300));
     }
 }
+
+#[test]
+fn signed_request_bodies_core() {
+    signed_request_bodies("core");
+}
+
+#[test]
+fn signed_request_bodies_pingora() {
+    signed_request_bodies("pingora");
+}
+
+fn signed_request_bodies(engine: &str) {
+    let dir = std::env::temp_dir().join(format!("dwarpal-sigbody-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = b"body-secret-body-secret-body-secret-99";
+    std::fs::write(dir.join("sign"), secret).unwrap();
+    let (backend, seen) = start_llm_backend("signed");
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "bodysigned"
+targets = ["127.0.0.1:{backend}"]
+health_check_interval_secs = 0
+sign_secret_file = "{sign}"
+sign_body = true
+sign_body_max_bytes = 64
+
+[[route]]
+name = "pay"
+path_prefix = "/pay"
+upstream = "bodysigned"
+"#,
+        sign = dir.join("sign").display()
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let body = r#"{"amount":"10.00","to":"acct-1"}"#;
+    let check = |head: &str, sent: &str| {
+        assert_eq!(sent, body);
+        let digest = seen_header(head, "content-digest").expect("a content-digest");
+        assert_eq!(digest, dwarpal::signing::content_digest(body.as_bytes()));
+        let sig = seen_header(head, "x-dwarpal-signature").unwrap();
+        let t: i64 = sig[2..].split(',').next().unwrap().parse().unwrap();
+        let want = dwarpal::signing::sign_parts(
+            secret,
+            t,
+            "POST",
+            "/pay/now",
+            &seen_header(head, "host").unwrap(),
+            &seen_header(head, "x-request-id").unwrap(),
+            "",
+            Some(&digest),
+        );
+        assert_eq!(sig, want);
+        assert_eq!(
+            seen_header(head, "content-length").as_deref(),
+            Some(body.len().to_string().as_str())
+        );
+    };
+    // A client's own digest is replaced, not passed on.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/pay/now",
+        &[("content-digest", "sha-256=:forged:")],
+        body,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (head, sent) = seen.lock().unwrap().last().cloned().unwrap();
+    check(&head, &sent);
+
+    // A chunked body is read whole and sent with a length.
+    let chunked = format!(
+        "POST /pay/now HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+        body.len()
+    );
+    let out = raw(gw.port, chunked.as_bytes());
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    let (head, sent) = seen.lock().unwrap().last().cloned().unwrap();
+    check(&head, &sent);
+
+    // Past sign_body_max_bytes: 413, and nothing goes upstream.
+    let before = seen.lock().unwrap().len();
+    let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(100));
+    let r = request_with_body(gw.port, "POST", "/pay/now", &[], &big).unwrap();
+    assert_eq!(r.status, 413, "{}", r.body);
+    assert_eq!(seen.lock().unwrap().len(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}

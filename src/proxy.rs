@@ -59,6 +59,10 @@ pub struct Ctx {
     llm_body_len: usize,
     /// The redacted body, sent in place of the client's.
     llm_body: Option<Bytes>,
+    /// For an upstream with `sign_body`: the body's `content-digest`, and
+    /// its length when the gateway read it for that alone.
+    body_digest: Option<String>,
+    signed_body_len: Option<usize>,
     /// The room this request's body holds, given back when the request
     /// ends.
     llm_permit: Option<crate::llm::BodyPermit>,
@@ -197,6 +201,31 @@ impl Gateway {
 
     /// Reads an LLM route's body and checks it; `Ok(true)` when refused.
     /// The body stays in Pingora's replay buffer and goes upstream from it.
+    /// Reads the body whole, with replay buffering on, so its digest can be
+    /// signed; Pingora then sends it from that buffer.
+    async fn read_for_signing(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        max: usize,
+    ) -> Result<bool> {
+        let max = max.min(PINGORA_LLM_BODY);
+        session.enable_retry_buffering();
+        let mut body = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > max {
+                let message = format!("the request body is larger than {max} bytes");
+                return self
+                    .respond_json(session, ctx, 413, "body_too_large", &message, &[])
+                    .await;
+            }
+        }
+        ctx.body_digest = Some(crate::signing::content_digest(&body));
+        ctx.signed_body_len = Some(body.len());
+        Ok(false)
+    }
+
     async fn llm_check(
         &self,
         session: &mut Session,
@@ -283,6 +312,14 @@ impl Gateway {
                 ctx.llm_upstream = upstream.filter(|u| *u != route_upstream);
                 ctx.llm_headers = set_headers;
                 ctx.llm_body_len = redacted.as_ref().map_or(body.len(), Vec::len);
+                let signs_body = ctx
+                    .upstream_name()
+                    .and_then(|n| rt.cfg.upstream(n))
+                    .is_some_and(|u| u.sign_body);
+                if signs_body {
+                    let sent: &[u8] = redacted.as_deref().unwrap_or(&body);
+                    ctx.body_digest = Some(crate::signing::content_digest(sent));
+                }
                 ctx.llm_body = redacted.map(Bytes::from);
                 Ok(false)
             }
@@ -312,6 +349,8 @@ impl ProxyHttp for Gateway {
             llm_headers: Vec::new(),
             llm_body_len: 0,
             llm_body: None,
+            body_digest: None,
+            signed_body_len: None,
             llm_permit: None,
             plugin: None,
             tried: Vec::new(),
@@ -641,6 +680,14 @@ impl ProxyHttp for Gateway {
         {
             return self.llm_check(session, ctx, llm).await;
         }
+        if let Some(u) = rt.cfg.upstream(&route.upstream)
+            && u.sign_body
+            && !session.is_upgrade_req()
+        {
+            return self
+                .read_for_signing(session, ctx, u.sign_body_max_bytes)
+                .await;
+        }
         Ok(false)
     }
 
@@ -862,6 +909,10 @@ impl ProxyHttp for Gateway {
         };
         upstream_request.insert_header("x-forwarded-proto", proto)?;
         upstream_request.remove_header(crate::signing::HEADER);
+        if let Some(n) = ctx.signed_body_len {
+            upstream_request.remove_header("transfer-encoding");
+            upstream_request.insert_header("content-length", n.to_string())?;
+        }
         let mut host = request_host(session.req_header()).to_string();
         if ctx.llm.is_some() {
             // The answer is read for its token counts, so it must come back
@@ -893,13 +944,18 @@ impl ProxyHttp for Gateway {
                 .map(|p| p.as_str())
                 .unwrap_or("/")
                 .to_string();
-            let sig = crate::signing::sign(
+            let digest = ctx.body_digest.as_deref();
+            if let Some(d) = digest {
+                upstream_request.insert_header("content-digest", d)?;
+            }
+            let sig = crate::signing::sign_body(
                 secret,
                 upstream_request.method.as_str(),
                 &target,
                 &host,
                 &ctx.request_id,
                 ctx.consumer.as_deref().unwrap_or(""),
+                digest,
             );
             upstream_request.insert_header(crate::signing::HEADER, sig)?;
         }
