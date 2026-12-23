@@ -2901,3 +2901,79 @@ fn route_address_lists(engine: &str) {
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.body.contains("bits set past its prefix"), "{}", r.body);
 }
+
+#[test]
+fn llm_fallback_and_redaction_core() {
+    llm_fallback_and_redaction("core");
+}
+
+#[test]
+fn llm_fallback_and_redaction_pingora() {
+    llm_fallback_and_redaction("pingora");
+}
+
+fn llm_fallback_and_redaction(engine: &str) {
+    let (backup, seen) = start_llm_backend("backup");
+    let dead = free_port();
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "primary-llm"
+targets = ["127.0.0.1:{dead}"]
+health_check_interval_secs = 1
+
+[[upstream]]
+name = "backup-llm"
+targets = ["127.0.0.1:{backup}"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "chat"
+path_prefix = "/v1"
+upstream = "primary-llm"
+
+[llm]
+
+[[llm.route]]
+route = "chat"
+tokens_per_minute = 100000
+redact = ["email", "card"]
+
+[[llm.route.provider]]
+upstream = "primary-llm"
+models = ["gpt-*"]
+
+[[llm.route.provider]]
+upstream = "backup-llm"
+models = ["gpt-*"]
+"#
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let body = r#"{"model":"gpt-5","messages":[{"role":"user","content":"I am jo@example.com, card 4111-1111-1111-1111"}]}"#;
+    // The primary's check fails within a second or two; from then on the
+    // backup takes its requests.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let r = loop {
+        let r = request_with_body(gw.port, "POST", "/v1/chat", &[], body).unwrap();
+        if r.status == 200 {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "never fell back: {}", r.body);
+        thread::sleep(Duration::from_millis(300));
+    };
+    assert_eq!(r.header("x-backend"), Some("backup"), "{}", r.body);
+    let (head, sent) = seen.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        sent.contains("I am [email], card [card]"),
+        "the provider got: {sent}"
+    );
+    assert!(
+        !sent.contains("jo@example.com") && !sent.contains("4111"),
+        "{sent}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("content-length: {}", sent.len())),
+        "{head}"
+    );
+}

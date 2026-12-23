@@ -230,6 +230,7 @@ over HTTP/1.1, HTTP/2 and (core engine) HTTP/3.
 ```toml
 [llm]
 max_body_bytes = 1048576          # request bodies on LLM routes are read whole, up to this
+max_buffered_bytes = 268435456    # memory all LLM requests in progress may hold for bodies (503 past it)
 
 [[llm.route]]
 route = "chat"                    # a [[route]] name
@@ -256,8 +257,17 @@ key_header = "x-api-key"          # default `authorization`, with `Bearer `
   provider reported, read from the JSON body or the server-sent event
   stream (OpenAI-style and Messages-API-style formats). With no counts, the estimate
   stands. Failed answers cost nothing.
-- A model no provider takes gets 400; a provider whose key variable is not
-  set gets 503. Provider keys are never written in the config file.
+- A model no provider takes gets 400. When several providers take a
+  model, the first one whose key variable is set and whose upstream has a
+  healthy target gets the request, so a provider that is down falls back
+  to the next; when none can, the answer is 503. Provider keys are never
+  written in the config file.
+- `redact = ["email", "card", "phone", "ipv4"]` takes personal data out of
+  request bodies before they go to the provider: each match becomes
+  `[email]`, `[card]`, `[phone]` or `[ip]`, in JSON string values only (keys
+  and structure stay). Cards must pass the Luhn check. `redact_patterns`
+  adds regular expressions of your own, replaced with `[redacted]`. This is
+  a safety net, not a guarantee: data in an unusual shape can pass.
 - Budgets live in memory per instance and survive config reloads.
 - The request body is read whole and checked before anything goes
   upstream, then sent on with a `content-length`. A larger body gets 413.
