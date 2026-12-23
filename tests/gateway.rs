@@ -2901,3 +2901,94 @@ fn route_address_lists(engine: &str) {
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.body.contains("bits set past its prefix"), "{}", r.body);
 }
+
+/// A stand-in for Redis that knows INCRBY and PEXPIRE, enough for the
+/// shared rate limit store.
+fn start_fake_redis() -> u16 {
+    use std::io::BufRead;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let data: Arc<std::sync::Mutex<std::collections::HashMap<Vec<u8>, i64>>> = Arc::default();
+    thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let data = Arc::clone(&data);
+            thread::spawn(move || {
+                let mut w = s.try_clone().unwrap();
+                let mut r = std::io::BufReader::new(s);
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let n: usize = line.trim()[1..].parse().unwrap();
+                    let mut args = Vec::new();
+                    for _ in 0..n {
+                        let mut len = String::new();
+                        r.read_line(&mut len).unwrap();
+                        let len: usize = len.trim()[1..].parse().unwrap();
+                        let mut arg = vec![0; len + 2];
+                        r.read_exact(&mut arg).unwrap();
+                        arg.truncate(len);
+                        args.push(arg);
+                    }
+                    let reply = match args[0].as_slice() {
+                        b"INCRBY" => {
+                            let by: i64 = String::from_utf8_lossy(&args[2]).parse().unwrap();
+                            let mut d = data.lock().unwrap();
+                            let v = d.entry(args[1].clone()).or_insert(0);
+                            *v += by;
+                            format!(":{v}\r\n")
+                        }
+                        b"PEXPIRE" => ":1\r\n".to_string(),
+                        _ => "-ERR unknown command\r\n".to_string(),
+                    };
+                    if w.write_all(reply.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn rate_limits_are_shared_across_instances_core() {
+    rate_limits_are_shared_across_instances("core");
+}
+
+#[test]
+fn rate_limits_are_shared_across_instances_pingora() {
+    rate_limits_are_shared_across_instances("pingora");
+}
+
+fn rate_limits_are_shared_across_instances(engine: &str) {
+    let redis = start_fake_redis();
+    let backend = start_echo_backend();
+    let extra = format!(
+        r#"
+[[route]]
+name = "shared"
+path_prefix = "/shared"
+upstream = "echo"
+rate_limit = {{ requests_per_second = 0.01, burst = 4 }}
+
+[rate_limit_store]
+redis = "127.0.0.1:{redis}"
+sync_ms = 50
+"#
+    );
+    let a = start_gateway_with(engine, backend, free_port(), &extra);
+    let b = start_gateway_with(engine, backend, free_port(), &extra);
+    let ok = |gw: &Gateway| request(gw.port, "GET", "/shared/x", &[]).unwrap().status == 200;
+    // Both instances learn of the bucket first.
+    assert!(ok(&a));
+    assert!(ok(&b));
+    thread::sleep(Duration::from_millis(400));
+    // Instance a spends one more: 3 of 4 gone across both.
+    assert!(ok(&a));
+    thread::sleep(Duration::from_millis(400));
+    // On its own, b would still have 3; shared, it has 1.
+    let allowed = (0..4).filter(|_| ok(&b)).count();
+    assert_eq!(allowed, 1);
+}

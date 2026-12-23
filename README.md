@@ -353,6 +353,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[metrics]` | `listen` | address for `GET /metrics` in Prometheus's text format (optional, no token); must be loopback |
 | | `allow_remote` | allow a non-loopback metrics address, for a private network (default `false`) |
 | `[metrics.tls]` | `cert_file`, `key_file`, `server_certificate` | serve metrics over HTTPS, as for `[admin.tls]`; it adds no token, so a non-loopback address still needs `allow_remote` |
+| `[rate_limit_store]` | `redis` | `host:port` of a Redis (or Valkey) server: gateway instances add up what each spent, so a rate limit holds across all of them. Decisions stay local; counts are exchanged every `sync_ms` (default `100`), so a burst can reach about one `burst` per instance. Plain TCP: keep it on a private network. Changing it needs a restart |
+| | `password_env`, `key_prefix` | environment variable with the server's password, sent with AUTH (optional), and the start of every key written (default `dwarpal:rl:`) |
 | `[tracing]` | `endpoint` | OTLP/HTTP traces URL of a collector, for example `http://127.0.0.1:4318/v1/traces` (optional) |
 | | `service_name`, `sample_ratio` | `service.name` on every span (default `dwarpal`), and the share of new traces to record, 0 to 1 (default `1`; a caller's `traceparent` decides for its own trace) |
 | | `headers` | extra headers to the collector, such as an API key |

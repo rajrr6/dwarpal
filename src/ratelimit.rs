@@ -5,7 +5,9 @@
 //!
 //! Each bucket holds up to `burst` tokens and refills at
 //! `requests_per_second`. A request takes one token or is refused.
-//! Limits are per gateway instance; a shared store is on the roadmap.
+//! Limits are per gateway instance, unless `[rate_limit_store]` shares
+//! them: then `src/sharedlimit.rs` adds up what every instance spent and
+//! takes the others' share out of this one's buckets a few times a second.
 
 use crate::config::RateLimitConfig;
 use dashmap::DashMap;
@@ -16,6 +18,9 @@ use std::time::{Duration, Instant};
 struct Bucket {
     tokens: f64,
     last: Instant,
+    burst: f64,
+    /// Tokens taken here and not yet reported to the shared store.
+    unsynced: u64,
 }
 
 /// The result of one check.
@@ -66,12 +71,16 @@ impl RateLimiter {
             let mut b = self.buckets.entry(key.to_string()).or_insert(Bucket {
                 tokens: burst,
                 last: now,
+                burst,
+                unsynced: 0,
             });
+            b.burst = burst;
             let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
             b.tokens = (b.tokens + elapsed * rate).min(burst);
             b.last = now;
             if b.tokens >= 1.0 {
                 b.tokens -= 1.0;
+                b.unsynced += 1;
                 Decision {
                     allowed: true,
                     limit: limit.burst,
@@ -111,6 +120,35 @@ impl RateLimiter {
                 let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
                 (b.tokens + elapsed * limit.requests_per_second).min(f64::from(limit.burst)) >= 1.0
             }
+        }
+    }
+
+    /// For the shared store: every bucket used within `active`, with the
+    /// tokens it took since the last call (which are then counted as
+    /// reported).
+    pub fn take_unsynced(&self, now: Instant, active: Duration) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        for mut e in self.buckets.iter_mut() {
+            if now.saturating_duration_since(e.last) < active {
+                out.push((e.key().clone(), std::mem::take(&mut e.unsynced)));
+            }
+        }
+        out
+    }
+
+    /// Puts back tokens that could not be reported, to try again.
+    pub fn restore_unsynced(&self, key: &str, n: u64) {
+        if let Some(mut b) = self.buckets.get_mut(key) {
+            b.unsynced += n;
+        }
+    }
+
+    /// Takes tokens other instances spent out of this one's bucket. A
+    /// bucket can go below zero, down to minus its burst: it then refuses
+    /// until it has refilled past zero.
+    pub fn charge_others(&self, key: &str, n: u64) {
+        if let Some(mut b) = self.buckets.get_mut(key) {
+            b.tokens = (b.tokens - n as f64).max(-b.burst);
         }
     }
 

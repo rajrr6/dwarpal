@@ -349,6 +349,11 @@ impl Shared {
                 "listen addresses changed; restart the gateway to apply them".into(),
             ));
         }
+        if cfg.rate_limit_store != old.cfg.rate_limit_store {
+            return Err(ApplyError::NeedsRestart(
+                "rate_limit_store applies at start; restart the gateway to change it".into(),
+            ));
+        }
         if cfg.tracing != old.cfg.tracing {
             return Err(ApplyError::NeedsRestart(
                 "tracing settings changed; restart the gateway to apply them".into(),

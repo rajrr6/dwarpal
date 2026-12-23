@@ -28,5 +28,6 @@ pub mod proxy;
 pub mod ratelimit;
 pub mod router;
 pub mod runtime;
+pub mod sharedlimit;
 pub mod signing;
 pub mod stats;
