@@ -258,14 +258,20 @@ function editUpstream(u) {
   el(f, "interval").value = u.health_check_interval_secs;
   el(f, "sni").value = u.sni;
   el(f, "tls").checked = u.tls;
+  // Settings the form has no field for (timeouts, retries, signing) are
+  // kept when the same upstream is saved again.
+  f._orig = u;
   f.scrollIntoView({ behavior: "smooth" });
 }
 
 $("#up-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
+  const name = el(f, "name").value.trim();
+  const orig = f._orig && f._orig.name === name ? f._orig : {};
   const up = {
-    name: el(f, "name").value.trim(),
+    ...orig,
+    name,
     targets: list(el(f, "targets").value),
     tls: el(f, "tls").checked,
     sni: el(f, "sni").value.trim(),
@@ -275,6 +281,7 @@ $("#up-form").addEventListener("submit", async (e) => {
     await api("PUT", "upstreams/" + encodeURIComponent(up.name), up);
     toast("Saved upstream " + up.name + ".");
     f.reset();
+    f._orig = null;
     await loadConfig();
   } catch (err) { toast(err.message, true); }
 });

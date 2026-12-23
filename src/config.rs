@@ -331,10 +331,53 @@ pub struct UpstreamConfig {
     /// so the service can tell the request came through the gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_secret_file: Option<String>,
+    /// Longest wait, in milliseconds, to open a connection to a target
+    /// (TCP, and the TLS handshake when `tls` is true).
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout_ms: u64,
+    /// Longest wait, in seconds, for the response head and between reads of
+    /// the response body.
+    #[serde(default = "default_read_timeout")]
+    pub read_timeout_secs: u64,
+    /// How many other targets to try when one fails. A target that can't be
+    /// connected to is always skipped this way; a target that fails before
+    /// answering is skipped only for GET, HEAD and OPTIONS requests with no
+    /// body, which are safe to send twice.
+    #[serde(default = "default_retries")]
+    pub retries: u8,
 }
 
 fn default_health_interval() -> u64 {
     5
+}
+
+fn default_connect_timeout() -> u64 {
+    5_000
+}
+
+fn default_read_timeout() -> u64 {
+    60
+}
+
+fn default_retries() -> u8 {
+    1
+}
+
+/// Longest connect timeout an upstream may set: one minute.
+const MAX_CONNECT_MS: u64 = 60_000;
+/// Longest read timeout an upstream may set: one hour.
+const MAX_READ_SECS: u64 = 3_600;
+/// Most other targets an upstream may try.
+const MAX_RETRIES: u8 = 5;
+
+impl UpstreamConfig {
+    pub fn connect_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.connect_timeout_ms)
+    }
+
+    pub fn read_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.read_timeout_secs)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -1013,6 +1056,24 @@ impl Config {
             if u.sign_secret_file.as_deref().is_some_and(str::is_empty) {
                 return err(format!("upstream '{}' sign_secret_file is empty", u.name));
             }
+            if u.connect_timeout_ms == 0 || u.connect_timeout_ms > MAX_CONNECT_MS {
+                return err(format!(
+                    "upstream '{}' connect_timeout_ms must be 1 to {MAX_CONNECT_MS}",
+                    u.name
+                ));
+            }
+            if u.read_timeout_secs == 0 || u.read_timeout_secs > MAX_READ_SECS {
+                return err(format!(
+                    "upstream '{}' read_timeout_secs must be 1 to {MAX_READ_SECS}",
+                    u.name
+                ));
+            }
+            if u.retries > MAX_RETRIES {
+                return err(format!(
+                    "upstream '{}' retries must be at most {MAX_RETRIES}",
+                    u.name
+                ));
+            }
         }
 
         let mut route_names = HashSet::new();
@@ -1504,6 +1565,36 @@ key_sha256 = "{HASH}"
         assert_eq!(cfg.routes[0].auth, AuthMode::ApiKey);
         assert_eq!(cfg.server.api_key_header, "x-api-key");
         assert_eq!(cfg.upstreams[0].health_check_interval_secs, 5);
+        assert_eq!(cfg.upstreams[0].connect_timeout_ms, 5_000);
+        assert_eq!(cfg.upstreams[0].read_timeout_secs, 60);
+        assert_eq!(cfg.upstreams[0].retries, 1);
+    }
+
+    #[test]
+    fn upstream_timeouts_and_retries_have_bounds() {
+        let with = |line: &str| {
+            base().replace(
+                "targets = [\"127.0.0.1:3000\"]",
+                &format!("targets = [\"127.0.0.1:3000\"]\n{line}"),
+            )
+        };
+        let ok = Config::from_toml(&with(
+            "connect_timeout_ms = 250\nread_timeout_secs = 5\nretries = 2",
+        ))
+        .unwrap();
+        assert_eq!(ok.upstreams[0].connect_timeout().as_millis(), 250);
+        assert_eq!(ok.upstreams[0].read_timeout().as_secs(), 5);
+        assert_eq!(ok.upstreams[0].retries, 2);
+        for (line, word) in [
+            ("connect_timeout_ms = 0", "connect_timeout_ms"),
+            ("connect_timeout_ms = 60001", "connect_timeout_ms"),
+            ("read_timeout_secs = 0", "read_timeout_secs"),
+            ("read_timeout_secs = 3601", "read_timeout_secs"),
+            ("retries = 6", "retries"),
+        ] {
+            let e = Config::from_toml(&with(line)).unwrap_err();
+            assert!(e.0.contains(word), "{line}: {e}");
+        }
     }
 
     #[test]

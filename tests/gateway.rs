@@ -2749,3 +2749,108 @@ routes = ["broken-resp"]
     assert_eq!(replies[2].status, 500);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A backend that reads each request head, counts it, and then either
+/// closes without answering or, with `hang`, never answers at all.
+fn start_silent_backend(hang: bool) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let counter = Arc::clone(&counter);
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                if hang {
+                    thread::sleep(Duration::from_secs(30));
+                }
+            });
+        }
+    });
+    (port, seen)
+}
+
+#[test]
+fn upstream_retries_and_timeouts_core() {
+    upstream_retries_and_timeouts("core");
+}
+
+#[test]
+fn upstream_retries_and_timeouts_pingora() {
+    upstream_retries_and_timeouts("pingora");
+}
+
+fn upstream_retries_and_timeouts(engine: &str) {
+    let backend = start_echo_backend();
+    let gw = start_gateway(engine, backend, free_port());
+
+    // One target refuses connections: every request still lands on the
+    // other, whatever its method.
+    let dead = free_port();
+    add_route(
+        &gw,
+        "half",
+        &format!(
+            r#"{{"name":"half","targets":["127.0.0.1:{dead}","127.0.0.1:{backend}"],"health_check_interval_secs":0,"retries":1}}"#
+        ),
+    );
+    for i in 0..6 {
+        let method = if i % 2 == 0 { "GET" } else { "POST" };
+        let r = request(gw.port, method, "/half/x", &[]).unwrap();
+        assert_eq!(r.status, 200, "{method}: {}", r.body);
+    }
+    // With no retries, the dead target's turns fail.
+    add_route(
+        &gw,
+        "half0",
+        &format!(
+            r#"{{"name":"half0","targets":["127.0.0.1:{dead}","127.0.0.1:{backend}"],"health_check_interval_secs":0,"retries":0}}"#
+        ),
+    );
+    let failed = (0..6)
+        .filter(|_| request(gw.port, "GET", "/half0/x", &[]).unwrap().status == 502)
+        .count();
+    assert!(failed > 0, "no request failed with retries = 0");
+
+    // Two targets that take the request and close without an answer: a GET
+    // goes to both, a POST only to the first.
+    let (a, seen_a) = start_silent_backend(false);
+    let (b, seen_b) = start_silent_backend(false);
+    add_route(
+        &gw,
+        "closing",
+        &format!(
+            r#"{{"name":"closing","targets":["127.0.0.1:{a}","127.0.0.1:{b}"],"health_check_interval_secs":0,"retries":1}}"#
+        ),
+    );
+    let seen = || seen_a.load(Ordering::SeqCst) + seen_b.load(Ordering::SeqCst);
+    let r = request(gw.port, "GET", "/closing/x", &[]).unwrap();
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(seen(), 2, "a GET goes to the other target");
+    let r = request_with_body(gw.port, "POST", "/closing/x", &[], "pay").unwrap();
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(seen(), 3, "a POST is never sent twice");
+
+    // A target that never answers: the read timeout gives 504.
+    let (h, _) = start_silent_backend(true);
+    add_route(
+        &gw,
+        "slow",
+        &format!(
+            r#"{{"name":"slow","targets":["127.0.0.1:{h}"],"health_check_interval_secs":0,"read_timeout_secs":1,"retries":0}}"#
+        ),
+    );
+    let t = Instant::now();
+    let r = request(gw.port, "GET", "/slow/x", &[]).unwrap();
+    assert_eq!(r.status, 504, "{}", r.body);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}
