@@ -284,6 +284,14 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
             shared: Arc::clone(&shared),
         },
     ));
+    if shared.current().cfg.rate_limit_store.is_some() {
+        server.add_service(background_service(
+            "rate limit store",
+            dwarpal::sharedlimit::StoreSync {
+                shared: Arc::clone(&shared),
+            },
+        ));
+    }
 
     if let Some(admin_listen) = &admin_listen {
         let mut admin = Service::new(
