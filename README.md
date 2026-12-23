@@ -504,6 +504,7 @@ is merged:
 | #37 HTTP health checks | not run: health checks run in the background, off the request path | | | |
 | #38 LLM provider fallback, PII redaction, memory ceiling | not run: only routes with `[[llm.route]]` change | | | |
 | #39 rate limits shared through Redis | not run: the benchmark route has no rate limit; on limited routes each allowed request adds one to a counter | | | |
+| #40 signed request bodies, lower plugin fuel cap | this build against main, HTTP, median of 5, second run after looking up the route's upstream once (the first read −4%, −2%, −6%). The benchmark route doesn't sign; its only new work is one flag check | 0% | −7% | +2% |
 
 ### Main at 7ff2099, every protocol (Dec 22)
 
