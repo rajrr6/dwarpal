@@ -30,6 +30,7 @@ use subtle::ConstantTimeEq;
 const INDEX_HTML: &str = include_str!("dashboard/index.html");
 const APP_JS: &str = include_str!("dashboard/app.js");
 const APP_CSS: &str = include_str!("dashboard/app.css");
+const PAGES_JS: &str = include_str!("dashboard/pages.js");
 
 /// Largest request body the admin API reads.
 const MAX_BODY: usize = 1024 * 1024;
@@ -112,6 +113,8 @@ struct KeyUpdate {
 
 /// A config view for the dashboard. Key hashes are left out: they are not
 /// needed to manage keys, and there is no reason to hand them out.
+/// The config as the dashboard sees it: no key hashes, passwords or
+/// collector headers, which may hold keys.
 fn public_config(cfg: &Config) -> Value {
     json!({
         "server": cfg.server,
@@ -123,6 +126,56 @@ fn public_config(cfg: &Config) -> Value {
             "routes": k.routes,
             "rate_limit": k.rate_limit,
         })).collect::<Vec<_>>(),
+        "jwt_issuers": cfg.jwt_issuers.iter().map(|j| json!({
+            "name": j.name,
+            "issuer": j.issuer,
+            "audience": j.audience,
+            "keys_from": if j.jwks_url.is_some() { "jwks_url" }
+                else if j.jwks_file.is_some() { "jwks_file" } else { "hmac_secret_file" },
+        })).collect::<Vec<_>>(),
+        "client_certs": cfg.client_certs.iter().map(|c| json!({
+            "name": c.name,
+            "routes": c.routes,
+            "rate_limit": c.rate_limit,
+        })).collect::<Vec<_>>(),
+        "plugins": cfg.plugins,
+        "llm": cfg.llm.as_ref().map(|l| json!({
+            "max_body_bytes": l.max_body_bytes,
+            "max_buffered_bytes": l.max_buffered_bytes,
+            "routes": l.routes.iter().map(|r| json!({
+                "route": r.route,
+                "tokens_per_minute": r.tokens_per_minute,
+                "max_tokens_per_request": r.max_tokens_per_request,
+                "redact": r.redact,
+                "redact_patterns": r.redact_patterns.len(),
+                "providers": r.providers.iter().map(|p| json!({
+                    "upstream": p.upstream,
+                    "models": p.models,
+                    "key_env": p.key_env,
+                    "key_set": !p.key_env.is_empty() && std::env::var_os(&p.key_env).is_some(),
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        })),
+        "metrics": cfg.metrics.as_ref().map(|m| json!({
+            "listen": m.listen,
+            "https": m.tls.is_some(),
+        })),
+        "tracing": cfg.tracing.as_ref().map(|t| json!({
+            "endpoint": t.endpoint,
+            "service_name": t.service_name,
+            "sample_ratio": t.sample_ratio,
+        })),
+        "portal": cfg.portal.as_ref().map(|p| json!({
+            "listen": p.listen,
+            "public_url": p.public_url,
+            "invites": p.invites.len(),
+        })),
+        "rate_limit_store": cfg.rate_limit_store.as_ref().map(|s| json!({
+            "redis": s.redis,
+            "sync_ms": s.sync_ms,
+            "key_prefix": s.key_prefix,
+            "password": !s.password_env.is_empty(),
+        })),
     })
 }
 
@@ -188,6 +241,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
     let (content_type, body) = match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => ("text/html; charset=utf-8", INDEX_HTML),
         ("GET", "/app.js") => ("text/javascript; charset=utf-8", APP_JS),
+        ("GET", "/pages.js") => ("text/javascript; charset=utf-8", PAGES_JS),
         ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),
         _ => return None,
     };
@@ -250,6 +304,30 @@ impl AdminApp {
             ("GET", ["config"]) => json_response(200, public_config(&rt.cfg)),
             ("GET", ["stats"]) => json_response(200, json!(self.shared.stats.snapshot())),
             ("GET", ["health"]) => json_response(200, json!(rt.health())),
+            ("GET", ["certificates"]) => json_response(200, json!(crate::certs::summary())),
+            ("GET", ["plugins"]) => {
+                let (plugins, timeouts) = rt.plugins.summary();
+                json_response(200, json!({ "plugins": plugins, "timeouts": timeouts }))
+            }
+            ("GET", ["llm", "usage"]) => {
+                let usage = rt.llm.as_ref().map(|l| l.all_usage()).unwrap_or_default();
+                json_response(
+                    200,
+                    json!(
+                        usage
+                            .into_iter()
+                            .map(|(route, consumer, u)| json!({
+                                "route": route,
+                                "consumer": consumer,
+                                "requests": u.requests,
+                                "tokens": u.tokens,
+                                "estimated": u.estimated,
+                                "refused": u.refused,
+                            }))
+                            .collect::<Vec<_>>()
+                    ),
+                )
+            }
             ("POST", ["reload"]) => {
                 let r = self.shared.reload_from_file().await;
                 audit(
@@ -655,6 +733,81 @@ key_sha256 = "{}"
 
     fn body(r: &AdminResponse) -> Value {
         serde_json::from_slice(&r.body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_sees_every_feature_and_no_secrets() {
+        let cfg = Config::from_toml(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:1"
+[admin]
+listen = "127.0.0.1:2"
+token_sha256 = "{}"
+[metrics]
+listen = "127.0.0.1:3"
+[tracing]
+endpoint = "http://127.0.0.1:4318/v1/traces"
+headers = {{ "x-collector-key" = "collector-secret" }}
+[rate_limit_store]
+redis = "10.0.0.5:6379"
+password_env = "SOME_REDIS_PASSWORD"
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:9"]
+health_check_interval_secs = 0
+[[route]]
+name = "chat"
+path_prefix = "/chat"
+upstream = "u"
+[llm]
+[[llm.route]]
+route = "chat"
+tokens_per_minute = 1000
+redact = ["email"]
+[[llm.route.provider]]
+upstream = "u"
+key_env = "SURELY_NOT_SET_KEY"
+"#,
+            auth::hash_key_hex(TOKEN)
+        ))
+        .unwrap();
+        let a = AdminApp::new(Arc::new(Shared::new(Runtime::build(cfg).unwrap(), None)));
+        let page = a.handle(req("GET", "/pages.js", "", None, "1.1.1.1")).await;
+        assert_eq!(page.status, 200);
+        assert!(page.content_type.starts_with("text/javascript"));
+        let r = a
+            .handle(req("GET", "/api/config", "", Some(TOKEN), "1.1.1.1"))
+            .await;
+        let text = String::from_utf8_lossy(&r.body).to_string();
+        let c = body(&r);
+        assert_eq!(c["llm"]["routes"][0]["redact"][0], "email");
+        assert_eq!(c["llm"]["routes"][0]["providers"][0]["key_set"], false);
+        assert_eq!(c["rate_limit_store"]["redis"], "10.0.0.5:6379");
+        assert_eq!(c["rate_limit_store"]["password"], true);
+        assert_eq!(c["metrics"]["listen"], "127.0.0.1:3");
+        assert_eq!(c["tracing"]["sample_ratio"], 1.0);
+        assert!(!text.contains("collector-secret"), "{text}");
+        assert!(!text.contains("SOME_REDIS_PASSWORD"), "{text}");
+        assert!(!text.contains(&auth::hash_key_hex(TOKEN)), "{text}");
+
+        for path in ["/api/plugins", "/api/llm/usage", "/api/certificates"] {
+            let r = a.handle(req("GET", path, "", Some(TOKEN), "1.1.1.1")).await;
+            assert_eq!(r.status, 200, "{path}");
+            let r = a.handle(req("GET", path, "", None, "9.9.9.9")).await;
+            assert_eq!(r.status, 401, "{path} without a token");
+        }
+        let p = body(
+            &a.handle(req("GET", "/api/plugins", "", Some(TOKEN), "1.1.1.1"))
+                .await,
+        );
+        assert_eq!(p["timeouts"], 0);
+        assert!(p["plugins"].as_array().unwrap().is_empty());
+        let u = body(
+            &a.handle(req("GET", "/api/llm/usage", "", Some(TOKEN), "1.1.1.1"))
+                .await,
+        );
+        assert!(u.as_array().unwrap().is_empty());
     }
 
     #[tokio::test]

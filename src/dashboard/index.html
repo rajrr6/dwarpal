@@ -6,6 +6,7 @@
 <title>Dwarpal admin</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
+<script src="/pages.js" defer></script>
 </head>
 <body>
 <header>
@@ -15,6 +16,9 @@
     <button data-tab="routes">Routes</button>
     <button data-tab="upstreams">Upstreams</button>
     <button data-tab="keys">API keys</button>
+    <button data-tab="portal">Portal</button>
+    <button data-tab="llm">LLM</button>
+    <button data-tab="plugins">Plugins</button>
     <button data-tab="settings">Settings</button>
     <button id="logout" class="link">Sign out</button>
   </nav>
@@ -64,7 +68,10 @@
       <label>Host (optional)<input name="host" placeholder="api.example.com or *.example.com"></label>
       <label>Methods (comma separated, empty = any)<input name="methods" placeholder="GET, POST"></label>
       <label>Upstream<select name="upstream" required></select></label>
-      <label>Auth<select name="auth"><option value="none">none</option><option value="api_key">api_key</option></select></label>
+      <label>Auth<select name="auth"><option value="none">none</option><option value="api_key">api_key</option><option value="jwt">jwt</option><option value="mtls">mtls</option></select></label>
+      <label>JWT issuers (with jwt auth; empty = all)<input name="jwt_issuers" placeholder="workforce, partners"></label>
+      <label>Allowed addresses (empty = any)<input name="allow_ips" placeholder="10.0.0.0/8, 192.0.2.7"></label>
+      <label>Refused addresses (checked first)<input name="deny_ips" placeholder="203.0.113.0/24"></label>
       <label>Requests per second (empty = no limit)<input name="rps" type="number" step="any" min="0"></label>
       <label>Burst<input name="burst" type="number" min="1"></label>
       <label class="check"><input name="strip_prefix" type="checkbox"> Strip prefix before forwarding</label>
@@ -75,7 +82,7 @@
   <section id="upstreams" class="tab" hidden>
     <h2>Upstreams</h2>
     <table id="t-up-list"><thead><tr>
-      <th>Name</th><th>Targets</th><th>TLS</th><th>Health check every</th><th></th>
+      <th>Name</th><th>Targets</th><th>TLS</th><th>Health check</th><th>Timeouts</th><th>Signing</th><th></th>
     </tr></thead><tbody></tbody></table>
     <h3>Add or edit an upstream</h3>
     <form id="up-form" class="grid">
@@ -84,6 +91,17 @@
       <label>Health check interval, seconds (0 = off)<input name="interval" type="number" min="0" value="5"></label>
       <label>SNI (when TLS is on)<input name="sni"></label>
       <label class="check"><input name="tls" type="checkbox"> Connect over TLS</label>
+      <label>Connect timeout, ms<input name="connect_timeout_ms" type="number" min="1" max="60000" value="5000"></label>
+      <label>Read timeout, seconds<input name="read_timeout_secs" type="number" min="1" max="3600" value="60"></label>
+      <label>Retries on another target (safe methods)<input name="retries" type="number" min="0" max="5" value="1"></label>
+      <label>HTTP health check path (empty = TCP check)<input name="health_check_path" placeholder="/healthz"></label>
+      <label>Health check Host header<input name="health_check_host"></label>
+      <label>Health check timeout, ms<input name="health_check_timeout_ms" type="number" min="1" value="1000"></label>
+      <label>Failures before marked down<input name="health_check_failures" type="number" min="1" value="1"></label>
+      <label>Successes before marked up<input name="health_check_successes" type="number" min="1" value="1"></label>
+      <label>Signing secret file (empty = no signing)<input name="sign_secret_file" placeholder="/etc/dwarpal/upstream.secret"></label>
+      <label>Largest body to sign, bytes<input name="sign_body_max_bytes" type="number" min="1" value="1048576"></label>
+      <label class="check"><input name="sign_body" type="checkbox"> Sign a digest of the request body</label>
       <div class="actions"><button type="submit">Save upstream</button><button type="reset" class="secondary">Clear</button></div>
     </form>
   </section>
@@ -107,9 +125,25 @@
     </div>
   </section>
 
+  <section id="portal" class="tab" hidden>
+    <h2>Portal invites</h2>
+    <div id="portal-body"></div>
+  </section>
+
+  <section id="llm" class="tab" hidden>
+    <h2>LLM routes</h2>
+    <div id="llm-body"></div>
+  </section>
+
+  <section id="plugins" class="tab" hidden>
+    <h2>Plugins</h2>
+    <div id="plugins-body"></div>
+  </section>
+
   <section id="settings" class="tab" hidden>
     <h2>Settings</h2>
     <dl id="status"></dl>
+    <div id="settings-more"></div>
     <p class="muted">Changes made here are saved to the config file. Edits to the file itself take effect when you reload.</p>
     <button id="reload">Reload config from file</button>
   </section>

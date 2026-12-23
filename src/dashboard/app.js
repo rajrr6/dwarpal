@@ -110,6 +110,8 @@ function show(tab) {
   document.querySelectorAll(".tab").forEach((s) => (s.hidden = s.id !== tab));
   document.querySelectorAll("#tabs button[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   if (tab === "settings") loadStatus();
+  // Pages in pages.js load their own data when shown.
+  if (window.dwarpalPages && window.dwarpalPages[tab]) window.dwarpalPages[tab]();
 }
 document.querySelectorAll("#tabs button[data-tab]").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
 
@@ -172,7 +174,7 @@ async function loadConfig() {
     cell(tr, r.path_prefix + (r.strip_prefix ? " (stripped)" : ""));
     cell(tr, r.methods.length ? r.methods.join(", ") : "any");
     cell(tr, r.upstream);
-    cell(tr, r.auth);
+    cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : ""));
     cell(tr, limitText(r.rate_limit));
     const td = cell(tr, "");
     button(td, "Edit", "secondary", () => editRoute(r));
@@ -191,7 +193,11 @@ async function loadConfig() {
     cell(tr, u.name);
     cell(tr, u.targets.join(", "));
     cell(tr, u.tls ? "on (" + u.sni + ")" : "off");
-    cell(tr, u.health_check_interval_secs ? u.health_check_interval_secs + "s" : "off");
+    cell(tr, u.health_check_interval_secs
+      ? (u.health_check_path ? "HTTP " + u.health_check_path : "TCP") + " every " + u.health_check_interval_secs + "s"
+      : "off");
+    cell(tr, "connect " + u.connect_timeout_ms + " ms, read " + u.read_timeout_secs + " s, " + u.retries + " retries");
+    cell(tr, u.sign_secret_file ? (u.sign_body ? "headers and body" : "headers") : "off");
     const td = cell(tr, "");
     button(td, "Edit", "secondary", () => editUpstream(u));
     button(td, "Delete", "danger", () => remove("upstreams", u.name));
@@ -226,8 +232,11 @@ function editRoute(r) {
   el(f, "rps").value = r.rate_limit ? r.rate_limit.requests_per_second : "";
   el(f, "burst").value = r.rate_limit ? r.rate_limit.burst : "";
   el(f, "strip_prefix").checked = r.strip_prefix;
-  // Settings the form has no field for (address lists, JWT issuers) are
-  // kept when the same route is saved again.
+  el(f, "jwt_issuers").value = (r.jwt_issuers || []).join(", ");
+  el(f, "allow_ips").value = (r.allow_ips || []).join(", ");
+  el(f, "deny_ips").value = (r.deny_ips || []).join(", ");
+  // Settings the form has no field for are kept when the same route is
+  // saved again.
   f._orig = r;
   f.scrollIntoView({ behavior: "smooth" });
 }
@@ -237,8 +246,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  delete orig.host;
-  delete orig.rate_limit;
+  for (const k of ["host", "rate_limit", "jwt_issuers", "allow_ips", "deny_ips"]) delete orig[k];
   const route = {
     ...orig,
     name,
@@ -249,6 +257,10 @@ $("#route-form").addEventListener("submit", async (e) => {
     auth: el(f, "auth").value,
   };
   if (el(f, "host").value.trim()) route.host = el(f, "host").value.trim();
+  for (const k of ["jwt_issuers", "allow_ips", "deny_ips"]) {
+    const v = list(el(f, k).value);
+    if (v.length) route[k] = v;
+  }
   const l = limitFrom(f);
   if (l) route.rate_limit = l;
   try {
@@ -260,6 +272,9 @@ $("#route-form").addEventListener("submit", async (e) => {
   } catch (err) { toast(err.message, true); }
 });
 
+const UP_NUMBERS = ["connect_timeout_ms", "read_timeout_secs", "retries", "health_check_timeout_ms",
+  "health_check_failures", "health_check_successes", "sign_body_max_bytes"];
+
 function editUpstream(u) {
   const f = $("#up-form");
   el(f, "name").value = u.name;
@@ -267,8 +282,13 @@ function editUpstream(u) {
   el(f, "interval").value = u.health_check_interval_secs;
   el(f, "sni").value = u.sni;
   el(f, "tls").checked = u.tls;
-  // Settings the form has no field for (timeouts, retries, signing) are
-  // kept when the same upstream is saved again.
+  for (const k of UP_NUMBERS) el(f, k).value = u[k];
+  el(f, "health_check_path").value = u.health_check_path || "";
+  el(f, "health_check_host").value = u.health_check_host || "";
+  el(f, "sign_secret_file").value = u.sign_secret_file || "";
+  el(f, "sign_body").checked = !!u.sign_body;
+  // Settings the form has no field for are kept when the same upstream is
+  // saved again.
   f._orig = u;
   f.scrollIntoView({ behavior: "smooth" });
 }
@@ -277,7 +297,8 @@ $("#up-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   const name = el(f, "name").value.trim();
-  const orig = f._orig && f._orig.name === name ? f._orig : {};
+  const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
+  for (const k of ["health_check_path", "health_check_host", "sign_secret_file", "sign_body"]) delete orig[k];
   const up = {
     ...orig,
     name,
@@ -286,6 +307,12 @@ $("#up-form").addEventListener("submit", async (e) => {
     sni: el(f, "sni").value.trim(),
     health_check_interval_secs: Number(el(f, "interval").value || 0),
   };
+  for (const k of UP_NUMBERS) if (el(f, k).value !== "") up[k] = Number(el(f, k).value);
+  for (const k of ["health_check_path", "health_check_host", "sign_secret_file"]) {
+    const v = el(f, k).value.trim();
+    if (v) up[k] = v;
+  }
+  if (el(f, "sign_body").checked) up.sign_body = true;
   try {
     await api("PUT", "upstreams/" + encodeURIComponent(up.name), up);
     toast("Saved upstream " + up.name + ".");

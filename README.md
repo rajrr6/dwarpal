@@ -80,7 +80,9 @@ controls and payments-grade security built in rather than bolted on.
 - **Config validation** that fails fast at startup with a clear message.
 - **Admin dashboard and API** on a separate listener, behind an admin token:
   live traffic and per-route counts, upstream health, and adding or editing
-  routes, upstreams and API keys. Changes go live at once without a restart,
+  routes, upstreams and API keys, every setting included. It also shows portal
+  invites, LLM token use, plugin counts, certificates, metrics, tracing and
+  the shared rate-limit store. Changes go live at once without a restart,
   are saved to the config file, and are written to an audit log.
 - **Developer portal**, invite only, on its own listener: API users see the
   routes they may call, their docs, limits and usage. See
@@ -128,10 +130,13 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Tab | What it does |
 |---|---|
 | Overview | request totals, requests per second, 5xx rate, rate-limit and auth failures, per-route table, upstream health, live list of recent requests |
-| Routes | list, add, edit and delete routes |
-| Upstreams | list, add, edit and delete upstreams (in-use upstreams are protected) |
+| Routes | list, add, edit and delete routes, with auth (`api_key`, `jwt` and its issuers, `mtls`) and allowed or refused addresses |
+| Upstreams | list, add, edit and delete upstreams (in-use upstreams are protected), with timeouts, retries, HTTP health checks and request signing |
 | API keys | create keys (shown once, stored as a hash), scope them to routes, delete them |
-| Settings | version, config file path, reload from file |
+| Portal | invite API users (the link is shown once), list open invites, revoke them |
+| LLM | each LLM route's token limits, providers (and whether each key variable is set) and redaction, plus tokens used per route and key |
+| Plugins | each plugin's routes, hooks, fuel and timeout, with calls, failures and timeouts |
+| Settings | version, config file path, reload from file, metrics, tracing, the rate-limit store and every certificate with its names and dates |
 
 Security notes:
 
@@ -140,7 +145,9 @@ Security notes:
   attempts wait (one every 6 seconds).
 - The dashboard is plain JavaScript with no third-party code, served with a
   strict Content-Security-Policy, and never renders data as HTML.
-- API key hashes are never returned by the API.
+- API key hashes are never returned by the API, and neither are secrets:
+  JWT keys, tracing collector headers, the Redis password or its variable's
+  name, and LLM provider keys (only whether each is set).
 - Each change is checked in full before it goes live; a bad change is refused
   and nothing changes. Listen addresses need a restart.
 - Deleting a route that some key is limited to alone is refused, since an
@@ -162,9 +169,12 @@ Security notes:
 | Method and path | Does |
 |---|---|
 | `GET /api/status` | version, config file, counts |
-| `GET /api/config` | current config (without key hashes) |
+| `GET /api/config` | current config (without key hashes or other secrets) |
 | `GET /api/stats` | counters per route and the last 200 requests |
 | `GET /api/health` | health of every upstream target |
+| `GET /api/llm/usage` | tokens, requests and refusals per LLM route and consumer |
+| `GET /api/plugins` | each plugin with its calls and failures, and the total of plugin timeouts |
+| `GET /api/certificates` | every certificate in use: listener, names, `not_before`, `not_after` (Unix seconds) and whether it renews soon |
 | `PUT /api/routes/{name}` / `DELETE` | create or replace / remove a route |
 | `PUT /api/upstreams/{name}` / `DELETE` | create or replace / remove an upstream |
 | `POST /api/keys` | create a key: `{"name", "routes"?, "rate_limit"?}`; returns the key once |
@@ -510,6 +520,7 @@ is merged:
 | #39 rate limits shared through Redis | not run: the benchmark route has no rate limit; on limited routes each allowed request adds one to a counter | | | |
 | #40 signed request bodies, lower plugin fuel cap | this build against main, HTTP, median of 5, second run after looking up the route's upstream once (the first read −4%, −2%, −6%). The benchmark route doesn't sign; its only new work is one flag check | 0% | −7% | +2% |
 | #41 plugins off the request threads, a nonce under the signature | this build against main, HTTP, median of 5, on a route without plugins or signing | +7% | −2% | +10% |
+| #42 dashboard for every feature; no false plugin timeouts | not run: the dashboard and admin API are off the request path, and the plugin fix only skips work on plugin routes | | | |
 
 ### Main at 7ff2099, every protocol (Dec 22)
 

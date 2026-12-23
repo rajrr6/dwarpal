@@ -551,6 +551,77 @@ pub fn client_verifier(
     builder.build().map_err(invalid)
 }
 
+/// The certificates the listeners use, by listener, for the admin
+/// dashboard.
+type Registry = std::sync::Mutex<Vec<(String, Arc<CertResolver>)>>;
+
+fn registry() -> &'static Registry {
+    static R: OnceLock<Registry> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// Records which certificate a listener serves, so the dashboard can show
+/// it.
+pub fn register(listener: &str, resolver: &Arc<CertResolver>) {
+    let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
+    r.retain(|(l, _)| l != listener);
+    r.push((listener.to_string(), Arc::clone(resolver)));
+}
+
+/// What the dashboard shows of one listener's certificate.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CertInfo {
+    pub listener: String,
+    /// Names the certificate covers (DNS names in its SAN).
+    pub names: Vec<String>,
+    pub not_before: i64,
+    pub not_after: i64,
+    /// Less than a third of its lifetime is left.
+    pub renew_soon: bool,
+}
+
+fn names_of(key: &CertifiedKey) -> Vec<String> {
+    let Some(leaf) = key.cert.first() else {
+        return Vec::new();
+    };
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(leaf) else {
+        return Vec::new();
+    };
+    cert.subject_alternative_name()
+        .ok()
+        .flatten()
+        .map(|san| {
+            san.value
+                .general_names
+                .iter()
+                .filter_map(|n| match n {
+                    x509_parser::extensions::GeneralName::DNSName(d) => Some(d.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every registered listener's certificate as it is now.
+pub fn summary() -> Vec<CertInfo> {
+    let r = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let now = now();
+    r.iter()
+        .filter_map(|(listener, res)| {
+            let key = res.current();
+            let (from, to) = validity(&key).ok()?;
+            Some(CertInfo {
+                listener: listener.clone(),
+                names: names_of(&key),
+                not_before: from,
+                not_after: to,
+                renew_soon: needs_renewal(from, to, now),
+            })
+        })
+        .collect()
+}
+
 /// The certificate source the config asks for.
 pub fn resolver_for(tls: &ServerTls) -> io::Result<Arc<CertResolver>> {
     match &tls.acme {
@@ -571,6 +642,15 @@ mod tests {
         let key = certified_key(CERT, KEY).unwrap();
         let (from, to) = validity(&key).unwrap();
         assert!(from < to);
+        assert!(
+            names_of(&key).iter().any(|n| n == "localhost"),
+            "{:?}",
+            names_of(&key)
+        );
+        register("test-listener", &CertResolver::new(key));
+        let s = summary();
+        let mine = s.iter().find(|c| c.listener == "test-listener").unwrap();
+        assert_eq!((mine.not_before, mine.not_after), (from, to));
         assert!(certified_key(CERT, b"not a key").is_err());
         assert!(certified_key(b"", KEY).is_err());
     }
