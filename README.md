@@ -10,7 +10,7 @@ service it goes to, whether the caller is allowed in, and whether the caller
 is over its limit. The long-term aim is a gateway with AI-aware traffic
 controls and payments-grade security built in rather than bolted on.
 
-> Status: **v0.2, early.** The core request path works and is tested. It is not
+> Status: **v0.1.0, the first release.** The core request path works and is tested. It is not
 > production-hardened yet. See the [roadmap](#roadmap).
 
 ## What works today
@@ -26,7 +26,9 @@ controls and payments-grade security built in rather than bolted on.
   underscore spelling too (`x_consumer_name`), which many upstreams read as
   the same header. Chunked request trailers are not passed on, and a chunked
   body on HTTP/1.0 is refused.
-- **Load balancing** round robin across targets, with **TCP health checks**.
+- **Load balancing** round robin across targets, with **TCP or HTTP health
+  checks**, connect and read timeouts, and retries on another target for
+  safe methods.
 - **HTTPS, HTTP/2 and HTTP/3 for clients** on a second listener, with your
   certificate and key (`[server.tls]`). HTTP/2 works on both engines,
   HTTP/3 (QUIC, over UDP on the same port) on the core engine. Upstreams
@@ -89,6 +91,28 @@ controls and payments-grade security built in rather than bolted on.
   [Developer portal](#developer-portal).
 - **Hot reload:** edit the config file and reload it from the dashboard or the
   API, with no dropped connections.
+
+## Install
+
+- **Binaries** for Linux x86_64 and arm64 are on the
+  [releases page](https://github.com/rajrr6/dwarpal/releases), each with a
+  SHA-256 file.
+- **Container image** for amd64 and arm64:
+
+  ```sh
+  docker run --rm -p 8080:8080 \
+    -v "$PWD/examples/gateway.toml:/etc/dwarpal/gateway.toml:ro" \
+    ghcr.io/rajrr6/dwarpal:0.1.0
+  ```
+
+- **Kubernetes**, with the Helm chart in [deploy/helm/dwarpal](deploy/helm/dwarpal/README.md):
+
+  ```sh
+  helm install gw oci://ghcr.io/rajrr6/charts/dwarpal --version 0.1.0 -f my-values.yaml
+  ```
+
+  Pods run as a non-root user with a read-only root filesystem. CI installs
+  the chart on a kind cluster and sends requests through it.
 
 ## Quick start
 
@@ -572,6 +596,13 @@ cargo test
 checks routing, auth, header handling and rate limits end to end, and that
 admin API changes and reloads take effect live. The core engine's HTTP
 handling is also fuzzed; see [fuzz/](fuzz/README.md).
+
+To release, set the version in `Cargo.toml` and the chart's `appVersion`,
+add `docs/releases/v<version>.md`, merge, and push the tag `v<version>`.
+The release workflow builds the binaries, the multi-arch image and the
+chart, publishes the image and chart to the GitHub container registry, and
+makes the GitHub release. It also runs as a dry run, publishing nothing, on
+pull requests that change it.
 
 ## License
 

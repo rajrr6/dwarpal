@@ -40,6 +40,48 @@ jobs:
       - run: docker build -t dwarpal:ci .
       - run: docker run --rm -v "$PWD/examples/gateway.toml:/etc/dwarpal/gateway.toml:ro" dwarpal:ci validate --config /etc/dwarpal/gateway.toml
 
+  helm:
+    name: helm chart on a kind cluster
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint --strict deploy/helm/dwarpal
+      - name: Render with every option on
+        run: |
+          helm template t deploy/helm/dwarpal \
+            --set autoscaling.enabled=true \
+            --set ports.admin=9901 --set ports.metrics=9464 \
+            --set 'service.expose={http,metrics}' > /dev/null
+      - name: A port the Service exposes must be in ports
+        run: |
+          if helm template t deploy/helm/dwarpal --set 'service.expose={nope}' 2>err.txt; then
+            echo "expected a failure"; exit 1
+          fi
+          grep -q "not in ports" err.txt
+      - run: docker build -t ghcr.io/rajrr6/dwarpal:ci .
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: dwarpal
+      - run: kind load docker-image ghcr.io/rajrr6/dwarpal:ci --name dwarpal
+      - name: Install the chart
+        run: |
+          helm install gw deploy/helm/dwarpal --wait --timeout 3m \
+            --set image.tag=ci --set image.pullPolicy=Never
+      - name: Send requests through it
+        run: |
+          kubectl port-forward svc/gw-dwarpal 18080:8080 &
+          for i in $(seq 30); do curl -sf http://127.0.0.1:18080/__dwarpal/health && break; sleep 1; done
+          curl -sf http://127.0.0.1:18080/__dwarpal/health
+          # The example route's upstream is not running: the gateway answers 502.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/anything)" = 502
+      - name: Logs
+        if: failure()
+        run: |
+          kubectl get pods -o wide
+          kubectl describe pods
+          kubectl logs -l app.kubernetes.io/name=dwarpal --all-containers --tail=100
+
   acme:
     name: automatic certificates (Pebble, ${{ matrix.challenge }}, ${{ matrix.engine }} engine)
     runs-on: ubuntu-latest

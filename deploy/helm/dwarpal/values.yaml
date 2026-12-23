@@ -1,0 +1,107 @@
+# Copyright 2026 The Dwarpal Authors
+# SPDX-License-Identifier: Apache-2.0
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/rajrr6/dwarpal
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# The gateway's config file (TOML), mounted at /etc/dwarpal/gateway.toml.
+# Changes made in the admin dashboard last until the pod restarts; this
+# value is the source of truth. A change here rolls the pods.
+config: |
+  [server]
+  listen = "0.0.0.0:8080"
+
+  [[upstream]]
+  name = "echo"
+  targets = ["127.0.0.1:9"]
+  health_check_interval_secs = 0
+
+  [[route]]
+  name = "echo"
+  path_prefix = "/"
+  upstream = "echo"
+
+# The ports the config listens on. Keep them in step with `config`.
+ports:
+  http: 8080
+  # https: 8443        # with [server.tls]
+  # admin: 9901        # admin listens on loopback by default: use kubectl port-forward
+  # metrics: 9464      # with [metrics] and allow_remote = true
+
+service:
+  type: ClusterIP
+  annotations: {}
+  # Ports from `ports` to expose on the Service.
+  expose: [http]
+
+# The path [server] health_path answers on (the default unless changed).
+healthPath: /__dwarpal/health
+
+# Extra environment variables, for example LLM provider keys or the Redis
+# password, usually from a Secret.
+env: []
+#  - name: PROVIDER_A_API_KEY
+#    valueFrom: { secretKeyRef: { name: llm-keys, key: provider-a } }
+envFrom: []
+
+# Extra volumes, for example certificates, JWT keys or plugins.
+extraVolumes: []
+#  - name: certs
+#    secret: { secretName: dwarpal-tls }
+extraVolumeMounts: []
+#  - name: certs
+#    mountPath: /etc/dwarpal/tls
+#    readOnly: true
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+  limits:
+    memory: 512Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
