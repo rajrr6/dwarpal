@@ -1164,7 +1164,7 @@ async fn serve<C: AsyncRead + AsyncWrite + Unpin>(
 /// limit and a healthy target. Either the gateway answers it itself, or the
 /// upstream request head is left in `c.out`. The request is not consumed
 /// from `c.buf`.
-fn prepare<'r>(
+async fn prepare<'r>(
     c: &mut Conn,
     head: &ReqHead,
     log: &mut ReqLog,
@@ -1475,26 +1475,28 @@ fn prepare<'r>(
     let mut plugin = None;
     if plugins {
         let key_header = rt.cfg.server.api_key_header.as_str();
-        let headers: Vec<(&str, &str)> = head
+        let headers: Vec<(String, String)> = head
             .hdrs
             .iter()
             .filter(|h| !eq_hdr(slice(b, h.name), key_header))
             .filter_map(|h| {
                 Some((
-                    std::str::from_utf8(slice(b, h.name)).ok()?,
-                    std::str::from_utf8(slice(b, h.value)).ok()?,
+                    std::str::from_utf8(slice(b, h.name)).ok()?.to_string(),
+                    std::str::from_utf8(slice(b, h.value)).ok()?.to_string(),
                 ))
             })
             .collect();
-        let action = rt.plugins.on_request(&crate::plugins::RequestView {
-            method: method_str,
-            path,
-            query: target_str.split_once('?').map(|(_, q)| q),
-            headers: &headers,
-            route: &route.name,
-            consumer: log.consumer.as_deref(),
-            client_ip: &c.client_ip,
-        });
+        let action = Arc::clone(&rt.plugins)
+            .on_request_away(crate::plugins::OwnedRequest {
+                method: method_str.to_string(),
+                path: path.to_string(),
+                query: target_str.split_once('?').map(|(_, q)| q.to_string()),
+                headers,
+                route: route.name.clone(),
+                consumer: log.consumer.clone(),
+                client_ip: c.client_ip.clone(),
+            })
+            .await;
         if let Some(a) = action.respond {
             return Plan::Answer(Answer::Plugin {
                 status: a.status,
@@ -1727,7 +1729,7 @@ pub(crate) fn gateway_sets_response(name: &str) -> bool {
 
 /// Runs the response plugins on an upstream head. `None`: one failed
 /// closed, and the client gets a 500 instead.
-fn plugin_response(
+async fn plugin_response(
     rt: &Runtime,
     log: &ReqLog,
     status: u16,
@@ -1735,22 +1737,24 @@ fn plugin_response(
     hdrs: &[Hdr],
 ) -> Option<crate::plugins::ResponseAction> {
     let route = &rt.cfg.routes[log.route?];
-    let headers: Vec<(&str, &str)> = hdrs
+    let headers: Vec<(String, String)> = hdrs
         .iter()
         .filter(|h| !hop_by_hop(slice(buf, h.name)))
         .filter_map(|h| {
             Some((
-                std::str::from_utf8(slice(buf, h.name)).ok()?,
-                std::str::from_utf8(slice(buf, h.value)).ok()?,
+                std::str::from_utf8(slice(buf, h.name)).ok()?.to_string(),
+                std::str::from_utf8(slice(buf, h.value)).ok()?.to_string(),
             ))
         })
         .collect();
-    let a = rt.plugins.on_response(&crate::plugins::ResponseView {
-        route: &route.name,
-        consumer: log.consumer.as_deref(),
-        status,
-        headers: &headers,
-    });
+    let a = Arc::clone(&rt.plugins)
+        .on_response_away(crate::plugins::OwnedResponse {
+            route: route.name.clone(),
+            consumer: log.consumer.clone(),
+            status,
+            headers,
+        })
+        .await;
     (!a.fail).then_some(a)
 }
 
@@ -2450,7 +2454,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     shared: &Shared,
     worker: &Worker,
 ) -> io::Result<Next> {
-    let mut f = match prepare(c, head, log, rt, shared) {
+    let mut f = match prepare(c, head, log, rt, shared).await {
         Plan::Forward(f) => f,
         Plan::Answer(a) => {
             answer_h1(client, log, &a).await?;
@@ -2604,7 +2608,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     }
     let mut plugin = None;
     if plugins && resp.status != 101 {
-        match plugin_response(rt, log, resp.status, ub, &resp.hdrs) {
+        match plugin_response(rt, log, resp.status, ub, &resp.hdrs).await {
             Some(a) => plugin = Some(a),
             None => {
                 answer_h1(client, log, &plugin_failed()).await?;
@@ -3283,7 +3287,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             return answer_mux(&mut respond, log, &bad_request(message)).await;
         }
     };
-    let mut f = match prepare(&mut c, &req_head, log, rt, shared) {
+    let mut f = match prepare(&mut c, &req_head, log, rt, shared).await {
         Plan::Forward(f) => f,
         Plan::Answer(a) => return answer_mux(&mut respond, log, &a).await,
     };
@@ -3388,7 +3392,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
     }
     let mut plugin = None;
     if f.plugins {
-        match plugin_response(rt, log, resp.status, ub, &resp.hdrs) {
+        match plugin_response(rt, log, resp.status, ub, &resp.hdrs).await {
             Some(a) => plugin = Some(a),
             None => return answer_mux(&mut respond, log, &plugin_failed()).await,
         }
@@ -3889,7 +3893,16 @@ pub mod fuzzing {
         };
         let mut log = ReqLog::new();
         let rt = shared.current();
-        match prepare(&mut c, &head, &mut log, &rt, shared) {
+        // Without plugins, `prepare` never waits, so one poll finishes it.
+        let plan = {
+            let fut = std::pin::pin!(prepare(&mut c, &head, &mut log, &rt, shared));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            match fut.poll(&mut cx) {
+                Poll::Ready(p) => p,
+                Poll::Pending => panic!("prepare waited on plugins, which fuzzing doesn't load"),
+            }
+        };
+        match plan {
             Plan::Forward(_) => Some(c.out),
             Plan::Answer(_) => None,
         }

@@ -47,7 +47,7 @@ pub struct Runtime {
     pub llm: Option<Llm>,
     /// WebAssembly plugins, compiled from their files when this runtime
     /// was built.
-    pub plugins: Plugins,
+    pub plugins: Arc<Plugins>,
     /// Each route's client address lists, by route index; `None` for a
     /// route without lists.
     pub ip_rules: Vec<Option<crate::iplist::IpRules>>,
@@ -123,7 +123,7 @@ impl Runtime {
                 signers.insert(u.name.clone(), Arc::new(crate::signing::load_secret(path)?));
             }
         }
-        let plugins = Plugins::load(&cfg.plugins).map_err(std::io::Error::other)?;
+        let plugins = Arc::new(Plugins::load(&cfg.plugins).map_err(std::io::Error::other)?);
         let ip_rules = cfg
             .routes
             .iter()

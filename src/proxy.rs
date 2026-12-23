@@ -638,22 +638,24 @@ impl ProxyHttp for Gateway {
         if rt.plugins.applies_to(&route.name) {
             let key_header = rt.cfg.server.api_key_header.as_str();
             let req = session.req_header();
-            let headers: Vec<(&str, &str)> = req
+            let headers: Vec<(String, String)> = req
                 .headers
                 .iter()
                 .filter(|(n, _)| !crate::fastcore::eq_hdr(n.as_str().as_bytes(), key_header))
-                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
                 .collect();
             let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
-            let action = rt.plugins.on_request(&crate::plugins::RequestView {
-                method: req.method.as_str(),
-                path: req.uri.path(),
-                query: req.uri.query(),
-                headers: &headers,
-                route: &route.name,
-                consumer: ctx.consumer.as_deref(),
-                client_ip: &ip,
-            });
+            let action = Arc::clone(&rt.plugins)
+                .on_request_away(crate::plugins::OwnedRequest {
+                    method: req.method.as_str().to_string(),
+                    path: req.uri.path().to_string(),
+                    query: req.uri.query().map(str::to_string),
+                    headers,
+                    route: route.name.clone(),
+                    consumer: ctx.consumer.clone(),
+                    client_ip: ip,
+                })
+                .await;
             if let Some(a) = action.respond {
                 ctx.outcome = "plugin";
                 let mut h = ResponseHeader::build(a.status, Some(a.headers.len() + 2))?;
@@ -978,17 +980,19 @@ impl ProxyHttp for Gateway {
         if let Some(route) = ctx.route.map(|i| &rt.cfg.routes[i])
             && rt.plugins.applies_to(&route.name)
         {
-            let headers: Vec<(&str, &str)> = upstream_response
+            let headers: Vec<(String, String)> = upstream_response
                 .headers
                 .iter()
-                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
                 .collect();
-            let a = rt.plugins.on_response(&crate::plugins::ResponseView {
-                route: &route.name,
-                consumer: ctx.consumer.as_deref(),
-                status: upstream_response.status.as_u16(),
-                headers: &headers,
-            });
+            let a = Arc::clone(&rt.plugins)
+                .on_response_away(crate::plugins::OwnedResponse {
+                    route: route.name.clone(),
+                    consumer: ctx.consumer.clone(),
+                    status: upstream_response.status.as_u16(),
+                    headers,
+                })
+                .await;
             if a.fail {
                 ctx.outcome = "plugin_failed";
                 return Err(Error::explain(HTTPStatus(500), "a gateway plugin failed"));
