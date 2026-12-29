@@ -23,6 +23,8 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         auth: AuthMode::None,
         jwt_issuers: Vec::new(),
         rate_limit: None,
+        ip_rate_limit: None,
+        total_rate_limit: None,
         allow_ips: Vec::new(),
         deny_ips: Vec::new(),
     }

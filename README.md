@@ -371,6 +371,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `health_path` | path the gateway answers itself (default `/__dwarpal/health`) |
 | | `api_key_header` | header that carries the key (default `x-api-key`) |
 | | `consumer_header` | header set for the upstream (default `x-consumer-name`). Beside it the gateway sets `x-consumer-auth` to `api_key`, `jwt:<issuer>` or `mtls`, because an API key, a token's subject and a client certificate can share a name: an upstream that authorizes by consumer should check both |
+| | `trusted_proxies` | load balancers or proxies in front of the gateway, as addresses or CIDR blocks. For a connection from one of them, the client's address (for rate limits, `ip_rate_limit` and `allow_ips`/`deny_ips`) is the rightmost `X-Forwarded-For` entry that is not itself listed. Empty (default): the connection's peer |
 | | `grace_period_secs` | after SIGTERM, seconds to keep accepting connections while a load balancer drains (default `0`) |
 | | `shutdown_timeout_secs` | then, seconds in-flight requests get to finish (default `5`) |
 | | `access_log` | one JSON log line per request on stdout (default `true`) |
@@ -425,8 +426,10 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `strip_prefix` | remove `path_prefix` before forwarding |
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
-| | `rate_limit` | `{ requests_per_second, burst }` |
-| | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer |
+| | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
+| | `ip_rate_limit` | a limit for each client address, checked before the API key, token or certificate, so failed sign-ins count too |
+| | `total_rate_limit` | one limit for the whole route, shared by every caller, on top of each caller's own; a caller it refuses keeps its own token |
+| | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer, or read past `server.trusted_proxies` |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
 | | `routes` | routes this key may call (empty = all) |
 | | `rate_limit` | replaces the route's limit for this consumer |
@@ -497,7 +500,7 @@ a `message` and the `request_id`:
 | 405 | `method_not_allowed` | path matches, method doesn't |
 | 401 | `unauthorized` | key, token or client certificate missing or wrong (for tokens, with `WWW-Authenticate: Bearer error="invalid_token"`) |
 | 403 | `forbidden` | key, token or certificate valid but not allowed on this route |
-| 429 | `rate_limited` | over the limit; see `Retry-After` |
+| 429 | `rate_limited` | over the limit; see `Retry-After` and `RateLimit-Reset` (seconds until the bucket is full) |
 | 502/503 | | upstream unreachable or no healthy target |
 
 ## Benchmarks
