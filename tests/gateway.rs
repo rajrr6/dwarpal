@@ -111,6 +111,11 @@ fn start_gateway(engine: &str, backend: u16, dead: u16) -> Gateway {
 
 /// As `start_gateway`, with `extra` TOML at the end of the config.
 fn start_gateway_with(engine: &str, backend: u16, dead: u16, extra: &str) -> Gateway {
+    start_gateway_full(engine, backend, dead, "", extra)
+}
+
+/// As `start_gateway_with`, with `server` TOML added to `[server]`.
+fn start_gateway_full(engine: &str, backend: u16, dead: u16, server: &str, extra: &str) -> Gateway {
     let port = free_port();
     let admin = free_port();
     let tls_port = free_port();
@@ -126,6 +131,7 @@ fn start_gateway_with(engine: &str, backend: u16, dead: u16, extra: &str) -> Gat
 listen = "127.0.0.1:{port}"
 threads = 2
 engine = "{engine}"
+{server}
 
 [server.tls]
 listen = "127.0.0.1:{tls_port}"
@@ -392,6 +398,84 @@ fn end_to_end(engine: &str) {
     let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
     assert_eq!(v["error"], "upstream_error");
     assert_eq!(v["request_id"].as_str(), r.header("x-request-id"));
+}
+
+#[test]
+fn rate_limits_by_client_and_route_core() {
+    rate_limits_by_client_and_route("core");
+}
+
+#[test]
+fn rate_limits_by_client_and_route_pingora() {
+    rate_limits_by_client_and_route("pingora");
+}
+
+/// Behind a trusted proxy, limits count the client named in
+/// `X-Forwarded-For`, IPv6 by /64; `ip_rate_limit` counts failed sign-ins;
+/// `total_rate_limit` caps a route for everyone.
+fn rate_limits_by_client_and_route(engine: &str) {
+    let backend = start_echo_backend();
+    let dead = free_port();
+    let gw = start_gateway_full(
+        engine,
+        backend,
+        dead,
+        r#"trusted_proxies = ["127.0.0.1"]"#,
+        r#"
+[[route]]
+name = "anon"
+path_prefix = "/anon"
+upstream = "echo"
+rate_limit = { requests_per_second = 0.01, burst = 1 }
+
+[[route]]
+name = "guarded"
+path_prefix = "/guarded"
+upstream = "echo"
+auth = "api_key"
+ip_rate_limit = { requests_per_second = 0.01, burst = 2 }
+
+[[route]]
+name = "shared"
+path_prefix = "/shared"
+upstream = "echo"
+rate_limit = { requests_per_second = 0.01, burst = 5 }
+total_rate_limit = { requests_per_second = 0.01, burst = 2 }
+"#,
+    );
+    let p = gw.port;
+    let get = |path: &str, xff: &str, key: Option<&str>| {
+        let mut h = vec![("x-forwarded-for", xff)];
+        if let Some(k) = key {
+            h.push(("x-api-key", k));
+        }
+        request(p, "GET", path, &h).unwrap()
+    };
+    let r = get("/anon", "1.1.1.1", None);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("ratelimit-remaining"), Some("0"));
+    assert_eq!(r.header("ratelimit-reset"), Some("100"));
+    let r = get("/anon", "1.1.1.1", None);
+    assert_eq!(r.status, 429);
+    assert_eq!(r.header("ratelimit-reset"), Some("100"));
+    assert_eq!(get("/anon", "2.2.2.2", None).status, 200);
+    // The client can't pick its address by writing one first.
+    assert_eq!(get("/anon", "9.9.9.9, 1.1.1.1", None).status, 429);
+    // One IPv6 /64 is one client.
+    assert_eq!(get("/anon", "2001:db8:1:2::1", None).status, 200);
+    assert_eq!(get("/anon", "2001:db8:1:2::99", None).status, 429);
+    assert_eq!(get("/anon", "2001:db8:1:3::1", None).status, 200);
+
+    // Failed sign-ins count against the address.
+    assert_eq!(get("/guarded", "3.3.3.3", Some("wrong")).status, 401);
+    assert_eq!(get("/guarded", "3.3.3.3", Some("wrong")).status, 401);
+    assert_eq!(get("/guarded", "3.3.3.3", Some(KEY)).status, 429);
+    assert_eq!(get("/guarded", "3.3.3.4", Some(KEY)).status, 200);
+
+    // Two callers spend the route's burst; a third is refused.
+    assert_eq!(get("/shared", "4.4.4.4", None).status, 200);
+    assert_eq!(get("/shared", "5.5.5.5", None).status, 200);
+    assert_eq!(get("/shared", "6.6.6.6", None).status, 429);
 }
 
 /// Answers once per connection in HTTP/1.0, with no length: the body ends

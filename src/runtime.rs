@@ -51,6 +51,8 @@ pub struct Runtime {
     /// Each route's client address lists, by route index; `None` for a
     /// route without lists.
     pub ip_rules: Vec<Option<crate::iplist::IpRules>>,
+    /// `server.trusted_proxies`, parsed. Empty: the peer is the client.
+    pub trusted_proxies: Vec<crate::iplist::Block>,
 }
 
 impl fmt::Debug for Runtime {
@@ -130,8 +132,16 @@ impl Runtime {
             .map(|r| crate::iplist::IpRules::new(&r.allow_ips, &r.deny_ips))
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
+        let trusted_proxies = cfg
+            .server
+            .trusted_proxies
+            .iter()
+            .map(|p| crate::iplist::Block::parse(p))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)?;
         let rt = Runtime {
             ip_rules,
+            trusted_proxies,
             llm,
             plugins,
             router: Router::new(&cfg.routes),
