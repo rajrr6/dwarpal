@@ -18,7 +18,8 @@
     return n;
   }
 
-  // A table with these column headings; returns { table, tbody }.
+  // A table with these column headings, in a wrapper that scrolls
+  // sideways on narrow screens; returns { table: wrapper, tbody }.
   function table(headings) {
     const t = make("table");
     const tr = make("tr");
@@ -27,7 +28,9 @@
     thead.appendChild(tr);
     const tbody = make("tbody");
     t.append(thead, tbody);
-    return { table: t, tbody };
+    const wrap = make("div", null, "table-wrap");
+    wrap.appendChild(t);
+    return { table: wrap, tbody };
   }
 
   // A definition list from [label, value] pairs.
@@ -90,7 +93,7 @@
         cell(tr, i.name);
         cell(tr, joinOr(i.routes, "all key routes"));
         cell(tr, limitText(i.rate_limit) || "route's limit");
-        cell(tr, i.expires);
+        cell(tr, isNaN(Date.parse(i.expires)) ? i.expires : date(Date.parse(i.expires) / 1000), "num");
         cell(tr, i.expired ? "expired" : "open", i.expired ? "bad" : "ok");
         const td = cell(tr, "");
         button(td, "Revoke", "danger", () => revoke(i.name));
