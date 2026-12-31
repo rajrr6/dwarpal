@@ -12,7 +12,8 @@
 - **Room to grow** into AI-aware traffic control and payments-grade security
   without a rewrite.
 
-Non-goals so far: a database or clustering. Config stays one file.
+Non-goals so far: a database. Config stays one file per gateway; a fleet
+shares it through a store (see Fleets below).
 
 ## Engines
 
@@ -107,6 +108,55 @@ it. An admin change is refused (409 `config_file_changed`) if the file no
 longer matches, so hand edits are never overwritten; reloading takes them in
 and clears the refusal. A save keeps the file's permissions and writes
 through a symlink.
+
+A fleet's gateways also take changes from their site's store; see Fleets.
+
+Upstream targets given as host names are looked up again every
+`dns_refresh_secs` (default 30) by a background task, on a blocking
+thread. When an upstream's addresses change, a new runtime is built under
+the same write lock with a new balancer for that upstream only (its health
+and breaker state start over, and it is checked before going live); the
+config and the file stay as they are. A lookup that fails keeps the old
+addresses. The new runtime is dropped if the config changed meanwhile, and
+the next round looks again.
+
+### Fleets and disaster recovery
+
+`src/cluster.rs`. Each site has a store (Redis or Valkey) with three keys:
+`tag` (`epoch.version.role`), `state` (the config as TOML, with its epoch,
+version, role, writer and an HMAC-SHA256 over all of it with the fleet's
+secret) and `nodes` (a hash of heartbeats).
+
+- **A change** runs the usual apply (validate, build, check new upstreams),
+  then writes `state` with a compare-and-set on `tag` (a Lua script), then
+  saves the file and goes live. A gateway that hasn't picked up the latest
+  version yet, or loses the race, gets 409 `cluster_changed`; a store that
+  can't be reached refuses the change (503), so no gateway drifts alone.
+- **Sync**, every `sync_secs`: read `tag`; on a new one read `state`, check
+  the signature, parse and validate, and take this machine's own parts
+  (`[server]`, `[metrics]`, `[tracing]`, `[rate_limit_store]`, `[cluster]`,
+  and the listen and TLS settings of `[admin]` and `[portal]`) from the
+  running config. If the result differs it is applied like a reload and
+  saved, unless the file was edited by hand meanwhile. A config older than
+  one this gateway just wrote is dropped. Then the heartbeat is written and
+  both sites' heartbeats read for the fleet view.
+- **At start** a gateway reads its site's store on a runtime of its own and
+  starts with that config if it is good, so it never serves an old one.
+- **Standby**: before its own store, each gateway reads the peer store; a
+  newer primary config is copied, re-signed, into its own store with the
+  same compare-and-set (one gateway of the site wins, the rest see it
+  done), and then picked up as above. Changes are refused.
+- **Promote** writes the site's own store as primary with epoch
+  `max(own, peer) + 1` and the newest config either has, then, if the peer
+  store answers, rewrites it as standby with that epoch. A primary that
+  reads a peer primary with a higher epoch marks its own site standby, so
+  an old primary that comes back, or was only cut off, steps down by
+  itself.
+- **Idempotency keys** go to the site's store too: a Lua script claims a new
+  key and counts it against the caller's quota, and its answer (or unknown, or free) is written there afterwards,
+  so another gateway answers a retry the same way. Four connections are
+  used in turn; after a failure the store is skipped for 5 seconds and
+  each gateway uses its own keys.
 
 ### Certificates
 
@@ -209,6 +259,31 @@ is the TCP peer, so behind a load balancer it is the balancer's; an IPv4
 address mapped into IPv6 counts as IPv4. Lists are parsed once per config,
 and a block with bits past its prefix (`10.0.0.1/8`) is refused as a typo.
 
+### Request shaping
+
+A route's `cors`, `request_headers`, `response_headers`, `rewrite`,
+`redirect`, `https_only` and `max_body_bytes` are compiled once per config
+into a `shaping::Shape` (`src/shaping.rs`), which both engines ask. Right
+after the address checks and before any sign-in, it may answer the request
+itself: a redirect, or a CORS preflight (an `OPTIONS` preflight that the
+route's methods don't allow is matched by the method it asks about). A
+body whose `content-length` is over the limit gets 413 there too; the core
+engine reads a chunked body whole up to the limit, and Pingora counts it as
+it streams. Header changes come out as the same set/remove lists plugins
+produce, merged with a plugin's (the plugin wins), so each engine applies
+them where it already applies a plugin's. Names the gateway writes itself
+are refused in config. A path rewrite runs on the path after
+`strip_prefix`, and its result must pass the same canonical-path check as a
+request's.
+
+With `compress`, `Shape::compression` decides per answer from the
+request's `accept-encoding` and the answer's type, length and coding. The
+core engine then takes the body's own framing off piece by piece, runs
+each piece through a flushed brotli or gzip encoder and sends it chunked
+(or as HTTP/2 and HTTP/3 data). On Pingora the route turns on Pingora's own
+compression module, gzip only (its brotli stream is never finished), and
+the same decision turns it off again for an answer it shouldn't touch.
+
 ### Health checks
 
 Each upstream with `health_check_interval_secs` above 0 is checked in the
@@ -218,6 +293,109 @@ sends `GET <path>` with the upstream's TLS settings and passes on 2xx or
 out and pass `health_check_successes` in a row to come back. A target out
 of service gets no requests and no retries; when every target is out the
 route answers 503. Both engines share the same checker.
+
+### Picking a target
+
+Each upstream keeps one Pingora `LoadBalancer`, which owns the resolved
+targets, their weights and their health checks. `balance = "round_robin"`
+(the default) is that balancer's weighted round robin, unchanged.
+`least_connections` and `hash` pick from the same targets and health in
+`src/balance.rs`:
+
+- `least_connections` counts requests in flight per target, from the first
+  byte sent until the answer has been passed on, and picks the lowest
+  count for the target's weight. The scan starts one place further on for
+  each request, so ties spread out. Only these upstreams pay for the count.
+- `hash` places each target on a ring, 160 points for the heaviest target
+  and fewer in proportion for lighter ones, with FNV-1a, so every gateway
+  sends a key to the same target. A request goes to the first point at or
+  after its key's hash, or on round the ring past targets that are down.
+  Losing a target moves only the keys it had. A request with no key (the
+  header or cookie is missing) goes round robin.
+
+Retries pick another target the same way, skipping the ones this request
+tried; a retried hash request is not sticky.
+
+### Circuit breaker
+
+Health checks find a dead target every few seconds; the circuit breaker
+reacts to the requests themselves, like Envoy's outlier detection. Each
+target counts failed requests in a row: a connection error, a timeout or
+an answer in `failure_statuses`. At `failures` its circuit opens and it is
+passed over for `open_secs`, and a `circuit_open` line goes to stdout. When
+it comes back it is on probation: one failure opens it again, for
+`open_secs` times the number of openings in a row (at most ten), and one
+success closes it for good. Answers to requests that were already in flight
+when it opened are ignored.
+
+The breaker never opens more than `max_open_percent` of the targets, so an
+upstream with one target is never opened, and when every closed target is
+down or tried, an open one is used rather than answering 503. The fast core
+counts in `exchange` for every try; the Pingora engine counts in
+`fail_to_connect`, `error_while_proxy` (not when Pingora only replaces a
+pooled connection the target had closed) and `upstream_response_filter`.
+An upstream without `circuit_breaker` pays nothing.
+
+### Idempotency keys
+
+`src/idempotency.rs` keeps, per route and consumer (`api_key:alice`,
+`jwt:<issuer>:sub`, or `ip:<peer>` on an open route), each key's request
+fingerprint (SHA-256 over method, path and query, body) and state: in
+progress, done with the answer, or unknown. A request with a key is read
+whole first, like `sign_body` (on the Pingora engine, up to 64 KiB). Then:
+
+- a new key is marked in progress and the request goes on; the answer's
+  status, end-to-end headers and body are teed off as they pass to the
+  client (the fast core through the same tap the LLM token counter uses,
+  Pingora in `upstream_response_body_filter`), and kept once the body is
+  through;
+- the same key and fingerprint is answered from the kept answer with
+  `idempotent-replayed: true`;
+- a different fingerprint gets 422, a key in progress 409.
+
+The failure cases are what make it safe for payments. If no target could
+be connected to (refused, connect timeout, no healthy target) nothing was
+sent, so the key is freed and a retry goes through. Any other failure
+after the request was sent (a read timeout, a reset mid-answer, an answer
+too large to keep) marks the key unknown, and retries get 409 until it
+expires: the upstream may have carried the request out, and only the
+client can find out. A dropped ticket defaults to unknown, so a panic or
+cancelled task can never free a key that reached the upstream.
+
+The store holds at most 1,000,000 keys and 256 MiB of answers. A key is
+never dropped before its TTL, because a dropped key lets a retry through a
+second time: when the store is full a new key is refused with 503 until
+old ones expire, and an answer with no room left is not kept, so its key's
+outcome is unknown. Each caller (route and consumer, or client address
+past trusted proxies) has its own quota, `max_keys_per_caller`, past
+which it gets 429, so one caller can't fill the store for everyone. An
+upstream 429 or 503 frees the key. Tickets carry their entry's sequence
+number, so a request that outlives its TTL never changes a newer entry
+for the same key. It lives in `Shared`, so a config reload keeps it, and in
+one gateway's memory: a fleet needs a consumer's requests on one gateway
+until keys can be shared.
+
+### Canary releases and mirroring
+
+A route's `canary` is decided once per request, before a target is
+picked: a forcing header wins; then a `sticky_on` key's FNV-1a hash mod
+100, or, without one, a turn counter (turn × 37 mod 100, so 10% is every
+tenth request rather than ten in a row). The rest of the request, signing,
+`sign_body`, retries, the circuit breaker, runs against the upstream
+chosen. A canary with no healthy target is skipped, so a broken release
+never takes traffic down. LLM routes pick upstreams by model and refuse
+`canary` and `mirror`.
+
+`mirror` copies GET, HEAD and OPTIONS requests without a body, on both
+engines; a request that changes something is never copied, since a mirror
+that shares data with the real upstream would carry it out twice. The copy
+is the request as sent upstream, rewritten to `connection: close` and
+marked `x-dwarpal-mirror: 1`, without `x-dwarpal-signature` (made for the
+route's own upstream, so a test system could replay it there) and, for a
+TLS mirror, with the mirror's own name as `host`. It goes to a target of
+the mirror upstream on a spawned task with a 30 s limit; the answer is read
+and dropped. A global cap of 256 copies in flight means a slow mirror sheds
+copies instead of holding memory. A copy is made once per request, not per retry.
 
 ### Upstream timeouts and retries
 
@@ -348,6 +526,37 @@ redacted body (the core engine writes it after the head; Pingora swaps it in
 config with a size limit, and the regex engine runs in linear time, so a
 pattern can't stall a worker.
 
+### Budgets, prompt cache and prompt checks
+
+`Llm::check` runs, in order: the guard (on the text a person sent, before
+redaction), redaction, `max_tokens_per_request`, the prompt cache, the
+provider pick, the budget and the token bucket. So a blocked prompt is never
+answered from the cache, and a cached answer is served even when every
+provider is down, without using tokens or money.
+
+- Money is counted in micro-dollars (a price in dollars per million tokens
+  is micro-dollars per token), in `Window`s per `route|who` and `route|*`
+  that reset on the UTC day and month. A request reserves its estimate's
+  cost on both and `finish` replaces it with the reported cost. The two
+  windows are `Arc<Mutex>`s taken out of the map first and locked key then
+  route, so no map shard lock is held across both.
+- The cache key is SHA-256 over scope (the caller, or nothing when
+  shared), method, path and the body sent on. `finish` keeps a whole 200
+  JSON answer with no `content-encoding`; the `Ticket` already holds such a
+  body (up to 1 MiB) for its usage. A hit is `Decision::Respond`, which the
+  core engine writes as `Answer::Plugin` and Pingora writes itself.
+- Budgets, cache and tool counts live in `llm::State`, kept across reloads.
+
+### MCP routes
+
+`[[mcp.route]]` rides the LLM path: `Runtime::llm` is built when `[llm]` or
+`[mcp]` is set, and `Llm::applies(route, method)` is true for a `POST` on an
+MCP route, so both engines read and check its body the same way and send it
+on with a length. `src/mcp.rs` holds the rules; a refused call is
+`Decision::Respond` with a JSON-RPC error. MCP tickets count nothing, so
+`feed` and `finish` skip them. Answers are not read, so `tools/list` is not
+filtered and server-sent events pass untouched.
+
 ### Plugins
 
 `src/plugins.rs` runs WebAssembly plugins (wasmi, no imports, a fresh
@@ -378,7 +587,7 @@ keeps its pool thread until its fuel runs out, which the fuel cap
 | 1 | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
 | 2 (this) | admin dashboard and API, hot reload, live stats, audit log |
 | next | developer portal; Prometheus metrics, timeouts and retries, HTTP health checks |
-| 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, PII redaction |
+| 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, prompt cache, prompt checks, PII redaction, MCP tool rules |
 | 4 | Security: mTLS, HMAC request signing, JWT, IP allow lists, audit log |
 | 5 | WebAssembly plugins, shared rate-limit store |
 

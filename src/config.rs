@@ -29,6 +29,10 @@ pub struct Config {
     /// Token limits and provider routing for LLM APIs. Off when missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmConfig>,
+    /// Tool rules and limits for routes that front MCP servers. Off when
+    /// missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpConfig>,
     #[serde(default, rename = "upstream")]
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default, rename = "route")]
@@ -46,6 +50,960 @@ pub struct Config {
     /// instance limits on its own) when this section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_store: Option<RateLimitStoreConfig>,
+    /// Alert rules on the gateway's traffic, sent by email. Off when this
+    /// section is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<AlertsConfig>,
+    /// Projects (modules) that routes belong to. The dashboard shows and
+    /// manages each one on its own or all of them together.
+    #[serde(default, rename = "project", skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectConfig>,
+    /// The global policy: settings for every route. See [`crate::policy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::policy::PolicyConfig>,
+    /// Policy templates of your own, next to the built-in ones.
+    #[serde(
+        default,
+        rename = "policy_template",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub policy_templates: Vec<crate::policy::PolicyTemplate>,
+    /// Several gateways sharing one config through a store, and a standby
+    /// site for disaster recovery. Off (this gateway stands alone) when
+    /// this section is missing. See [`crate::cluster`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterConfig>,
+    /// Access to the Kubernetes API, for upstreams found from Kubernetes
+    /// services and for routes from Gateway API objects. See
+    /// [`crate::kube`] and [`crate::gateway_api`]. Belongs to this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<KubernetesConfig>,
+}
+
+/// `[kubernetes]`: where the Kubernetes API is and what to take from it.
+/// Inside a pod every field can be left out: the API address, token,
+/// certificate authority and namespace come from the pod's service
+/// account.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesConfig {
+    /// The API server, such as `https://10.0.0.1:443`. Empty: from
+    /// `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_url: String,
+    /// A file holding the bearer token. It is read again on each call, so
+    /// a rotated service account token is picked up.
+    #[serde(
+        default = "default_kube_token",
+        skip_serializing_if = "is_default_kube_token"
+    )]
+    pub token_file: String,
+    /// The API server's certificate authority, PEM. Empty or missing file:
+    /// the system's trusted certificates.
+    #[serde(
+        default = "default_kube_ca",
+        skip_serializing_if = "is_default_kube_ca"
+    )]
+    pub ca_file: String,
+    /// The namespace upstreams look in when they name none. Empty: the
+    /// pod's own namespace, else `default`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
+    /// Serve the Gateway API: take routes from HTTPRoutes attached to
+    /// Gateways of this GatewayClass. Empty: off.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gateway_class: String,
+    /// The `controllerName` a GatewayClass must give to be served.
+    #[serde(
+        default = "default_controller_name",
+        skip_serializing_if = "is_default_controller_name"
+    )]
+    pub controller_name: String,
+    /// Seconds between reads of Gateway API objects, 1 to 300.
+    #[serde(
+        default = "default_kube_sync",
+        skip_serializing_if = "is_default_kube_sync"
+    )]
+    pub sync_secs: u64,
+    /// Write `status` on GatewayClasses, Gateways and HTTPRoutes, so
+    /// `kubectl` shows whether each was accepted and why not.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub write_status: bool,
+}
+
+pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+fn default_kube_token() -> String {
+    format!("{SERVICE_ACCOUNT_DIR}/token")
+}
+fn is_default_kube_token(s: &str) -> bool {
+    s == default_kube_token()
+}
+fn default_kube_ca() -> String {
+    format!("{SERVICE_ACCOUNT_DIR}/ca.crt")
+}
+fn is_default_kube_ca(s: &str) -> bool {
+    s == default_kube_ca()
+}
+fn default_controller_name() -> String {
+    "dwarpal.dev/gateway-controller".to_string()
+}
+fn is_default_controller_name(s: &str) -> bool {
+    s == default_controller_name()
+}
+fn default_kube_sync() -> u64 {
+    5
+}
+fn is_default_kube_sync(s: &u64) -> bool {
+    *s == default_kube_sync()
+}
+fn is_yes(b: &bool) -> bool {
+    *b
+}
+
+impl Default for KubernetesConfig {
+    fn default() -> Self {
+        KubernetesConfig {
+            api_url: String::new(),
+            token_file: default_kube_token(),
+            ca_file: default_kube_ca(),
+            namespace: String::new(),
+            gateway_class: String::new(),
+            controller_name: default_controller_name(),
+            sync_secs: default_kube_sync(),
+            write_status: true,
+        }
+    }
+}
+
+/// Where an upstream finds more targets, on top of `targets`, looked up
+/// again every `refresh_secs`. A lookup that fails, or finds nothing,
+/// keeps the targets the last good one found.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    pub kind: DiscoveryKind,
+    /// `kubernetes`: the Service's name. `consul`: the service's name.
+    /// `dns_srv`: the SRV name, such as `_http._tcp.api.example.com`.
+    pub service: String,
+    /// `kubernetes`: the Service's namespace. Empty: `[kubernetes]
+    /// namespace`, else the pod's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
+    /// `kubernetes`: the Service port, by name or number. Empty: the
+    /// Service's only port.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub port: String,
+    /// `consul`: the agent's address. Default `http://127.0.0.1:8500`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+    /// `consul`: only instances with this tag.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag: String,
+    /// `consul`: the datacenter. Empty: the agent's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub datacenter: String,
+    /// `consul`: the environment variable holding an ACL token.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token_env: String,
+    /// Seconds between lookups, 1 to 3600.
+    #[serde(
+        default = "default_discovery_refresh",
+        skip_serializing_if = "is_default_discovery_refresh"
+    )]
+    pub refresh_secs: u64,
+}
+
+fn default_discovery_refresh() -> u64 {
+    10
+}
+fn is_default_discovery_refresh(s: &u64) -> bool {
+    *s == default_discovery_refresh()
+}
+
+/// Where [`DiscoveryConfig`] looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryKind {
+    /// The ready endpoints of a Kubernetes Service, from its
+    /// EndpointSlices.
+    Kubernetes,
+    /// The instances of a Consul service that pass their health checks.
+    Consul,
+    /// DNS SRV records: each target's host, port and weight, lowest
+    /// priority only.
+    DnsSrv,
+}
+
+/// Names of routes and upstreams made from Kubernetes objects start with
+/// this; others may not.
+pub const KUBERNETES_PREFIX: &str = "k8s.";
+
+/// Which Kubernetes object a route or upstream was made from, such as
+/// `HTTPRoute shop/orders`. Such routes and upstreams belong to this
+/// gateway alone: they are never written to the config file or shared with
+/// a fleet, and are made again from the cluster after each change there.
+pub type KubernetesSource = Option<String>;
+
+/// Which part a site plays when its store is first set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SiteRole {
+    /// Takes config changes and passes them to every gateway of the site,
+    /// and to the standby site.
+    #[default]
+    Primary,
+    /// Follows the primary site's config, takes no changes of its own, and
+    /// can be promoted to primary when that site is lost.
+    Standby,
+}
+
+/// `[cluster]`: this gateway's place in a fleet.
+///
+/// Everything in the config is shared by the gateways of a fleet except
+/// what belongs to one machine: `[server]`, `[metrics]`, `[tracing]`,
+/// `[rate_limit_store]`, `[cluster]` itself, and the `listen`, `tls` and
+/// `allow_remote` settings of `[admin]` and `[portal]`. Those always come
+/// from this gateway's own file.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterConfig {
+    /// This gateway's name in the fleet view. Default: the host name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node: String,
+    /// Name of this gateway's site (data centre or region), such as
+    /// `mumbai`. Every gateway of a site shares its store.
+    pub site: String,
+    /// `host:port` of this site's Redis (or Valkey) server, where the
+    /// site's config and its gateways' heartbeats are kept. Plain TCP:
+    /// keep it on a private network.
+    pub store: String,
+    /// Environment variable holding the store's password, sent with AUTH.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_env: String,
+    /// For disaster recovery: `host:port` of the other site's store. A
+    /// standby site copies the primary's config from it; a primary uses it
+    /// to notice that the other site was promoted while it was away.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peer_store: String,
+    /// Environment variable holding the peer store's password.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peer_password_env: String,
+    /// The part this site plays when its store is empty: `primary` (the
+    /// default) or `standby`. After that the store remembers the site's
+    /// role, and only a promotion changes it.
+    #[serde(default, skip_serializing_if = "is_default_role")]
+    pub role: SiteRole,
+    /// Environment variable holding the fleet's secret, 32 bytes or more,
+    /// the same on every gateway of both sites. Every config put in a
+    /// store is signed with it, and one with a wrong signature is never
+    /// applied, so write access to the store alone can't change the
+    /// gateways.
+    pub secret_env: String,
+    /// Start of every key the gateway writes.
+    #[serde(default = "default_cluster_prefix")]
+    pub key_prefix: String,
+    /// How often, in seconds, each gateway looks for a new config and
+    /// reports that it is alive.
+    #[serde(default = "default_cluster_sync")]
+    pub sync_secs: u64,
+    /// Address of this gateway's dashboard, linked from the fleet view.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub admin_url: String,
+}
+
+fn is_default_role(r: &SiteRole) -> bool {
+    *r == SiteRole::Primary
+}
+
+fn default_cluster_prefix() -> String {
+    "dwarpal:cluster:".to_string()
+}
+
+fn default_cluster_sync() -> u64 {
+    2
+}
+
+fn validate_cluster(c: &ClusterConfig) -> Result<(), ConfigError> {
+    let node_ok = c.node.is_empty() || valid_name(&c.node);
+    if !node_ok {
+        return err("cluster.node may use only letters, digits, - _ .");
+    }
+    if !valid_name(&c.site) {
+        return err("cluster.site must be a name of letters, digits, - _ .");
+    }
+    let addr_ok = |a: &str| {
+        a.rsplit_once(':')
+            .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p != 0))
+    };
+    if !addr_ok(&c.store) {
+        return err(format!("cluster.store '{}' must be host:port", c.store));
+    }
+    if !c.peer_store.is_empty() && !addr_ok(&c.peer_store) {
+        return err(format!(
+            "cluster.peer_store '{}' must be host:port",
+            c.peer_store
+        ));
+    }
+    if c.peer_store.is_empty() && c.role == SiteRole::Standby {
+        return err(
+            "cluster.role = \"standby\" needs cluster.peer_store, the primary site's store",
+        );
+    }
+    if c.secret_env.is_empty() {
+        return err("cluster.secret_env must name the variable holding the fleet's secret");
+    }
+    if c.key_prefix.is_empty() || c.key_prefix.len() > 64 {
+        return err("cluster.key_prefix must be 1 to 64 characters");
+    }
+    if !(1..=60).contains(&c.sync_secs) {
+        return err("cluster.sync_secs must be 1 to 60");
+    }
+    if !c.admin_url.is_empty()
+        && !(c.admin_url.starts_with("https://") || c.admin_url.starts_with("http://"))
+    {
+        return err("cluster.admin_url must start with http:// or https://");
+    }
+    Ok(())
+}
+
+impl Config {
+    /// This config with everything that belongs to one machine taken from
+    /// `local`: what a gateway runs when its fleet shares `self`.
+    pub fn with_local_parts(mut self, local: &Config) -> Config {
+        self.server = local.server.clone();
+        self.metrics = local.metrics.clone();
+        self.tracing = local.tracing.clone();
+        self.rate_limit_store = local.rate_limit_store.clone();
+        self.cluster = local.cluster.clone();
+        self.kubernetes = local.kubernetes.clone();
+        // Routes and upstreams made from Kubernetes come from this
+        // gateway's own cluster, never the fleet's file.
+        self.routes.retain(|r| r.kubernetes.is_none());
+        self.upstreams.retain(|u| u.kubernetes.is_none());
+        self.upstreams.extend(
+            local
+                .upstreams
+                .iter()
+                .filter(|u| u.kubernetes.is_some())
+                .cloned(),
+        );
+        self.routes.extend(
+            local
+                .routes
+                .iter()
+                .filter(|r| r.kubernetes.is_some())
+                .cloned(),
+        );
+        self.admin = match (self.admin.take(), &local.admin) {
+            (_, None) => None,
+            (None, Some(l)) => Some(l.clone()),
+            (Some(mut s), Some(l)) => {
+                s.listen = l.listen.clone();
+                s.tls = l.tls.clone();
+                s.allow_remote = l.allow_remote;
+                Some(s)
+            }
+        };
+        self.portal = match (self.portal.take(), &local.portal) {
+            (_, None) => None,
+            (None, Some(l)) => Some(l.clone()),
+            (Some(mut s), Some(l)) => {
+                s.listen = l.listen.clone();
+                s.tls = l.tls.clone();
+                s.allow_remote = l.allow_remote;
+                Some(s)
+            }
+        };
+        self
+    }
+}
+
+/// A project: a named group of routes, such as one module of a product.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    pub name: String,
+    /// What the project is, for people reading the dashboard.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Settings for this project's routes, over the global policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::policy::PolicyConfig>,
+}
+
+/// Longest project description accepted.
+pub const MAX_PROJECT_DESCRIPTION: usize = 300;
+
+/// Alert rules, checked against the gateway's own counters, and where a
+/// firing or resolved alert is sent.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertsConfig {
+    /// How often, in seconds, the rules are checked.
+    #[serde(default = "default_alert_interval")]
+    pub check_interval_secs: u64,
+    /// Email delivery. Without it alerts are only logged and shown on the
+    /// dashboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<AlertEmailConfig>,
+    #[serde(default, rename = "rule", skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<AlertRule>,
+    /// How often attacks are emailed. What is detected, and where, is set
+    /// in `[policy.attacks]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attacks: Option<AttackEmailConfig>,
+}
+
+/// How often attack detection emails.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttackEmailConfig {
+    /// After the first attack email, wait at least this many seconds
+    /// before the next.
+    #[serde(default = "default_attack_batch")]
+    pub email_every_secs: u64,
+    /// Report an attack from the same client again every this many
+    /// minutes while it goes on.
+    #[serde(default = "default_attack_repeat")]
+    pub repeat_minutes: u64,
+    // Older configs set detection here. They move to `[policy.attacks]`
+    // when the config is read, and are never written back.
+    #[serde(default, skip_serializing)]
+    signatures: Option<bool>,
+    #[serde(default, skip_serializing)]
+    brute_force: Option<u64>,
+    #[serde(default, skip_serializing)]
+    scan: Option<u64>,
+    #[serde(default, skip_serializing)]
+    flood: Option<u64>,
+    #[serde(default, skip_serializing)]
+    window_secs: Option<u64>,
+    #[serde(default, skip_serializing)]
+    ignore_ips: Option<Vec<String>>,
+}
+
+impl Default for AttackEmailConfig {
+    fn default() -> Self {
+        AttackEmailConfig {
+            email_every_secs: default_attack_batch(),
+            repeat_minutes: default_attack_repeat(),
+            signatures: None,
+            brute_force: None,
+            scan: None,
+            flood: None,
+            window_secs: None,
+            ignore_ips: None,
+        }
+    }
+}
+
+impl AttackEmailConfig {
+    /// Email pacing taken from full detection settings.
+    pub fn pacing_of(a: &AttacksConfig) -> AttackEmailConfig {
+        AttackEmailConfig {
+            email_every_secs: a.email_every_secs,
+            repeat_minutes: a.repeat_minutes,
+            ..AttackEmailConfig::default()
+        }
+    }
+}
+
+impl Config {
+    /// Moves detection settings an older `[alerts.attacks]` held into the
+    /// global policy. Such a section turned detection on, so it still does
+    /// unless the global policy says otherwise.
+    fn move_old_attack_settings(&mut self) {
+        let Some(old) = self.alerts.as_mut().and_then(|a| a.attacks.as_mut()) else {
+            return;
+        };
+        let taken = AttackEmailConfig {
+            email_every_secs: old.email_every_secs,
+            repeat_minutes: old.repeat_minutes,
+            ..AttackEmailConfig::default()
+        };
+        let old = std::mem::replace(old, taken);
+        let p = self.policy.get_or_insert_with(Default::default);
+        let a = &mut p.attacks;
+        if a.enabled.is_none() && p.template.is_none() {
+            a.enabled = Some(true);
+        }
+        a.signatures = a.signatures.or(old.signatures);
+        a.brute_force = a.brute_force.or(old.brute_force);
+        a.scan = a.scan.or(old.scan);
+        a.flood = a.flood.or(old.flood);
+        a.window_secs = a.window_secs.or(old.window_secs);
+        if a.ignore_ips.is_empty()
+            && let Some(ips) = old.ignore_ips
+        {
+            a.ignore_ips = ips;
+        }
+    }
+}
+
+/// What attack detection looks for and how often it emails. Detection only
+/// watches: every request still goes where it would have gone.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttacksConfig {
+    /// Look inside each request (path, query, `user-agent`, `referer`)
+    /// for SQL injection, cross-site scripting, path traversal, command
+    /// injection, Log4Shell, SSRF, probes for secret files and attack
+    /// tools.
+    #[serde(default = "yes")]
+    pub signatures: bool,
+    /// Report a client that fails auth (401 or 403) this many times in a
+    /// window: password or key guessing. 0 turns it off.
+    #[serde(default = "default_brute_force")]
+    pub brute_force: u64,
+    /// Report a client that gets this many 404s in a window: someone
+    /// mapping the API. 0 turns it off.
+    #[serde(default = "default_scan")]
+    pub scan: u64,
+    /// Report a client that sends this many requests in a window. 0 turns
+    /// it off.
+    #[serde(default = "default_flood")]
+    pub flood: u64,
+    /// The span, in seconds, that the counts above are taken over.
+    #[serde(default = "default_attack_window")]
+    pub window_secs: u64,
+    /// After the first attack email, wait at least this many seconds
+    /// before the next, so a big attack sends a few summaries, not
+    /// thousands of emails.
+    #[serde(default = "default_attack_batch")]
+    pub email_every_secs: u64,
+    /// Report an attack from the same client again every this many
+    /// minutes while it goes on. 0 reports each client and attack once
+    /// until it has been quiet for a day.
+    #[serde(default = "default_attack_repeat")]
+    pub repeat_minutes: u64,
+    /// Addresses or CIDR blocks never reported, such as your own
+    /// security scanner or monitoring.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_ips: Vec<String>,
+}
+
+impl Default for AttacksConfig {
+    fn default() -> Self {
+        AttacksConfig {
+            signatures: true,
+            brute_force: default_brute_force(),
+            scan: default_scan(),
+            flood: default_flood(),
+            window_secs: default_attack_window(),
+            email_every_secs: default_attack_batch(),
+            repeat_minutes: default_attack_repeat(),
+            ignore_ips: Vec::new(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_brute_force() -> u64 {
+    20
+}
+
+fn default_scan() -> u64 {
+    50
+}
+
+fn default_flood() -> u64 {
+    3000
+}
+
+fn default_attack_window() -> u64 {
+    60
+}
+
+fn default_attack_batch() -> u64 {
+    300
+}
+
+fn default_attack_repeat() -> u64 {
+    60
+}
+
+/// Checks the `[alerts.attacks]` email pacing.
+pub fn validate_attack_email(a: &AttackEmailConfig) -> Result<(), ConfigError> {
+    if !(10..=86_400).contains(&a.email_every_secs) {
+        return err("alerts.attacks.email_every_secs must be 10 to 86400");
+    }
+    if a.repeat_minutes > 7 * 24 * 60 {
+        return err("alerts.attacks.repeat_minutes must be at most 10080 (a week)");
+    }
+    Ok(())
+}
+
+/// Checks full detection settings, as the dashboard sends them.
+pub fn validate_attacks(a: &AttacksConfig) -> Result<(), ConfigError> {
+    if !(10..=3600).contains(&a.window_secs) {
+        return err("alerts.attacks.window_secs must be 10 to 3600");
+    }
+    if !(10..=86_400).contains(&a.email_every_secs) {
+        return err("alerts.attacks.email_every_secs must be 10 to 86400");
+    }
+    if a.repeat_minutes > 7 * 24 * 60 {
+        return err("alerts.attacks.repeat_minutes must be at most 10080 (a week)");
+    }
+    for (name, n) in [
+        ("brute_force", a.brute_force),
+        ("scan", a.scan),
+        ("flood", a.flood),
+    ] {
+        if n > 10_000_000 {
+            return err(format!("alerts.attacks.{name} must be at most 10000000"));
+        }
+    }
+    if a.ignore_ips.len() > 1000 {
+        return err("alerts.attacks.ignore_ips may list at most 1000 blocks");
+    }
+    for b in &a.ignore_ips {
+        crate::iplist::Block::parse(b)
+            .map_err(|e| ConfigError(format!("alerts.attacks.ignore_ips: {e}")))?;
+    }
+    Ok(())
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        AlertsConfig {
+            check_interval_secs: default_alert_interval(),
+            email: None,
+            rules: Vec::new(),
+            attacks: None,
+        }
+    }
+}
+
+fn default_alert_interval() -> u64 {
+    15
+}
+
+/// An SMTP server that alert emails go through.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertEmailConfig {
+    /// Host name of the SMTP server, also the name its certificate must hold.
+    pub smtp_host: String,
+    /// Port: usually 587 with `starttls`, 465 with `tls`.
+    #[serde(default = "default_smtp_port")]
+    pub smtp_port: u16,
+    #[serde(default, skip_serializing_if = "SmtpSecurity::is_default")]
+    pub security: SmtpSecurity,
+    /// User name for SMTP AUTH. Empty sends no AUTH.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    /// Environment variable that holds the SMTP password, so the password
+    /// is never in the config file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_env: String,
+    /// The sender: `alerts@example.com` or `Dwarpal <alerts@example.com>`.
+    pub from: String,
+    /// Who gets every alert.
+    pub to: Vec<String>,
+    /// Subject line prefix.
+    #[serde(default = "default_subject_prefix")]
+    pub subject_prefix: String,
+    /// Seconds to wait for the SMTP server at each step.
+    #[serde(default = "default_smtp_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_smtp_port() -> u16 {
+    587
+}
+
+fn default_subject_prefix() -> String {
+    "[dwarpal]".to_string()
+}
+
+fn default_smtp_timeout() -> u64 {
+    10
+}
+
+/// How the connection to the SMTP server is protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpSecurity {
+    /// Plain connection upgraded with STARTTLS, which must succeed.
+    #[default]
+    Starttls,
+    /// TLS from the first byte (SMTPS, usually port 465).
+    Tls,
+    /// No encryption. Only for an SMTP server on loopback.
+    None,
+}
+
+impl SmtpSecurity {
+    fn is_default(&self) -> bool {
+        *self == SmtpSecurity::default()
+    }
+}
+
+/// What an alert rule watches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertMetric {
+    /// Percent of requests in the window that got a 5xx answer.
+    ErrorRate,
+    /// Percent of requests in the window that got a 4xx answer.
+    ClientErrorRate,
+    /// Estimated 95th percentile latency in the window, in milliseconds.
+    LatencyP95Ms,
+    /// Estimated 99th percentile latency in the window, in milliseconds.
+    LatencyP99Ms,
+    /// Requests per second over the window.
+    RequestsPerSecond,
+    /// Requests refused by a rate limit in the window.
+    RateLimited,
+    /// Requests refused for a missing or bad credential in the window.
+    AuthFailed,
+    /// Requests that failed because no upstream answered, in the window.
+    UpstreamErrors,
+    /// Upstream targets the health checks mark down, right now.
+    UnhealthyTargets,
+}
+
+impl AlertMetric {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AlertMetric::ErrorRate => "error_rate",
+            AlertMetric::ClientErrorRate => "client_error_rate",
+            AlertMetric::LatencyP95Ms => "latency_p95_ms",
+            AlertMetric::LatencyP99Ms => "latency_p99_ms",
+            AlertMetric::RequestsPerSecond => "requests_per_second",
+            AlertMetric::RateLimited => "rate_limited",
+            AlertMetric::AuthFailed => "auth_failed",
+            AlertMetric::UpstreamErrors => "upstream_errors",
+            AlertMetric::UnhealthyTargets => "unhealthy_targets",
+        }
+    }
+
+    /// Rates and percentiles mean little over a handful of requests.
+    pub fn needs_min_requests(&self) -> bool {
+        matches!(
+            self,
+            AlertMetric::ErrorRate
+                | AlertMetric::ClientErrorRate
+                | AlertMetric::LatencyP95Ms
+                | AlertMetric::LatencyP99Ms
+        )
+    }
+}
+
+/// One alert: fires when `metric` goes above `above` (or below `below`),
+/// and resolves when it comes back.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertRule {
+    pub name: String,
+    pub metric: AlertMetric,
+    /// Only this route's traffic. Empty means every route together.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub route: String,
+    /// For `unhealthy_targets`: only this upstream. Empty means all.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream: String,
+    /// Fire when the value is greater than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<f64>,
+    /// Fire when the value is less than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub below: Option<f64>,
+    /// The span, in seconds, that counts and rates are taken over.
+    #[serde(default = "default_alert_window")]
+    pub window_secs: u64,
+    /// For rates and latency: fewer requests than this in the window
+    /// count as no data, and the rule does not fire.
+    #[serde(default = "default_min_requests")]
+    pub min_requests: u64,
+    /// Send the alert again every this many minutes while it fires. 0
+    /// sends it once when it fires and once when it resolves.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repeat_minutes: u64,
+}
+
+fn default_alert_window() -> u64 {
+    300
+}
+
+fn default_min_requests() -> u64 {
+    20
+}
+
+/// Most alert rules in one config.
+pub const MAX_ALERT_RULES: usize = 100;
+
+/// Longest alert window, in seconds.
+pub const MAX_ALERT_WINDOW: u64 = 3600;
+
+/// True for a plain email address: one `@`, no spaces, brackets or
+/// control characters, so it can go in an SMTP command and a header.
+pub fn valid_email(a: &str) -> bool {
+    let Some((local, domain)) = a.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && a.len() <= 254
+        && !domain.contains('@')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && a.bytes()
+            .all(|b| b.is_ascii_graphic() && !b"<>()[]\\,;:\"".contains(&b))
+}
+
+/// The address in a sender like `Name <addr>`, or the whole text.
+pub fn email_address(sender: &str) -> &str {
+    match (sender.rfind('<'), sender.rfind('>')) {
+        (Some(a), Some(b)) if a < b && b == sender.len() - 1 => &sender[a + 1..b],
+        _ => sender,
+    }
+}
+
+fn validate_alerts(a: &AlertsConfig, cfg: &Config) -> Result<(), ConfigError> {
+    if !(5..=300).contains(&a.check_interval_secs) {
+        return err("alerts.check_interval_secs must be 5 to 300");
+    }
+    if let Some(e) = &a.email {
+        if e.smtp_host.is_empty()
+            || e.smtp_host.len() > 253
+            || !e
+                .smtp_host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':'))
+        {
+            return err("alerts.email.smtp_host must be a host name or IP address");
+        }
+        if e.smtp_port == 0 {
+            return err("alerts.email.smtp_port must not be 0");
+        }
+        let loopback = e.smtp_host.eq_ignore_ascii_case("localhost")
+            || e.smtp_host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if e.security == SmtpSecurity::None && !loopback {
+            return err(
+                "alerts.email.security = \"none\" is only for an SMTP server on loopback; \
+                 use \"starttls\" or \"tls\"",
+            );
+        }
+        if !e.password_env.is_empty()
+            && !e
+                .password_env
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return err("alerts.email.password_env must be an environment variable name");
+        }
+        if !e.password_env.is_empty() && e.username.is_empty() {
+            return err("alerts.email.password_env needs a username");
+        }
+        if e.username.len() > 256 || e.username.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return err("alerts.email.username must be at most 256 visible characters");
+        }
+        let display = e.from.trim_end();
+        if display.bytes().any(|b| b < 0x20 || b == 0x7f) || display.len() > 320 {
+            return err("alerts.email.from must be one line");
+        }
+        if !valid_email(email_address(&e.from)) {
+            return err(format!(
+                "alerts.email.from '{}' needs an email address, like alerts@example.com",
+                e.from
+            ));
+        }
+        if e.to.is_empty() || e.to.len() > 50 {
+            return err("alerts.email.to must list 1 to 50 addresses");
+        }
+        if let Some(bad) = e.to.iter().find(|t| !valid_email(t)) {
+            return err(format!("alerts.email.to: '{bad}' is not an email address"));
+        }
+        if e.subject_prefix.len() > 64 || e.subject_prefix.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return err("alerts.email.subject_prefix must be at most 64 visible characters");
+        }
+        if !(1..=120).contains(&e.timeout_secs) {
+            return err("alerts.email.timeout_secs must be 1 to 120");
+        }
+    }
+    if let Some(at) = &a.attacks {
+        validate_attack_email(at)?;
+    }
+    if a.rules.len() > MAX_ALERT_RULES {
+        return err(format!("alerts may have at most {MAX_ALERT_RULES} rules"));
+    }
+    let mut names = HashSet::new();
+    for r in &a.rules {
+        validate_alert_rule(r, cfg)?;
+        if r.window_secs < a.check_interval_secs {
+            return err(format!(
+                "alert rule '{}': window_secs must be at least alerts.check_interval_secs ({})",
+                r.name, a.check_interval_secs
+            ));
+        }
+        if !names.insert(r.name.as_str()) {
+            return err(format!("alert rule '{}' is defined twice", r.name));
+        }
+    }
+    Ok(())
+}
+
+/// Checks one rule against the routes and upstreams of `cfg`.
+pub fn validate_alert_rule(r: &AlertRule, cfg: &Config) -> Result<(), ConfigError> {
+    if !valid_name(&r.name) {
+        return err(format!(
+            "alert rule name '{}' may use only letters, digits, - _ .",
+            r.name
+        ));
+    }
+    let what = format!("alert rule '{}'", r.name);
+    match (r.above, r.below) {
+        (Some(_), Some(_)) => return err(format!("{what} takes above or below, not both")),
+        (None, None) => return err(format!("{what} needs above or below")),
+        (Some(v), None) | (None, Some(v)) if !v.is_finite() || v < 0.0 => {
+            return err(format!("{what}: the threshold must be a number 0 or more"));
+        }
+        _ => {}
+    }
+    if !(30..=MAX_ALERT_WINDOW).contains(&r.window_secs) {
+        return err(format!(
+            "{what}: window_secs must be 30 to {MAX_ALERT_WINDOW}"
+        ));
+    }
+    if r.repeat_minutes > 7 * 24 * 60 {
+        return err(format!("{what}: repeat_minutes must be at most 10080"));
+    }
+    if matches!(
+        r.metric,
+        AlertMetric::LatencyP95Ms | AlertMetric::LatencyP99Ms
+    ) && r.above.is_some_and(|v| v >= 10_000.0)
+    {
+        return err(format!(
+            "{what}: latency is measured up to 10000 ms, so above must be less"
+        ));
+    }
+    if r.metric == AlertMetric::UnhealthyTargets {
+        if !r.route.is_empty() {
+            return err(format!(
+                "{what}: unhealthy_targets is per upstream; use upstream, not route"
+            ));
+        }
+        if !r.upstream.is_empty() && cfg.upstream(&r.upstream).is_none() {
+            return err(format!("{what}: no upstream named '{}'", r.upstream));
+        }
+    } else {
+        if !r.upstream.is_empty() {
+            return err(format!(
+                "{what}: upstream is only for unhealthy_targets; use route"
+            ));
+        }
+        if !r.route.is_empty() && !cfg.routes.iter().any(|x| x.name == r.route) {
+            return err(format!("{what}: no route named '{}'", r.route));
+        }
+    }
+    Ok(())
 }
 
 /// Where gateway instances add up what each spent of a rate limit.
@@ -353,8 +1311,25 @@ fn default_consumer_header() -> String {
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     pub name: String,
-    /// `host:port` targets, load balanced round robin.
+    /// `host:port` targets.
     pub targets: Vec<String>,
+    /// How a target is picked for each request: `round_robin` (the
+    /// default), `least_connections` or `hash`.
+    #[serde(default, skip_serializing_if = "Balance::is_default")]
+    pub balance: Balance,
+    /// For `balance = "hash"`, what requests are keyed on: `client_ip` (the
+    /// default), `path`, `consumer`, `header:<name>` or `cookie:<name>`. A
+    /// request without the header or cookie is sent round robin.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash_on: String,
+    /// Each target's share of the traffic, in the order of `targets`, 1 to
+    /// 1000. Empty: all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<u16>,
+    /// Takes a target out for a while after it fails requests in a row,
+    /// before the health checks would notice. Off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker: Option<CircuitBreaker>,
     /// Connect to the targets over TLS.
     #[serde(default)]
     pub tls: bool,
@@ -410,6 +1385,31 @@ pub struct UpstreamConfig {
     pub health_check_failures: u8,
     #[serde(default = "default_check_count")]
     pub health_check_successes: u8,
+    /// How often, in seconds, target host names are looked up again, so a
+    /// backend that moves to a new address is followed. 0 looks them up
+    /// only when the upstream is created or changed. Targets given as IP
+    /// addresses are never looked up.
+    #[serde(
+        default = "default_dns_refresh",
+        skip_serializing_if = "is_default_dns_refresh"
+    )]
+    pub dns_refresh_secs: u64,
+    /// More targets found by a service registry: Kubernetes, Consul or
+    /// DNS SRV records. With it, `targets` may be empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<DiscoveryConfig>,
+    /// Set on upstreams made from Kubernetes objects; see
+    /// [`KubernetesSource`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: KubernetesSource,
+}
+
+fn default_dns_refresh() -> u64 {
+    30
+}
+
+fn is_default_dns_refresh(s: &u64) -> bool {
+    *s == default_dns_refresh()
 }
 
 /// Most addresses and blocks a route's allow and deny lists may hold
@@ -443,6 +1443,65 @@ fn default_check_timeout() -> u64 {
 fn default_check_count() -> u8 {
     1
 }
+
+/// How an upstream picks a target for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Balance {
+    /// In turn, by weight.
+    #[default]
+    RoundRobin,
+    /// The target with the fewest requests in flight for its weight.
+    LeastConnections,
+    /// The same key to the same target, on a consistent hash ring.
+    Hash,
+}
+
+impl Balance {
+    fn is_default(&self) -> bool {
+        *self == Balance::RoundRobin
+    }
+}
+
+/// When to take a failing target out of an upstream, and for how long.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreaker {
+    /// Failed requests in a row that open the circuit: connection errors,
+    /// timeouts, and answers with one of `failure_statuses`.
+    #[serde(default = "default_breaker_failures")]
+    pub failures: u32,
+    /// Seconds the target stays out. Each time it fails again straight
+    /// after coming back, the wait grows by this much, up to ten times.
+    #[serde(default = "default_breaker_open")]
+    pub open_secs: u64,
+    /// Answers that count as failures.
+    #[serde(default = "default_breaker_statuses")]
+    pub failure_statuses: Vec<u16>,
+    /// Most of the targets, in percent, the breaker may have out at once.
+    /// Past it, open targets are used rather than none.
+    #[serde(default = "default_breaker_max_open")]
+    pub max_open_percent: u8,
+}
+
+fn default_breaker_failures() -> u32 {
+    5
+}
+
+fn default_breaker_open() -> u64 {
+    30
+}
+
+fn default_breaker_statuses() -> Vec<u16> {
+    vec![502, 503, 504]
+}
+
+fn default_breaker_max_open() -> u8 {
+    50
+}
+
+/// Largest weight a target may have.
+pub const MAX_WEIGHT: u16 = 1000;
 
 /// Most checks in a row an upstream may ask for before a change.
 const MAX_CHECK_COUNT: u8 = 10;
@@ -540,6 +1599,9 @@ pub struct RouteConfig {
     /// Path prefix, matched on whole segments: `/users` matches `/users` and
     /// `/users/42`, but not `/usersx`.
     pub path_prefix: String,
+    /// Match the path exactly (ignoring ASCII case) instead of as a prefix.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub path_exact: bool,
     /// Optional host to match: exact (`api.example.com`) or a leading
     /// wildcard (`*.example.com`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -574,6 +1636,133 @@ pub struct RouteConfig {
     /// Client addresses or CIDR blocks refused on this route, checked first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_ips: Vec<String>,
+    /// The project this route belongs to, a label the dashboard groups and
+    /// filters by. Empty means no project.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    /// Request shaping (see `shaping`): browser cross-origin access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<crate::shaping::CorsConfig>,
+    /// Headers to set, remove or rename on the way to the upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_headers: Option<crate::shaping::HeaderRules>,
+    /// Headers to set, remove or rename on the way back to the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<crate::shaping::HeaderRules>,
+    /// A regex rewrite of the path sent upstream, after `strip_prefix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<crate::shaping::RewriteConfig>,
+    /// Answer every request with a redirect instead of forwarding it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<crate::shaping::RedirectConfig>,
+    /// Redirect plain HTTP requests to HTTPS (308, which keeps the method).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub https_only: bool,
+    /// The largest request body this route takes; past it, 413.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<u64>,
+    /// Compress answers (brotli or gzip) for clients that accept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress: Option<crate::shaping::CompressConfig>,
+    /// Sends a share of the route's requests to another upstream, such as
+    /// a new release, instead of `upstream`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary: Option<Canary>,
+    /// Sends a copy of a share of the route's requests to another upstream
+    /// and ignores its answers, to try a new release on real traffic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<Mirror>,
+    /// Answers a retried request from the first one's answer, by the
+    /// client's idempotency key, so a payment is never made twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency: Option<Idempotency>,
+    /// Set on routes made from Kubernetes objects; see
+    /// [`KubernetesSource`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: KubernetesSource,
+}
+
+/// Idempotency keys on a route.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Idempotency {
+    /// The request header with the key.
+    #[serde(default = "default_idem_header")]
+    pub header: String,
+    /// Methods keys apply to.
+    #[serde(default = "default_idem_methods")]
+    pub methods: Vec<String>,
+    /// Seconds a key and its answer are kept.
+    #[serde(default = "default_idem_ttl")]
+    pub ttl_secs: u64,
+    /// Refuse requests of these methods that have no key, with 400.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    /// Largest request body, and largest answer kept. A larger request is
+    /// refused with 413; a larger answer is passed on but not kept, so the
+    /// key's outcome is unknown and a retry gets 409.
+    #[serde(default = "default_idem_max")]
+    pub max_body_bytes: usize,
+    /// Most keys one caller (an API key or consumer, or a client address
+    /// on a route without sign-in) may hold on this route at once. Past
+    /// it a new key gets 429 until older ones expire, so one caller can't
+    /// fill the gateway's store and leave no room for others' keys.
+    #[serde(default = "default_idem_per_caller")]
+    pub max_keys_per_caller: usize,
+}
+
+fn default_idem_per_caller() -> usize {
+    10_000
+}
+
+fn default_idem_header() -> String {
+    "idempotency-key".to_string()
+}
+
+fn default_idem_methods() -> Vec<String> {
+    vec!["POST".to_string(), "PATCH".to_string()]
+}
+
+fn default_idem_ttl() -> u64 {
+    86_400
+}
+
+fn default_idem_max() -> usize {
+    1024 * 1024
+}
+
+/// A canary release: part of a route's traffic to another upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Canary {
+    pub upstream: String,
+    /// Share of requests, 0 to 100.
+    pub percent: u8,
+    /// A request header that picks for itself: `1`, `true`, `yes` or
+    /// `always` to the canary, `0`, `false`, `no` or `never` to the main
+    /// upstream. Empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub header: String,
+    /// Keep each client on one side, by the same keys as an upstream's
+    /// `hash_on`: `client_ip`, `path`, `consumer`, `header:<name>` or
+    /// `cookie:<name>`. Empty: requests are split one by one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sticky_on: String,
+}
+
+/// Request mirroring: copies of part of a route's traffic to an upstream
+/// whose answers are dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mirror {
+    pub upstream: String,
+    /// Share of requests copied, 1 to 100.
+    #[serde(default = "default_mirror_percent")]
+    pub percent: u8,
+}
+
+fn default_mirror_percent() -> u8 {
+    100
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -618,6 +1807,125 @@ pub struct AdminConfig {
     /// address need not be loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ListenerTls>,
+    /// People who may use the dashboard and admin API, each with a role on
+    /// all projects or per project. The admin token above always acts as
+    /// an Owner, so there is a way in when sign-in is down.
+    #[serde(default, rename = "user", skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<AdminUserConfig>,
+    /// Sign-in through an OpenID Connect provider such as Google, Microsoft
+    /// Entra ID, Okta, Keycloak or Auth0. Off when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sso: Option<SsoConfig>,
+    /// A file the change history (who changed what, sign-ins, refusals) is
+    /// appended to, one JSON line each, so it outlives a restart; the
+    /// History tab reads its last 2,000 lines at start. Read at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_file: Option<String>,
+    /// How long a dashboard sign-in lasts, in hours.
+    #[serde(
+        default = "default_session_hours",
+        skip_serializing_if = "is_default_session_hours"
+    )]
+    pub session_hours: u64,
+}
+
+fn default_session_hours() -> u64 {
+    8
+}
+
+fn is_default_session_hours(h: &u64) -> bool {
+    *h == default_session_hours()
+}
+
+/// What a person may do in the dashboard and admin API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminRole {
+    /// Everything, including users, sign-in and gateway-wide settings.
+    /// Only on all projects.
+    Owner,
+    /// Everything in their projects: routes, upstreams, alerts, policies,
+    /// API keys, invites and who has access.
+    Admin,
+    /// Policies, attack detection and blocked addresses; no routes or
+    /// upstreams.
+    Security,
+    /// Routes, upstreams and alerts; not policies, keys or users.
+    Editor,
+    /// Read only, plus the history of who changed what.
+    Auditor,
+    /// Read only.
+    Viewer,
+}
+
+impl AdminRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdminRole::Owner => "owner",
+            AdminRole::Admin => "admin",
+            AdminRole::Security => "security",
+            AdminRole::Editor => "editor",
+            AdminRole::Auditor => "auditor",
+            AdminRole::Viewer => "viewer",
+        }
+    }
+}
+
+/// One person with access to the dashboard.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminUserConfig {
+    /// The email address their sign-in provider vouches for. It names the
+    /// user in the API and the audit history.
+    pub email: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Role on every project, and on routes that belong to none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AdminRole>,
+    /// Roles on single projects, by project name. Where both are set, the
+    /// user gets what either role allows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, AdminRole>,
+    /// Hex SHA-256 of a personal API token, for scripts acting as this
+    /// user. Make one with `dwarpal new-key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_sha256: Option<String>,
+}
+
+/// An OpenID Connect provider for dashboard sign-in. The provider proves
+/// who someone is; their role comes from `[[admin.user]]`, so a person who
+/// is not listed there cannot get in.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SsoConfig {
+    /// Shown on the sign-in button, such as "Google".
+    #[serde(default = "default_sso_label")]
+    pub label: String,
+    /// The provider's issuer URL, such as `https://accounts.google.com`.
+    /// Its `/.well-known/openid-configuration` is read for the endpoints.
+    pub issuer: String,
+    pub client_id: String,
+    /// File holding the client secret.
+    pub client_secret_file: String,
+    /// The dashboard's callback as the browser reaches it, ending in
+    /// `/auth/callback`, such as `https://admin.example.com/auth/callback`.
+    /// Register the same URL with the provider.
+    pub redirect_url: String,
+    /// When set, only email addresses in these domains may sign in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+    /// Accept an ID token that does not say the email is verified. Off:
+    /// some providers let people set their own email, so without the
+    /// claim anyone signed in there could claim an Owner's address. Turn
+    /// on only for a provider whose emails you trust, with
+    /// `allowed_domains` set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trust_unverified_email: bool,
+}
+
+fn default_sso_label() -> String {
+    "single sign-on".to_string()
 }
 
 /// The developer portal: a page where API users see the routes they may
@@ -685,6 +1993,148 @@ pub struct LlmConfig {
     pub max_buffered_bytes: usize,
     #[serde(default, rename = "route", skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<LlmRouteConfig>,
+    /// What each model costs, for spend budgets and the cost shown in the
+    /// dashboard. The first entry whose `model` matches is used.
+    #[serde(default, rename = "price", skip_serializing_if = "Vec::is_empty")]
+    pub prices: Vec<LlmPriceConfig>,
+}
+
+/// The price of one model, or of every model a `*` pattern matches, in US
+/// dollars per million tokens.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmPriceConfig {
+    /// A model name, with `*` matching any text (`gpt-4o*`).
+    pub model: String,
+    /// Prompt tokens.
+    pub input: f64,
+    /// Completion tokens.
+    pub output: f64,
+    /// Prompt tokens the provider served from its own prompt cache. Default:
+    /// the `input` price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input: Option<f64>,
+}
+
+/// Spend limits in US dollars, per UTC calendar day and month. Spend is
+/// counted from the token counts the provider reports and `[[llm.price]]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmBudgetConfig {
+    /// Each key (each client IP on an open route), per day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_per_day: Option<f64>,
+    /// Each key (each client IP on an open route), per month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_per_month: Option<f64>,
+    /// Everyone on the route together, per day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_per_day: Option<f64>,
+    /// Everyone on the route together, per month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_per_month: Option<f64>,
+}
+
+impl LlmBudgetConfig {
+    pub fn limits(&self) -> [Option<f64>; 4] {
+        [
+            self.key_per_day,
+            self.key_per_month,
+            self.route_per_day,
+            self.route_per_month,
+        ]
+    }
+}
+
+/// Answers kept for repeated prompts: the same body on the same route gets
+/// the first answer again, without going to the provider or using budget.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmCacheConfig {
+    /// How long an answer is kept. Default 300.
+    #[serde(default = "default_cache_ttl")]
+    pub ttl_secs: u64,
+    /// Most answers kept for the route. Default 1000.
+    #[serde(default = "default_cache_entries")]
+    pub max_entries: usize,
+    /// Most bytes kept for the route. Default 64 MiB.
+    #[serde(default = "default_cache_bytes")]
+    pub max_bytes: usize,
+    /// Share answers between keys. Off: each key (or client IP) only gets
+    /// answers to its own prompts back.
+    #[serde(default)]
+    pub shared: bool,
+}
+
+fn default_cache_ttl() -> u64 {
+    300
+}
+
+fn default_cache_entries() -> usize {
+    1000
+}
+
+fn default_cache_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+/// Checks on what a prompt says, run before anything is redacted or sent.
+/// They read the text the user sends: messages other than the `system` and
+/// `developer` ones, or `prompt` / `input`, or the whole body when it isn't
+/// a chat request.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmGuardConfig {
+    /// Refuse a prompt that matches any of these regular expressions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+    /// When set, refuse a prompt that matches none of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// Refuse a prompt holding personal data of these kinds, instead of
+    /// redacting it: any of `email`, `card`, `phone`, `ipv4`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block: Vec<String>,
+    /// Refuse common prompt-injection phrases ("ignore previous
+    /// instructions", "reveal your system prompt", ...).
+    #[serde(default)]
+    pub injection: bool,
+}
+
+/// Tool rules for routes that front MCP (Model Context Protocol) servers.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    #[serde(default, rename = "route", skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<McpRouteConfig>,
+}
+
+/// What callers may do on one MCP route. JSON-RPC requests posted to it are
+/// read whole (up to `llm.max_body_bytes`, 1 MiB by default) and each
+/// `tools/call` is checked before it goes on.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpRouteConfig {
+    /// The `[[route]]` this applies to.
+    pub route: String,
+    /// Tools anyone may call, with `*` matching any text. Empty: every tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_tools: Vec<String>,
+    /// Tools nobody may call. Wins over `allow_tools` and `keys`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_tools: Vec<String>,
+    /// Per key: the only tools it may call (within `allow_tools`). Keys not
+    /// listed follow `allow_tools` alone.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub keys: std::collections::BTreeMap<String, Vec<String>>,
+    /// Tool calls each key (each client IP on an open route) may make per
+    /// minute. 0: no limit.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub calls_per_minute: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn default_llm_body() -> usize {
@@ -702,7 +2152,9 @@ pub struct LlmRouteConfig {
     /// The `[[route]]` this applies to.
     pub route: String,
     /// Tokens each key may use per minute (each client IP on an open
-    /// route), counting prompt and completion.
+    /// route), counting prompt and completion. 0 or left out: no token
+    /// limit (a `budget` may still limit spend).
+    #[serde(default)]
     pub tokens_per_minute: u64,
     /// Refuse a request that asks for more output tokens than this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -719,6 +2171,16 @@ pub struct LlmRouteConfig {
     /// Regular expressions of the route's own to redact, as `[redacted]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redact_patterns: Vec<String>,
+    /// Spend limits in US dollars. Needs a `[[llm.price]]` for every model
+    /// the route serves; a request for a model with no price is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<LlmBudgetConfig>,
+    /// Answer repeated prompts from a cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<LlmCacheConfig>,
+    /// Refuse prompts by what they say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<LlmGuardConfig>,
 }
 
 /// One LLM provider: which models go to it and how to sign in.
@@ -797,6 +2259,96 @@ pub struct ListenerTls {
     /// certificate) instead of files of its own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub server_certificate: bool,
+}
+
+/// Most dashboard users accepted, against a config that is slow to check.
+pub const MAX_ADMIN_USERS: usize = 1000;
+
+fn validate_admin_users(a: &AdminConfig, projects: &[ProjectConfig]) -> Result<(), ConfigError> {
+    if a.users.len() > MAX_ADMIN_USERS {
+        return err(format!("at most {MAX_ADMIN_USERS} [[admin.user]] entries"));
+    }
+    let mut emails = HashSet::new();
+    let mut tokens = HashSet::new();
+    tokens.insert(a.token_sha256.to_ascii_lowercase());
+    for u in &a.users {
+        if !valid_email(&u.email) {
+            return err(format!("admin.user '{}' is not an email address", u.email));
+        }
+        if !emails.insert(u.email.to_ascii_lowercase()) {
+            return err(format!("admin.user '{}' is listed twice", u.email));
+        }
+        if u.name.len() > 100 || u.name.chars().any(char::is_control) {
+            return err(format!("admin.user '{}' has a bad name", u.email));
+        }
+        if u.role.is_none() && u.projects.is_empty() {
+            return err(format!(
+                "admin.user '{}' needs a role or at least one project role",
+                u.email
+            ));
+        }
+        for (p, role) in &u.projects {
+            if !projects.iter().any(|x| &x.name == p) {
+                return err(format!(
+                    "admin.user '{}' has a role on project '{p}', which does not exist",
+                    u.email
+                ));
+            }
+            if *role == AdminRole::Owner {
+                return err(format!(
+                    "admin.user '{}': owner is a role on all projects, not on one",
+                    u.email
+                ));
+            }
+        }
+        if let Some(t) = &u.token_sha256 {
+            if !is_sha256_hex(t) {
+                return err(format!(
+                    "admin.user '{}': token_sha256 must be 64 hex characters",
+                    u.email
+                ));
+            }
+            if !tokens.insert(t.to_ascii_lowercase()) {
+                return err(format!(
+                    "admin.user '{}': token_sha256 is already in use",
+                    u.email
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An `https://` URL, or `http://` to a loopback host for local testing.
+fn secure_url(url: &str) -> bool {
+    match crate::http_client::Url::parse(url) {
+        Ok(u) => u.tls || u.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn validate_sso(s: &SsoConfig) -> Result<(), ConfigError> {
+    if !secure_url(&s.issuer) {
+        return err("admin.sso.issuer must be an https:// URL");
+    }
+    if !secure_url(&s.redirect_url) || !s.redirect_url.ends_with("/auth/callback") {
+        return err("admin.sso.redirect_url must be an https:// URL ending in /auth/callback");
+    }
+    if s.client_id.is_empty() || s.client_id.len() > 512 {
+        return err("admin.sso.client_id is missing");
+    }
+    if s.client_secret_file.is_empty() {
+        return err("admin.sso.client_secret_file is missing");
+    }
+    if s.label.is_empty() || s.label.len() > 40 {
+        return err("admin.sso.label must be 1 to 40 characters");
+    }
+    for d in &s.allowed_domains {
+        if d.is_empty() || d.contains('@') || !d.contains('.') {
+            return err(format!("admin.sso.allowed_domains: '{d}' is not a domain"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_listener_tls(
@@ -1041,8 +2593,9 @@ fn err<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
 
 impl Config {
     pub fn from_toml(text: &str) -> Result<Config, ConfigError> {
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(text).map_err(|e| ConfigError(format!("invalid config: {e}")))?;
+        cfg.move_old_attack_settings();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1054,8 +2607,25 @@ impl Config {
     }
 
     /// TOML text for this config. Comments in the original file are not kept.
+    /// Routes and upstreams made from Kubernetes are left out: they are
+    /// made again from the cluster.
     pub fn to_toml(&self) -> Result<String, ConfigError> {
-        toml::to_string_pretty(self).map_err(|e| ConfigError(format!("cannot write config: {e}")))
+        let out = |c: &Config| {
+            toml::to_string_pretty(c).map_err(|e| ConfigError(format!("cannot write config: {e}")))
+        };
+        if !self.has_kubernetes_parts() {
+            return out(self);
+        }
+        let mut c = self.clone();
+        c.routes.retain(|r| r.kubernetes.is_none());
+        c.upstreams.retain(|u| u.kubernetes.is_none());
+        out(&c)
+    }
+
+    /// Whether any route or upstream was made from Kubernetes objects.
+    pub fn has_kubernetes_parts(&self) -> bool {
+        self.routes.iter().any(|r| r.kubernetes.is_some())
+            || self.upstreams.iter().any(|u| u.kubernetes.is_some())
     }
 
     pub fn upstream(&self, name: &str) -> Option<&UpstreamConfig> {
@@ -1064,6 +2634,22 @@ impl Config {
 
     /// Check everything that would otherwise fail at request time.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(k) = &self.kubernetes {
+            if !(1..=300).contains(&k.sync_secs) {
+                return err("kubernetes.sync_secs must be 1 to 300");
+            }
+            if !k.api_url.is_empty() {
+                crate::http_client::Url::parse(&k.api_url)
+                    .map_err(|e| ConfigError(format!("kubernetes.api_url: {e}")))?;
+            }
+            if k.gateway_class.len() > 253
+                || !k.gateway_class.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.')
+                })
+            {
+                return err("kubernetes.gateway_class is not a GatewayClass name");
+            }
+        }
         if self.server.listen.parse::<SocketAddr>().is_err() {
             return err(format!(
                 "server.listen '{}' is not ip:port",
@@ -1093,9 +2679,19 @@ impl Config {
             if !is_sha256_hex(&a.token_sha256) {
                 return err("admin.token_sha256 must be 64 hex characters");
             }
+            validate_admin_users(a, &self.projects)?;
+            if let Some(sso) = &a.sso {
+                validate_sso(sso)?;
+            }
+            if a.session_hours == 0 || a.session_hours > 24 * 30 {
+                return err("admin.session_hours must be from 1 to 720");
+            }
         }
         if let Some(t) = &self.tracing {
             validate_tracing(t)?;
+        }
+        if let Some(c) = &self.cluster {
+            validate_cluster(c)?;
         }
         if let Some(m) = &self.metrics {
             let taken = |addr: SocketAddr| {
@@ -1184,8 +2780,23 @@ impl Config {
             if !names.insert(u.name.as_str()) {
                 return err(format!("upstream '{}' is defined twice", u.name));
             }
-            if u.targets.is_empty() {
+            if u.targets.is_empty() && u.discovery.is_none() {
                 return err(format!("upstream '{}' has no targets", u.name));
+            }
+            if u.name.starts_with(KUBERNETES_PREFIX) != u.kubernetes.is_some() {
+                return err(format!(
+                    "upstream '{}': names starting with '{KUBERNETES_PREFIX}' are kept for upstreams made from Kubernetes",
+                    u.name
+                ));
+            }
+            if let Some(d) = &u.discovery {
+                validate_discovery(&u.name, d)?;
+            }
+            if u.dns_refresh_secs > 86_400 {
+                return err(format!(
+                    "upstream '{}': dns_refresh_secs must be at most 86400 (a day)",
+                    u.name
+                ));
             }
             for t in &u.targets {
                 if !valid_target(t) {
@@ -1194,6 +2805,57 @@ impl Config {
                         u.name
                     ));
                 }
+            }
+            if !u.weights.is_empty() && u.weights.len() != u.targets.len() {
+                return err(format!(
+                    "upstream '{}' has {} weights for {} targets; give one per target or none",
+                    u.name,
+                    u.weights.len(),
+                    u.targets.len()
+                ));
+            }
+            if u.weights.iter().any(|w| !(1..=MAX_WEIGHT).contains(w)) {
+                return err(format!(
+                    "upstream '{}' weights must be 1 to {MAX_WEIGHT}",
+                    u.name
+                ));
+            }
+            if let Some(cb) = &u.circuit_breaker {
+                if !(1..=1000).contains(&cb.failures) {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.failures must be 1 to 1000",
+                        u.name
+                    ));
+                }
+                if !(1..=3600).contains(&cb.open_secs) {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.open_secs must be 1 to 3600",
+                        u.name
+                    ));
+                }
+                if cb.failure_statuses.len() > 100
+                    || cb.failure_statuses.iter().any(|s| !(100..=599).contains(s))
+                {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.failure_statuses must be HTTP statuses, 100 to 599",
+                        u.name
+                    ));
+                }
+                if !(1..=100).contains(&cb.max_open_percent) {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.max_open_percent must be 1 to 100",
+                        u.name
+                    ));
+                }
+            }
+            if !u.hash_on.is_empty() && u.balance != Balance::Hash {
+                return err(format!(
+                    "upstream '{}' hash_on is only for balance = \"hash\"",
+                    u.name
+                ));
+            }
+            if let Err(e) = crate::balance::HashOn::parse(&u.hash_on) {
+                return err(format!("upstream '{}' {e}", u.name));
             }
             if u.tls && u.sni.is_empty() {
                 return err(format!("upstream '{}' uses tls, so it needs sni", u.name));
@@ -1301,6 +2963,29 @@ impl Config {
             }
         }
 
+        if let Some(a) = &self.alerts {
+            validate_alerts(a, self)?;
+        }
+
+        let mut project_names = HashSet::new();
+        for p in &self.projects {
+            if !valid_name(&p.name) {
+                return err(format!(
+                    "project name '{}' may use only letters, digits, - _ . (at most 64)",
+                    p.name
+                ));
+            }
+            if !project_names.insert(p.name.as_str()) {
+                return err(format!("project '{}' is defined twice", p.name));
+            }
+            if p.description.chars().count() > MAX_PROJECT_DESCRIPTION {
+                return err(format!(
+                    "project '{}' description is longer than {MAX_PROJECT_DESCRIPTION} characters",
+                    p.name
+                ));
+            }
+        }
+
         let mut route_names = HashSet::new();
         let mut needs_keys = false;
         for r in &self.routes {
@@ -1309,6 +2994,26 @@ impl Config {
                     "route name '{}' may use only letters, digits, - _ .",
                     r.name
                 ));
+            }
+            if r.name.starts_with(KUBERNETES_PREFIX) != r.kubernetes.is_some() {
+                return err(format!(
+                    "route '{}': names starting with '{KUBERNETES_PREFIX}' are kept for routes made from Kubernetes",
+                    r.name
+                ));
+            }
+            if r.kubernetes.is_none() {
+                // The file must stand on its own once these are left out.
+                let uses = std::iter::once(r.upstream.as_str())
+                    .chain(r.canary.as_ref().map(|c| c.upstream.as_str()))
+                    .chain(r.mirror.as_ref().map(|m| m.upstream.as_str()));
+                for name in uses {
+                    if self.upstream(name).is_some_and(|u| u.kubernetes.is_some()) {
+                        return err(format!(
+                            "route '{}' uses upstream '{name}', which was made from Kubernetes; use an upstream with kind = \"kubernetes\" discovery instead",
+                            r.name
+                        ));
+                    }
+                }
             }
             if r.allow_ips.len() + r.deny_ips.len() > MAX_IP_BLOCKS {
                 return err(format!(
@@ -1321,6 +3026,12 @@ impl Config {
             }
             if !route_names.insert(r.name.as_str()) {
                 return err(format!("route '{}' is defined twice", r.name));
+            }
+            if !r.project.is_empty() && !project_names.contains(r.project.as_str()) {
+                return err(format!(
+                    "route '{}' belongs to project '{}', which is not defined",
+                    r.name, r.project
+                ));
             }
             if !r.path_prefix.starts_with('/') {
                 return err(format!(
@@ -1357,6 +3068,122 @@ impl Config {
                     r.name, r.upstream
                 ));
             }
+            let llm_route = self
+                .llm
+                .as_ref()
+                .is_some_and(|l| l.routes.iter().any(|lr| lr.route == r.name));
+            if let Some(c) = &r.canary {
+                if self.upstream(&c.upstream).is_none() {
+                    return err(format!(
+                        "route '{}' canary uses unknown upstream '{}'",
+                        r.name, c.upstream
+                    ));
+                }
+                if c.upstream == r.upstream {
+                    return err(format!(
+                        "route '{}' canary upstream is the route's own upstream",
+                        r.name
+                    ));
+                }
+                if c.percent > 100 {
+                    return err(format!(
+                        "route '{}' canary percent must be 0 to 100",
+                        r.name
+                    ));
+                }
+                if !c.header.is_empty()
+                    && http::HeaderName::from_bytes(c.header.as_bytes()).is_err()
+                {
+                    return err(format!(
+                        "route '{}' canary header '{}' is not a header name",
+                        r.name, c.header
+                    ));
+                }
+                if crate::balance::HashOn::parse(&c.sticky_on).is_err() {
+                    return err(format!(
+                        "route '{}' canary sticky_on '{}' must be client_ip, path, consumer, \
+                         header:<name> or cookie:<name>",
+                        r.name, c.sticky_on
+                    ));
+                }
+                if llm_route {
+                    return err(format!(
+                        "route '{}' is an LLM route, which picks upstreams by model; it can't have a canary",
+                        r.name
+                    ));
+                }
+            }
+            if let Some(i) = &r.idempotency {
+                if http::HeaderName::from_bytes(i.header.as_bytes()).is_err() {
+                    return err(format!(
+                        "route '{}' idempotency header '{}' is not a header name",
+                        r.name, i.header
+                    ));
+                }
+                if i.methods.is_empty()
+                    || i.methods
+                        .iter()
+                        .any(|m| m.is_empty() || !m.bytes().all(|b| b.is_ascii_uppercase()))
+                {
+                    return err(format!(
+                        "route '{}' idempotency methods must be upper-case method names, like POST",
+                        r.name
+                    ));
+                }
+                if !(1..=7 * 86_400).contains(&i.ttl_secs) {
+                    return err(format!(
+                        "route '{}' idempotency ttl_secs must be 1 to 604800 (7 days)",
+                        r.name
+                    ));
+                }
+                if !(1..=16 * 1024 * 1024).contains(&i.max_body_bytes) {
+                    return err(format!(
+                        "route '{}' idempotency max_body_bytes must be 1 to 16777216 (16 MiB)",
+                        r.name
+                    ));
+                }
+                if !(1..=crate::idempotency::MAX_KEYS).contains(&i.max_keys_per_caller) {
+                    return err(format!(
+                        "route '{}' idempotency max_keys_per_caller must be 1 to {}",
+                        r.name,
+                        crate::idempotency::MAX_KEYS
+                    ));
+                }
+                if llm_route {
+                    return err(format!(
+                        "route '{}' is an LLM route; idempotency keys are not supported there",
+                        r.name
+                    ));
+                }
+            }
+            if let Some(m) = &r.mirror {
+                if self.upstream(&m.upstream).is_none() {
+                    return err(format!(
+                        "route '{}' mirror uses unknown upstream '{}'",
+                        r.name, m.upstream
+                    ));
+                }
+                if m.upstream == r.upstream
+                    || r.canary.as_ref().is_some_and(|c| c.upstream == m.upstream)
+                {
+                    return err(format!(
+                        "route '{}' mirror upstream must not take the route's real traffic",
+                        r.name
+                    ));
+                }
+                if !(1..=100).contains(&m.percent) {
+                    return err(format!(
+                        "route '{}' mirror percent must be 1 to 100",
+                        r.name
+                    ));
+                }
+                if llm_route {
+                    return err(format!(
+                        "route '{}' is an LLM route; its requests are not mirrored",
+                        r.name
+                    ));
+                }
+            }
             if let Some(h) = &r.host
                 && (h.is_empty() || h.contains('/') || (h.contains('*') && !h.starts_with("*.")))
             {
@@ -1372,6 +3199,11 @@ impl Config {
             }
             if let Some(rl) = &r.rate_limit {
                 check_limit(rl, &format!("route '{}'", r.name))?;
+            }
+            if let Err(e) =
+                crate::shaping::check(r, &self.server.api_key_header, &self.server.consumer_header)
+            {
+                return err(format!("route '{}': {e}", r.name));
             }
             if let Some(rl) = &r.ip_rate_limit {
                 check_limit(rl, &format!("route '{}' ip_rate_limit", r.name))?;
@@ -1585,9 +3417,13 @@ impl Config {
         if let Some(l) = &self.llm {
             self.validate_llm(l, &route_names)?;
         }
+        if let Some(m) = &self.mcp {
+            self.validate_mcp(m, &route_names)?;
+        }
         if let Some(p) = &self.portal {
             self.validate_portal(p, &route_names, &key_names, &hashes)?;
         }
+        crate::policy::validate_all(self)?;
         Ok(())
     }
 
@@ -1699,11 +3535,33 @@ impl Config {
             if !seen.insert(r.route.as_str()) {
                 return err(format!("llm route '{}' is set twice", r.route));
             }
-            if r.tokens_per_minute == 0 {
+            if let Some(b) = &r.budget {
+                if b.limits().iter().all(Option::is_none) {
+                    return err(format!("llm route '{}' budget sets no limit", r.route));
+                }
+                if b.limits()
+                    .iter()
+                    .flatten()
+                    .any(|v| !v.is_finite() || *v <= 0.0)
+                {
+                    return err(format!(
+                        "llm route '{}' budget limits must be more than 0",
+                        r.route
+                    ));
+                }
+            }
+            if let Some(c) = &r.cache
+                && (c.ttl_secs == 0 || c.max_entries == 0 || c.max_bytes == 0)
+            {
                 return err(format!(
-                    "llm route '{}' tokens_per_minute must be at least 1",
+                    "llm route '{}' cache ttl_secs, max_entries and max_bytes must be at least 1",
                     r.route
                 ));
+            }
+            if let Some(g) = &r.guard
+                && let Err(e) = crate::llm::Guard::new(g)
+            {
+                return err(format!("llm route '{}' guard: {e}", r.route));
             }
             if r.max_tokens_per_request == Some(0) {
                 return err(format!(
@@ -1749,6 +3607,51 @@ impl Config {
                 }
             }
         }
+        for p in &l.prices {
+            if p.model.is_empty() {
+                return err("llm price has an empty model name");
+            }
+            let prices = [Some(p.input), Some(p.output), p.cached_input];
+            if prices.iter().flatten().any(|v| !v.is_finite() || *v < 0.0) {
+                return err(format!(
+                    "llm price for '{}' must be 0 or more dollars per million tokens",
+                    p.model
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_mcp(&self, m: &McpConfig, route_names: &HashSet<&str>) -> Result<(), ConfigError> {
+        let mut seen = HashSet::new();
+        for r in &m.routes {
+            if !route_names.contains(r.route.as_str()) {
+                return err(format!("mcp route '{}' is not a [[route]]", r.route));
+            }
+            if !seen.insert(r.route.as_str()) {
+                return err(format!("mcp route '{}' is set twice", r.route));
+            }
+            if self
+                .llm
+                .as_ref()
+                .is_some_and(|l| l.routes.iter().any(|x| x.route == r.route))
+            {
+                return err(format!(
+                    "route '{}' can't be both an llm and an mcp route",
+                    r.route
+                ));
+            }
+            let names = r
+                .allow_tools
+                .iter()
+                .chain(&r.deny_tools)
+                .chain(r.keys.values().flatten());
+            for t in names {
+                if t.is_empty() {
+                    return err(format!("mcp route '{}' has an empty tool name", r.route));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1772,6 +3675,75 @@ fn check_limit(rl: &RateLimitConfig, what: &str) -> Result<(), ConfigError> {
     }
     if rl.burst == 0 {
         return err(format!("{what} burst must be at least 1"));
+    }
+    Ok(())
+}
+
+fn validate_discovery(upstream: &str, d: &DiscoveryConfig) -> Result<(), ConfigError> {
+    let what = format!("upstream '{upstream}' discovery");
+    if !(1..=3600).contains(&d.refresh_secs) {
+        return err(format!("{what}: refresh_secs must be 1 to 3600"));
+    }
+    if d.service.is_empty() || d.service.len() > 253 {
+        return err(format!("{what}: service is needed"));
+    }
+    let dns_label = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 63
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    match d.kind {
+        DiscoveryKind::Kubernetes => {
+            if !dns_label(&d.service) {
+                return err(format!(
+                    "{what}: '{}' is not a Kubernetes Service name",
+                    d.service
+                ));
+            }
+            if !d.namespace.is_empty() && !dns_label(&d.namespace) {
+                return err(format!("{what}: '{}' is not a namespace", d.namespace));
+            }
+            if !d.port.is_empty() && d.port.parse::<u16>().is_err() && !dns_label(&d.port) {
+                return err(format!("{what}: port must be a port number or name"));
+            }
+        }
+        DiscoveryKind::Consul => {
+            if !d
+                .service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return err(format!(
+                    "{what}: '{}' is not a Consul service name",
+                    d.service
+                ));
+            }
+            if !d.address.is_empty() {
+                crate::http_client::Url::parse(&d.address)
+                    .map_err(|e| ConfigError(format!("{what}: address: {e}")))?;
+            }
+            for (name, v) in [("tag", &d.tag), ("datacenter", &d.datacenter)] {
+                if v.len() > 128
+                    || !v.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                    })
+                {
+                    return err(format!(
+                        "{what}: {name} may use only letters, digits, - _ . :"
+                    ));
+                }
+            }
+        }
+        DiscoveryKind::DnsSrv => {
+            if !d
+                .service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return err(format!("{what}: '{}' is not a DNS name", d.service));
+            }
+        }
     }
     Ok(())
 }
@@ -1811,6 +3783,36 @@ name = "alice"
 key_sha256 = "{HASH}"
 "#
         )
+    }
+
+    #[test]
+    fn routes_belong_to_defined_projects() {
+        let with = |extra: &str, project: &str| {
+            let text = base().replace(
+                "upstream = \"users\"\nauth",
+                &format!("upstream = \"users\"\nproject = \"{project}\"\nauth"),
+            );
+            Config::from_toml(&format!("{text}\n{extra}"))
+        };
+        let ok = with(
+            "[[project]]\nname = \"accounts\"\ndescription = \"Sign-up and profiles\"",
+            "accounts",
+        )
+        .unwrap();
+        assert_eq!(ok.routes[0].project, "accounts");
+        assert_eq!(ok.projects[0].description, "Sign-up and profiles");
+        // Saving and loading again keeps both.
+        let again = Config::from_toml(&ok.to_toml().unwrap()).unwrap();
+        assert_eq!(again, ok);
+
+        let e = with("", "accounts").unwrap_err();
+        assert!(e.0.contains("not defined"), "{e}");
+        let e = with("[[project]]\nname = \"a\"\n[[project]]\nname = \"a\"", "a").unwrap_err();
+        assert!(e.0.contains("defined twice"), "{e}");
+        let e = with("[[project]]\nname = \"no spaces\"", "accounts").unwrap_err();
+        assert!(e.0.contains("project name"), "{e}");
+        // No project at all is fine, as before.
+        assert!(Config::from_toml(&base()).unwrap().projects.is_empty());
     }
 
     #[test]
@@ -1868,6 +3870,122 @@ key_sha256 = "{HASH}"
         assert!(e.0.contains("sign_body needs sign_secret_file"), "{e}");
         let e = Config::from_toml(&with("sign_body_max_bytes = 0")).unwrap_err();
         assert!(e.0.contains("sign_body_max_bytes"), "{e}");
+    }
+
+    #[test]
+    fn attack_detection_is_checked() {
+        let parse = |body: &str| {
+            Config::from_toml(&format!(
+                "[server]\nlisten = \"127.0.0.1:1\"\n[alerts.attacks]\n{body}"
+            ))
+        };
+        // An older section that also held detection settings: they move to
+        // the global policy, and detection stays on.
+        let ok = parse("ignore_ips = [\"10.0.0.0/8\", \"2001:db8::1\"]\nscan = 7").unwrap();
+        let p = ok.policy.as_ref().unwrap();
+        assert_eq!(p.attacks.enabled, Some(true));
+        assert_eq!(p.attacks.scan, Some(7));
+        assert_eq!(p.attacks.ignore_ips.len(), 2);
+        let r = crate::policy::Resolved::new(&ok);
+        let a = r.global.detector_config(&ok);
+        assert_eq!(
+            (a.brute_force, a.scan, a.window_secs, a.signatures),
+            (20, 7, 60, true)
+        );
+        let text = ok.to_toml().unwrap();
+        assert!(
+            text.contains("[policy.attacks]") && !text.contains("scan = 7\nemail"),
+            "{text}"
+        );
+        assert_eq!(Config::from_toml(&text).unwrap(), ok);
+        for bad in [
+            "window_secs = 5",
+            "email_every_secs = 1",
+            "repeat_minutes = 20000",
+            "ignore_ips = [\"10.0.0.1/8\"]",
+            "ignore_ips = [\"nope\"]",
+            "brute = 3",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn alerts_are_checked() {
+        let parse = |alerts: &str| {
+            Config::from_toml(&format!(
+                r#"
+[server]
+listen = "127.0.0.1:1"
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:9"]
+[[route]]
+name = "r"
+path_prefix = "/"
+upstream = "u"
+[alerts]
+{alerts}
+"#
+            ))
+        };
+        let email = |extra: &str| {
+            parse(&format!(
+                "[alerts.email]\nsmtp_host = \"smtp.example.com\"\n\
+                 from = \"Gateway <gw@example.com>\"\nto = [\"ops@example.com\"]\n{extra}"
+            ))
+        };
+        let ok = email("username = \"gw\"\npassword_env = \"SMTP_PASSWORD\"").unwrap();
+        let e = ok.alerts.as_ref().unwrap().email.as_ref().unwrap();
+        assert_eq!((e.smtp_port, e.security), (587, SmtpSecurity::Starttls));
+        assert_eq!(Config::from_toml(&ok.to_toml().unwrap()).unwrap(), ok);
+        for bad in [
+            "security = \"none\"",
+            "password_env = \"SMTP_PASSWORD\"",
+            "username = \"gw\"\npassword_env = \"not a name\"",
+            "timeout_secs = 0",
+        ] {
+            assert!(email(bad).is_err(), "{bad}");
+        }
+        let rule = |body: &str| parse(&format!("[[alerts.rule]]\nname = \"x\"\n{body}"));
+        let ok = rule("metric = \"error_rate\"\nroute = \"r\"\nabove = 5").unwrap();
+        assert_eq!(Config::from_toml(&ok.to_toml().unwrap()).unwrap(), ok);
+        assert!(rule("metric = \"unhealthy_targets\"\nupstream = \"u\"\nabove = 0").is_ok());
+        for bad in [
+            "metric = \"error_rate\"",
+            "metric = \"error_rate\"\nabove = 5\nbelow = 1",
+            "metric = \"error_rate\"\nabove = nan",
+            "metric = \"error_rate\"\nabove = 5\nroute = \"nope\"",
+            "metric = \"error_rate\"\nabove = 5\nupstream = \"u\"",
+            "metric = \"error_rate\"\nabove = 5\nwindow_secs = 10",
+            "metric = \"unhealthy_targets\"\nabove = 0\nroute = \"r\"",
+            "metric = \"latency_p95_ms\"\nabove = 10000",
+            "metric = \"nope\"\nabove = 5",
+        ] {
+            assert!(rule(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn email_addresses() {
+        for ok in ["a@b", "ops+x@example.com"] {
+            assert!(valid_email(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "a",
+            "@b",
+            "a@",
+            "a@b@c",
+            "a b@c",
+            "a@b\r\nX: y",
+            "a@b>",
+            "a,b@c",
+        ] {
+            assert!(!valid_email(bad), "{bad:?}");
+        }
+        assert_eq!(email_address("Ops <a@b.c>"), "a@b.c");
+        assert_eq!(email_address("a@b.c"), "a@b.c");
     }
 
     #[test]
@@ -2313,6 +4431,129 @@ listen = "127.0.0.1:8080"
     }
 
     #[test]
+    fn balance_settings_are_checked() {
+        let up = |extra: &str| {
+            base().replace(
+                "targets = [\"127.0.0.1:3000\"]",
+                &format!("targets = [\"127.0.0.1:3000\", \"127.0.0.1:3001\"]\n{extra}"),
+            )
+        };
+        let cfg = Config::from_toml(&up(
+            "balance = \"hash\"\nhash_on = \"cookie:sid\"\nweights = [3, 1]",
+        ))
+        .unwrap();
+        assert_eq!(cfg.upstreams[0].balance, Balance::Hash);
+        assert_eq!(cfg.upstreams[0].weights, vec![3, 1]);
+        let again = Config::from_toml(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(cfg, again);
+        assert!(Config::from_toml(&up("balance = \"least_connections\"")).is_ok());
+        let cb = Config::from_toml(&up("circuit_breaker = { failures = 3 }")).unwrap();
+        let cb = cb.upstreams[0].circuit_breaker.clone().unwrap();
+        assert_eq!(
+            (cb.failures, cb.open_secs, cb.max_open_percent),
+            (3, 30, 50)
+        );
+        assert_eq!(cb.failure_statuses, vec![502, 503, 504]);
+        for (extra, says) in [
+            ("weights = [1]", "one per target"),
+            ("weights = [0, 1]", "1 to 1000"),
+            ("weights = [1, 1001]", "1 to 1000"),
+            ("hash_on = \"path\"", "only for balance"),
+            ("balance = \"hash\"\nhash_on = \"ip\"", "hash_on 'ip'"),
+            ("balance = \"random\"", "balance"),
+            ("circuit_breaker = { failures = 0 }", "failures must be"),
+            ("circuit_breaker = { open_secs = 0 }", "open_secs must be"),
+            (
+                "circuit_breaker = { failure_statuses = [99] }",
+                "failure_statuses",
+            ),
+            (
+                "circuit_breaker = { max_open_percent = 0 }",
+                "max_open_percent",
+            ),
+            ("circuit_breaker = { trips = 1 }", "unknown field"),
+        ] {
+            let e = Config::from_toml(&up(extra)).unwrap_err().0;
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+    }
+
+    #[test]
+    fn canary_and_mirror_are_checked() {
+        let with = |route_extra: &str| {
+            format!(
+                "{}\n[[upstream]]\nname = \"v2\"\ntargets = [\"127.0.0.1:3001\"]\n",
+                base()
+            )
+            .replacen(
+                "upstream = \"users\"\n",
+                &format!("upstream = \"users\"\n{route_extra}\n"),
+                1,
+            )
+        };
+        let ok = with(
+            "canary = { upstream = \"v2\", percent = 10, header = \"x-canary\", sticky_on = \"cookie:sid\" }",
+        );
+        let cfg = Config::from_toml(&ok).unwrap();
+        assert!(cfg.routes.iter().any(|r| r.canary.is_some()), "{ok}");
+        assert_eq!(Config::from_toml(&cfg.to_toml().unwrap()).unwrap(), cfg);
+        let i = Config::from_toml(&with("idempotency = {}")).unwrap();
+        let i = i
+            .routes
+            .iter()
+            .find_map(|r| r.idempotency.as_ref())
+            .unwrap();
+        assert_eq!(i.header, "idempotency-key");
+        assert_eq!(i.methods, ["POST", "PATCH"]);
+        assert_eq!(
+            (i.ttl_secs, i.required, i.max_body_bytes),
+            (86_400, false, 1 << 20)
+        );
+        let m = Config::from_toml(&with("mirror = { upstream = \"v2\" }")).unwrap();
+        assert_eq!(
+            m.routes
+                .iter()
+                .find_map(|r| r.mirror.as_ref())
+                .unwrap()
+                .percent,
+            100
+        );
+        for (extra, says) in [
+            (
+                "canary = { upstream = \"nope\", percent = 1 }",
+                "unknown upstream 'nope'",
+            ),
+            (
+                "canary = { upstream = \"users\", percent = 1 }",
+                "own upstream",
+            ),
+            ("canary = { upstream = \"v2\", percent = 101 }", "0 to 100"),
+            (
+                "canary = { upstream = \"v2\", percent = 1, header = \"a b\" }",
+                "not a header name",
+            ),
+            (
+                "canary = { upstream = \"v2\", percent = 1, sticky_on = \"ip\" }",
+                "sticky_on 'ip'",
+            ),
+            (
+                "mirror = { upstream = \"nope\" }",
+                "unknown upstream 'nope'",
+            ),
+            ("mirror = { upstream = \"users\" }", "real traffic"),
+            ("mirror = { upstream = \"v2\", percent = 0 }", "1 to 100"),
+            ("idempotency = { header = \"a b\" }", "not a header name"),
+            ("idempotency = { methods = [] }", "upper-case"),
+            ("idempotency = { methods = [\"post\"] }", "upper-case"),
+            ("idempotency = { ttl_secs = 0 }", "ttl_secs"),
+            ("idempotency = { max_body_bytes = 0 }", "max_body_bytes"),
+        ] {
+            let e = Config::from_toml(&with(extra)).unwrap_err().0;
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+    }
+
+    #[test]
     fn shutdown_settings_have_short_defaults() {
         let cfg = Config::from_toml(&base()).unwrap();
         assert_eq!(cfg.server.grace_period_secs, 0);
@@ -2389,5 +4630,69 @@ listen = "127.0.0.1:8080"
             "targets = [\"127.0.0.1:3000\"]\ntls = true",
         );
         assert!(Config::from_toml(&t).unwrap_err().0.contains("sni"));
+    }
+
+    #[test]
+    fn discovery_and_kubernetes_parts() {
+        let disc = |extra: &str| {
+            Config::from_toml(&format!(
+                "[server]\nlisten = \"127.0.0.1:8080\"\n[[upstream]]\nname = \"u\"\ntargets = []\n{extra}\n[[route]]\nname = \"r\"\npath_prefix = \"/\"\nupstream = \"u\"\n"
+            ))
+        };
+        assert!(disc("").is_err(), "no targets and no discovery");
+        disc("[upstream.discovery]\nkind = \"kubernetes\"\nservice = \"orders\"\nport = \"http\"")
+            .unwrap();
+        disc("[upstream.discovery]\nkind = \"consul\"\nservice = \"orders\"\ntag = \"v2\"")
+            .unwrap();
+        disc(
+            "[upstream.discovery]\nkind = \"dns_srv\"\nservice = \"_http._tcp.orders.example.com\"",
+        )
+        .unwrap();
+        assert!(disc("[upstream.discovery]\nkind = \"kubernetes\"\nservice = \"Orders\"").is_err());
+        assert!(
+            disc("[upstream.discovery]\nkind = \"consul\"\nservice = \"a\"\naddress = \"ftp://x\"")
+                .is_err()
+        );
+        assert!(
+            disc("[upstream.discovery]\nkind = \"dns_srv\"\nservice = \"a\"\nrefresh_secs = 0")
+                .is_err()
+        );
+        assert!(disc("[upstream.discovery]\nkind = \"etcd\"\nservice = \"a\"").is_err());
+
+        // The k8s. prefix is kept for parts made from Kubernetes.
+        let text = base().replace(
+            "name = \"users\"\npath_prefix",
+            "name = \"k8s.users\"\npath_prefix",
+        );
+        assert!(Config::from_toml(&text).is_err());
+
+        let mut cfg = Config::from_toml(&base()).unwrap();
+        let mut u = cfg.upstreams[0].clone();
+        u.name = "k8s.svc".into();
+        u.kubernetes = Some("Service a/b".into());
+        cfg.upstreams.push(u);
+        let mut r = cfg.routes[0].clone();
+        r.name = "k8s.r".into();
+        r.path_prefix = "/k".into();
+        r.upstream = "k8s.svc".into();
+        r.kubernetes = Some("HTTPRoute a/b".into());
+        cfg.routes.push(r);
+        cfg.validate().unwrap();
+        let text = cfg.to_toml().unwrap();
+        assert!(!text.contains("k8s."), "made parts stay out of the file");
+        // A file route may not lean on a made upstream.
+        let mut bad = cfg.clone();
+        bad.routes[0].upstream = "k8s.svc".into();
+        assert!(bad.validate().is_err());
+        // A fleet's config keeps this gateway's made parts.
+        let fleet = Config::from_toml(&base()).unwrap().with_local_parts(&cfg);
+        assert_eq!(fleet.routes.len(), 2);
+        assert_eq!(fleet.upstreams.len(), 2);
+
+        let k = |extra: &str| Config::from_toml(&format!("{}\n[kubernetes]\n{extra}\n", base()));
+        k("gateway_class = \"dwarpal\"").unwrap();
+        assert!(k("sync_secs = 0").is_err());
+        assert!(k("gateway_class = \"Bad Name\"").is_err());
+        assert!(k("api_url = \"not a url\"").is_err());
     }
 }

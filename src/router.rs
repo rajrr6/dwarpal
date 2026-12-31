@@ -45,6 +45,8 @@ struct CompiledRoute {
     index: usize,
     host: HostMatch,
     prefix: String,
+    /// The path must equal `prefix` (ignoring ASCII case).
+    exact: bool,
     methods: Vec<String>,
 }
 
@@ -74,16 +76,23 @@ impl Router {
             .map(|(index, r)| CompiledRoute {
                 index,
                 host: HostMatch::from_config(&r.host),
-                prefix: normalize_prefix(&r.path_prefix),
+                prefix: if r.path_exact {
+                    r.path_prefix.clone()
+                } else {
+                    normalize_prefix(&r.path_prefix)
+                },
+                exact: r.path_exact,
                 methods: r.methods.clone(),
             })
             .collect();
         // Exact host first, then wildcard host, then any host; within each,
-        // the longest prefix wins. Ties keep config order.
+        // an exact path beats any prefix, then the longest prefix wins.
+        // Ties keep config order.
         compiled.sort_by(|a, b| {
             b.host
                 .rank()
                 .cmp(&a.host.rank())
+                .then(b.exact.cmp(&a.exact))
                 .then(b.prefix.len().cmp(&a.prefix.len()))
                 .then(a.index.cmp(&b.index))
         });
@@ -108,7 +117,12 @@ impl Router {
         };
         let mut path_matched = false;
         for r in &self.routes {
-            if !r.host.matches(&host) || !prefix_matches(&r.prefix, path) {
+            let path_ok = if r.exact {
+                path.eq_ignore_ascii_case(&r.prefix)
+            } else {
+                prefix_matches(&r.prefix, path)
+            };
+            if !r.host.matches(&host) || !path_ok {
                 continue;
             }
             if r.methods.is_empty() || r.methods.iter().any(|m| m == method) {
@@ -248,6 +262,7 @@ mod tests {
         RouteConfig {
             name: name.into(),
             path_prefix: prefix.into(),
+            path_exact: false,
             host: host.map(Into::into),
             methods: methods.iter().map(|m| m.to_string()).collect(),
             upstream: "u".into(),
@@ -259,7 +274,31 @@ mod tests {
             total_rate_limit: None,
             allow_ips: Vec::new(),
             deny_ips: Vec::new(),
+            project: String::new(),
+            cors: None,
+            request_headers: None,
+            response_headers: None,
+            rewrite: None,
+            redirect: None,
+            https_only: false,
+            max_body_bytes: None,
+            compress: None,
+            canary: None,
+            mirror: None,
+            idempotency: None,
+            kubernetes: None,
         }
+    }
+
+    #[test]
+    fn exact_paths() {
+        let mut exact = route("exact", "/health", None, &[]);
+        exact.path_exact = true;
+        let r = Router::new(&[route("prefix", "/", None, &[]), exact]);
+        assert_eq!(r.find("", "GET", "/health"), RouteMatch::Found(1));
+        assert_eq!(r.find("", "GET", "/HEALTH"), RouteMatch::Found(1));
+        assert_eq!(r.find("", "GET", "/health/x"), RouteMatch::Found(0));
+        assert_eq!(r.find("", "GET", "/health/"), RouteMatch::Found(0));
     }
 
     #[test]

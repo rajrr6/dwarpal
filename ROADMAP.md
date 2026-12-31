@@ -51,7 +51,7 @@ and to prove each claim with numbers anyone can reproduce.
 | 3 | Safe plugins | Extensions are C modules, njs or Lua (via OpenResty) | WebAssembly plugins: sandboxed, any language, hot-loaded |
 | 4 | Built-in observability | Basic status page; tracing and metrics need extra modules | OpenTelemetry traces and Prometheus metrics built in (both in since v0.13) |
 | 5 | Automatic HTTPS | ACME certificates need a separate module or tool | Certificates issued and renewed by themselves (in since v0.12, with HTTP/3 since v0.9) |
-| 6 | AI and fintech traffic | Not built in | Token-based limits and LLM provider routing; mTLS, request signing, JWT |
+| 6 | AI and fintech traffic | Not built in | Token limits, spend budgets in dollars, a prompt cache, prompt checks and LLM provider routing; an MCP gateway with tool rules; mTLS, request signing, JWT |
 
 ## Proof
 
@@ -75,7 +75,7 @@ and to prove each claim with numbers anyone can reproduce.
    certificates on the Pingora engine since v0.14; TLS-ALPN-01, DNS-01
    and wildcards since v0.15. Next: more DNS providers built in.
 4. WebAssembly plugins.
-5. AI-aware limits and LLM routing.
+5. AI-aware limits and LLM routing; spend budgets, a prompt cache, prompt checks and an MCP gateway are in too.
 6. mTLS, request signing and JWT (in since v0.16); fuzzing and security
    review.
 7. Developer portal.

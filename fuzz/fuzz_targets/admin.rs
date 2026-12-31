@@ -82,6 +82,7 @@ fuzz_target!(|input: (u8, String, Vec<u8>)| {
                 method: METHODS[method as usize % METHODS.len()].to_string(),
                 path: format!("/api/{path}"),
                 authorization: Some(format!("Bearer {TOKEN}")),
+                if_match: None,
                 client_ip: "127.0.0.1".into(),
                 body,
             })

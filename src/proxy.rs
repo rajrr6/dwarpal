@@ -70,19 +70,55 @@ pub struct Ctx {
     sign_permit: Option<crate::signing::BodyPermit>,
     /// What the request plugins changed, applied to the upstream request.
     plugin: Option<crate::plugins::RequestAction>,
+    /// The request's `origin`, when the route's CORS settings need it, and
+    /// the CORS headers the gateway's own answers carry.
+    origin: Option<String>,
+    cors: Vec<(String, String)>,
+    /// Request body bytes seen so far, against the route's
+    /// `max_body_bytes`.
+    body_seen: u64,
     /// Targets that failed for this request, and how many more the
     /// upstream lets it try (set when the first target is picked).
     tried: Vec<SocketAddr>,
     retries_left: Option<u8>,
+    /// The client's address read past trusted proxies, for upstreams that
+    /// hash on it.
+    forwarded_ip: Option<IpAddr>,
+    /// This request in flight to its target, for `least_connections`.
+    in_flight: Option<crate::balance::InFlight>,
+    /// The target's response head arrived.
+    answered: bool,
+    /// This request goes to the route's canary upstream.
+    canary: bool,
+    /// A copy of this request went to the route's mirror.
+    mirrored: bool,
+    /// The answer to keep for this request's idempotency key.
+    idem: Option<crate::idempotency::Recorder>,
 }
 
 impl Ctx {
     /// The upstream this request goes to: the one an LLM check picked by
     /// model, or the route's.
     fn upstream_name(&self) -> Option<&str> {
-        self.llm_upstream
-            .as_deref()
-            .or_else(|| self.route().map(|r| r.upstream.as_str()))
+        self.llm_upstream.as_deref().or_else(|| {
+            let r = self.route()?;
+            match &r.canary {
+                Some(c) if self.canary => Some(c.upstream.as_str()),
+                _ => Some(r.upstream.as_str()),
+            }
+        })
+    }
+
+    /// Tells the circuit breaker how the current target did: `None` for a
+    /// failure before any answer, else the answer's status.
+    fn record_target(&self, status: Option<u16>) {
+        let (Some(addr), Some(lb)) = (
+            self.target,
+            self.upstream_name().and_then(|n| self.rt.balancers.get(n)),
+        ) else {
+            return;
+        };
+        lb.record(addr, status.is_some_and(|s| !lb.failed_status(s)));
     }
 
     /// Marks the current target failed and takes one retry, when the
@@ -98,15 +134,8 @@ impl Ctx {
         let Some(lb) = self.upstream_name().and_then(|n| rt.balancers.get(n)) else {
             return false;
         };
-        let tried = &self.tried;
-        let other = lb
-            .select_with(b"", 256, |b, healthy| {
-                healthy
-                    && b.addr
-                        .as_inet()
-                        .is_some_and(|a| *a != failed && !tried.contains(a))
-            })
-            .is_some();
+        let tried = [&self.tried[..], &[failed]].concat();
+        let other = lb.pick_except(b"", &tried).is_some();
         if other {
             self.tried.push(failed);
             self.retries_left = self.retries_left.map(|n| n - 1);
@@ -145,6 +174,33 @@ fn request_host(req: &RequestHeader) -> &str {
         .and_then(|h| h.to_str().ok())
         .or_else(|| req.uri.authority().map(|a| a.as_str()))
         .unwrap_or("")
+}
+
+/// What a `hash` upstream keys this request on; empty for other upstreams,
+/// and when the request has no such header or cookie.
+fn balance_key(on: Option<&crate::balance::HashOn>, req: &RequestHeader, ctx: &Ctx) -> Vec<u8> {
+    use crate::balance::HashOn;
+    match on {
+        None => Vec::new(),
+        Some(HashOn::ClientIp) => ctx
+            .forwarded_ip
+            .map(|a| a.to_string().into_bytes())
+            .unwrap_or_default(),
+        Some(HashOn::Path) => req.uri.path().as_bytes().to_vec(),
+        Some(HashOn::Consumer) => ctx.consumer.as_deref().unwrap_or("").as_bytes().to_vec(),
+        Some(HashOn::Header(n)) => req
+            .headers
+            .get(n.as_str())
+            .map(|v| v.as_bytes().to_vec())
+            .unwrap_or_default(),
+        Some(HashOn::Cookie(n)) => req
+            .headers
+            .get_all("cookie")
+            .iter()
+            .find_map(|v| crate::balance::cookie(v.as_bytes(), n))
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default(),
+    }
 }
 
 fn client_ip(session: &Session) -> Option<IpAddr> {
@@ -196,6 +252,9 @@ impl Gateway {
         for (k, v) in extra {
             h.insert_header(*k, v.as_str())?;
         }
+        for (k, v) in &ctx.cors {
+            h.insert_header(k.clone(), v.as_str())?;
+        }
         session.write_response_header(Box::new(h), false).await?;
         session.write_response_body(Some(body), true).await?;
         Ok(true)
@@ -239,6 +298,123 @@ impl Gateway {
         ctx.body_digest = Some(crate::signing::content_digest(&body));
         ctx.signed_body_len = Some(body.len());
         Ok(false)
+    }
+
+    /// A request with an idempotency key: reads its body whole, then sends
+    /// it on as a first request, answers it from the first one, or refuses
+    /// it. Also does `read_for_signing`'s work, as the body is read once.
+    async fn idempotency(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        i: &crate::config::Idempotency,
+        key: &str,
+    ) -> Result<bool> {
+        use crate::idempotency::Begin;
+        let rt = Arc::clone(&ctx.rt);
+        let sign = ctx
+            .upstream_name()
+            .and_then(|n| rt.cfg.upstream(n))
+            .filter(|u| u.sign_body);
+        let max = sign
+            .map_or(i.max_body_bytes, |u| {
+                u.sign_body_max_bytes.min(i.max_body_bytes)
+            })
+            .min(PINGORA_LLM_BODY);
+        session.enable_retry_buffering();
+        let mut body = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > max {
+                let message = format!("the request body is larger than {max} bytes");
+                return self
+                    .respond_json(session, ctx, 413, "body_too_large", &message, &[])
+                    .await;
+            }
+        }
+        if sign.is_some() {
+            ctx.body_digest = Some(crate::signing::content_digest(&body));
+            ctx.signed_body_len = Some(body.len());
+        }
+        let req = session.req_header();
+        let target = req.uri.path_and_query().map_or("/", |p| p.as_str());
+        let fp = crate::idempotency::fingerprint(req.method.as_str(), target, &body);
+        let route = ctx.route().map_or("", |r| r.name.as_str());
+        let scope = match (&ctx.consumer, &ctx.consumer_auth) {
+            (Some(c), Some(how)) => format!("{route}|{how}:{c}"),
+            (Some(c), None) => format!("{route}|{c}"),
+            _ => format!(
+                "{route}|ip:{}",
+                ctx.forwarded_ip
+                    .or(ctx.client_ip)
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default()
+            ),
+        };
+        let ttl = std::time::Duration::from_secs(i.ttl_secs);
+        let (status, error, message) = match self
+            .shared
+            .idempotency
+            .begin_fleet(&scope, key, fp, ttl, i.max_keys_per_caller)
+            .await
+        {
+            Begin::Go(t) => {
+                ctx.idem = Some(crate::idempotency::Recorder::new(t, i.max_body_bytes));
+                return Ok(false);
+            }
+            Begin::Replay(a) => {
+                ctx.outcome = "idempotent_replay";
+                let mut h = ResponseHeader::build(a.status, Some(a.headers.len() + 3))?;
+                for (k, v) in &a.headers {
+                    h.append_header(k.clone(), v.as_str())?;
+                }
+                h.insert_header(crate::idempotency::REPLAYED, "true")?;
+                h.insert_header("content-length", a.body.len().to_string())?;
+                h.insert_header("x-request-id", ctx.request_id.as_str())?;
+                let end = a.body.is_empty();
+                session.write_response_header(Box::new(h), end).await?;
+                if !end {
+                    session
+                        .write_response_body(Some(Bytes::from(a.body.clone())), true)
+                        .await?;
+                }
+                return Ok(true);
+            }
+            Begin::InProgress => (
+                409,
+                "idempotency_key_in_use",
+                "a request with this idempotency key is still in progress; retry later",
+            ),
+            Begin::Unknown => (
+                409,
+                "idempotency_outcome_unknown",
+                "a request with this idempotency key reached the upstream but its answer was lost, \
+                 so it may have been carried out; check before retrying with a new key",
+            ),
+            Begin::Mismatch => (
+                422,
+                "idempotency_key_reused",
+                "this idempotency key was used for a different request",
+            ),
+            Begin::CallerFull => (
+                429,
+                "idempotency_keys_exhausted",
+                "you hold the most idempotency keys this route allows; retry once older ones expire",
+            ),
+            Begin::Full => (
+                503,
+                "idempotency_store_full",
+                "the gateway holds the most idempotency keys it can; retry shortly",
+            ),
+        };
+        let retry = [("retry-after", "60".to_string())];
+        let extra: &[(&'static str, String)] = if matches!(status, 429 | 503) {
+            &retry
+        } else {
+            &[]
+        };
+        self.respond_json(session, ctx, status, error, message, extra)
+            .await
     }
 
     async fn llm_check(
@@ -317,6 +493,25 @@ impl Gateway {
                 self.respond_json(session, ctx, status, error, &message, &extra)
                     .await
             }
+            crate::llm::Decision::Respond {
+                status,
+                headers,
+                body,
+                outcome,
+            } => {
+                ctx.outcome = outcome;
+                let mut h = ResponseHeader::build(status, Some(headers.len() + 2))?;
+                for (k, v) in headers {
+                    h.insert_header(k, v)?;
+                }
+                h.insert_header("content-length", body.len().to_string())?;
+                h.insert_header("x-request-id", ctx.request_id.as_str())?;
+                session.write_response_header(Box::new(h), false).await?;
+                session
+                    .write_response_body(Some(Bytes::from(body)), true)
+                    .await?;
+                Ok(true)
+            }
             crate::llm::Decision::Allow {
                 upstream,
                 set_headers,
@@ -369,9 +564,38 @@ impl ProxyHttp for Gateway {
             llm_permit: None,
             sign_permit: None,
             plugin: None,
+            origin: None,
+            cors: Vec::new(),
+            body_seen: 0,
             tried: Vec::new(),
             retries_left: None,
+            forwarded_ip: None,
+            in_flight: None,
+            answered: false,
+            canary: false,
+            mirrored: false,
+            idem: None,
         }
+    }
+
+    /// Turns on Pingora's response compression for a route that compresses,
+    /// before its compression module reads `accept-encoding`.
+    async fn early_request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<()> {
+        let req = session.req_header();
+        if let RouteMatch::Found(i) =
+            ctx.rt
+                .router
+                .find(request_host(req), req.method.as_str(), req.uri.path())
+            && ctx.rt.shapes[i].as_ref().is_some_and(|s| s.has_compress())
+            && let Some(c) = session
+                .downstream_modules_ctx
+                .get_mut::<pingora::modules::http::compression::ResponseCompression>()
+        {
+            // Gzip only: Pingora 0.9 ends a brotli stream without its last
+            // block, which clients can't decode.
+            c.adjust_algorithm_level(pingora::protocols::http::compression::Algorithm::Gzip, 6);
+        }
+        Ok(())
     }
 
     /// Runs before any upstream work. Returning `Ok(true)` means the gateway
@@ -440,9 +664,23 @@ impl ProxyHttp for Gateway {
             session.write_response_body(Some(body), true).await?;
             return Ok(true);
         }
-
+        let preflight_method = req
+            .headers
+            .get("access-control-request-method")
+            .and_then(|v| v.to_str().ok())
+            .filter(|_| req.method == http::Method::OPTIONS);
         let index = match found {
             RouteMatch::Found(i) => i,
+            // A CORS preflight asks about another method: it belongs to the
+            // route that method would reach.
+            RouteMatch::MethodNotAllowed
+                if let Some(m) = preflight_method
+                    && let RouteMatch::Found(i) =
+                        rt.router.find(request_host(req), m.trim(), path)
+                    && rt.shapes[i].as_ref().is_some_and(|s| s.has_cors()) =>
+            {
+                i
+            }
             RouteMatch::MethodNotAllowed => {
                 return self
                     .respond_json(
@@ -483,7 +721,27 @@ impl ProxyHttp for Gateway {
                 &rt.trusted_proxies,
             )
         });
+        ctx.forwarded_ip = client;
         let limit_ip = client.map(crate::iplist::limit_ip).unwrap_or_default();
+        // A client blocked after an attack, on this route's project or on
+        // every route. Health checks and ACME still pass.
+        if let Some(ip) = client
+            && let Some(secs) =
+                self.shared
+                    .attacks
+                    .blocked_for(ip, &route.project, access_log::now_ms())
+        {
+            return self
+                .respond_json(
+                    session,
+                    ctx,
+                    403,
+                    "blocked",
+                    "this address is blocked after an attack; try again later",
+                    &[("retry-after", secs.to_string())],
+                )
+                .await;
+        }
         if let Some(rules) = &rt.ip_rules[index]
             && !rules.admits(client)
         {
@@ -514,6 +772,63 @@ impl ProxyHttp for Gateway {
                         "too many requests",
                         &d.refusal_headers(),
                     )
+                    .await;
+            }
+        }
+
+        // Request shaping that needs no sign-in: redirects, CORS preflights
+        // and the body size limit.
+        if let Some(s) = rt.shapes[index].as_ref() {
+            let req = session.req_header();
+            let header = |n: &str| req.headers.get(n).and_then(|v| v.to_str().ok());
+            let origin = header("origin").filter(|_| s.has_cors());
+            let https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
+            let early = s.early(&crate::shaping::Incoming {
+                method: req.method.as_str(),
+                path: req.uri.path(),
+                query: req.uri.query(),
+                host: request_host(req),
+                https,
+                origin,
+                preflight_method: header("access-control-request-method"),
+                preflight_headers: header("access-control-request-headers"),
+            });
+            let cors = origin.map(|o| s.cors_headers(o)).unwrap_or_default();
+            ctx.origin = origin.map(str::to_string);
+            let too_large = s.max_body().filter(|max| {
+                header("content-length")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .is_some_and(|n| n > *max)
+            });
+            if let Some(a) = early {
+                ctx.outcome = if a.status == 204 || a.status == 403 {
+                    "cors_preflight"
+                } else {
+                    "redirect"
+                };
+                let mut h = ResponseHeader::build(a.status, Some(a.headers.len() + 2))?;
+                for (k, v) in &a.headers {
+                    h.append_header(k.clone(), v.as_str())?;
+                }
+                h.insert_header("content-length", a.body.len().to_string())?;
+                h.insert_header("x-request-id", ctx.request_id.as_str())?;
+                let end = a.body.is_empty();
+                session.write_response_header(Box::new(h), end).await?;
+                if !end {
+                    session
+                        .write_response_body(Some(Bytes::from(a.body)), true)
+                        .await?;
+                }
+                return Ok(true);
+            }
+            // From here on, the gateway's own answers to an allowed origin
+            // carry CORS headers, so the browser's script can read them.
+            ctx.cors = cors;
+            if let Some(max) = too_large {
+                session.set_keepalive(None);
+                let message = format!("the request body is larger than {max} bytes");
+                return self
+                    .respond_json(session, ctx, 413, "body_too_large", &message, &[])
                     .await;
             }
         }
@@ -652,7 +967,7 @@ impl ProxyHttp for Gateway {
             }
         }
 
-        let caller_limit = consumer_limit.or(route.rate_limit);
+        let caller_limit = consumer_limit.or(rt.route_limits[index]);
         if caller_limit.is_some() || route.total_rate_limit.is_some() {
             let key = caller_limit.map(|_| {
                 let who = match (&rate_who, &ctx.consumer) {
@@ -725,12 +1040,75 @@ impl ProxyHttp for Gateway {
             }
             ctx.plugin = Some(action);
         }
+        if let Some(s) = rt.shapes[index].as_ref().filter(|s| s.has_request_rules()) {
+            let req = session.req_header();
+            let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
+            let headers = req
+                .headers
+                .iter()
+                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .collect::<Vec<_>>();
+            let a = s.request(
+                &headers,
+                &crate::shaping::Vars {
+                    consumer: ctx.consumer.as_deref(),
+                    client_ip: &ip,
+                    request_id: &ctx.request_id,
+                    route: &route.name,
+                },
+            );
+            ctx.plugin = Some(crate::shaping::merge_request(a, ctx.plugin.take()));
+        }
+        if let Some(c) = &route.canary
+            && crate::fastcore::upstream_available(&rt, &c.upstream)
+        {
+            let req = session.req_header();
+            let header = (!c.header.is_empty())
+                .then(|| req.headers.get(c.header.as_str()).map(|v| v.as_bytes()))
+                .flatten();
+            let sticky = (!c.sticky_on.is_empty())
+                .then(|| crate::balance::HashOn::parse(&c.sticky_on).ok())
+                .flatten();
+            let key = balance_key(sticky.as_ref(), req, ctx);
+            ctx.canary = crate::balance::to_canary(c, header, &key);
+        }
+        if let Some(i) = &route.idempotency
+            && i.methods
+                .iter()
+                .any(|m| m == session.req_header().method.as_str())
+            && !session.is_upgrade_req()
+        {
+            let sent = session
+                .req_header()
+                .headers
+                .get(i.header.as_str())
+                .map(|v| v.as_bytes().trim_ascii().to_vec());
+            match sent {
+                Some(k) if crate::idempotency::valid_key(&k) => {
+                    let key = String::from_utf8_lossy(&k).into_owned();
+                    return self.idempotency(session, ctx, i, &key).await;
+                }
+                Some(_) => {
+                    let message = format!("{} must be 1 to 255 visible ASCII characters", i.header);
+                    return self
+                        .respond_json(session, ctx, 400, "bad_idempotency_key", &message, &[])
+                        .await;
+                }
+                None if i.required => {
+                    let message = format!("this route needs an {} header", i.header);
+                    return self
+                        .respond_json(session, ctx, 400, "idempotency_key_required", &message, &[])
+                        .await;
+                }
+                None => {}
+            }
+        }
         if let Some(llm) = &rt.llm
-            && llm.applies_to(&route.name)
+            && llm.applies(&route.name, session.req_header().method.as_str().as_bytes())
         {
             return self.llm_check(session, ctx, llm).await;
         }
-        if let Some(u) = rt.cfg.upstream(&route.upstream)
+        if let Some(u) = ctx.upstream_name().and_then(|n| rt.cfg.upstream(n))
             && u.sign_body
             && !session.is_upgrade_req()
         {
@@ -741,12 +1119,12 @@ impl ProxyHttp for Gateway {
         Ok(false)
     }
 
-    async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
+    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
         let rt = Arc::clone(&ctx.rt);
         let route = ctx
             .route()
             .ok_or_else(|| Error::explain(InternalError, "no route in context"))?;
-        let name = ctx.llm_upstream.as_deref().unwrap_or(&route.upstream);
+        let name = ctx.upstream_name().unwrap_or(&route.upstream);
         let upstream = rt
             .cfg
             .upstream(name)
@@ -758,20 +1136,15 @@ impl ProxyHttp for Gateway {
         if ctx.retries_left.is_none() {
             ctx.retries_left = Some(upstream.retries);
         }
-        let backend = if ctx.tried.is_empty() {
-            lb.select(b"", 256)
-        } else {
-            let tried = &ctx.tried;
-            lb.select_with(b"", 256, |b, healthy| {
-                healthy && b.addr.as_inet().is_some_and(|a| !tried.contains(a))
-            })
-        };
-        let backend = backend.ok_or_else(|| {
+        let key = balance_key(lb.hash_on(), session.req_header(), ctx);
+        let addr = lb.pick_except(&key, &ctx.tried).ok_or_else(|| {
             ctx.outcome = "no_healthy_upstream";
             Error::explain(HTTPStatus(503), "no healthy upstream target")
         })?;
-        ctx.target = backend.addr.as_inet().copied();
-        let mut peer = HttpPeer::new(backend, upstream.tls, upstream.sni.clone());
+        ctx.target = Some(addr);
+        // A retry ends the count on the target before.
+        ctx.in_flight = lb.start(addr);
+        let mut peer = HttpPeer::new(addr, upstream.tls, upstream.sni.clone());
         peer.options.connection_timeout = Some(upstream.connect_timeout());
         peer.options.total_connection_timeout = Some(upstream.connect_timeout());
         peer.options.read_timeout = Some(upstream.read_timeout());
@@ -785,6 +1158,7 @@ impl ProxyHttp for Gateway {
         ctx: &mut Ctx,
         mut e: Box<Error>,
     ) -> Box<Error> {
+        ctx.record_target(None);
         // Nothing reached the target, so any request may go to another.
         if ctx.take_retry() {
             e.set_retry(true);
@@ -807,6 +1181,11 @@ impl ProxyHttp for Gateway {
         } else {
             e.retry.decide_reuse(client_reused);
         }
+        // A failure before any answer counts against the target, unless
+        // Pingora is only replacing a pooled connection the target closed.
+        if !e.retry() && !ctx.answered {
+            ctx.record_target(None);
+        }
         // A fresh connection that failed before any answer: another target,
         // for requests safe to send twice.
         if !e.retry()
@@ -828,6 +1207,21 @@ impl ProxyHttp for Gateway {
         end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        if let Some(b) = body.as_ref()
+            && let Some(max) = ctx
+                .route
+                .and_then(|i| ctx.rt.shapes[i].as_ref())
+                .and_then(|s| s.max_body())
+        {
+            ctx.body_seen += b.len() as u64;
+            if ctx.body_seen > max {
+                ctx.outcome = "body_too_large";
+                return Err(Error::explain(
+                    HTTPStatus(413),
+                    "the request body is larger than the route allows",
+                ));
+            }
+        }
         if let Some(new) = &ctx.llm_body {
             *body = end_of_stream.then(|| new.clone());
         }
@@ -864,6 +1258,19 @@ impl ProxyHttp for Gateway {
             let uri = new
                 .parse()
                 .map_err(|_| Error::explain(InternalError, "rewritten path is not a valid URI"))?;
+            upstream_request.set_uri(uri);
+        }
+        if let Some(s) = ctx.route.and_then(|i| ctx.rt.shapes[i].as_ref())
+            && let Some(new) = s.rewrite(upstream_request.uri.path())
+        {
+            let new = new.map_err(|m| Error::explain(HTTPStatus(400), m))?;
+            let pq = match upstream_request.uri.query() {
+                Some(q) => format!("{new}?{q}"),
+                None => new,
+            };
+            let uri = pq.parse().map_err(|_| {
+                Error::explain(HTTPStatus(400), "rewritten path is not a valid URI")
+            })?;
             upstream_request.set_uri(uri);
         }
         // Never pass the client's key on, and never trust a client-sent
@@ -981,10 +1388,7 @@ impl ProxyHttp for Gateway {
                 host = u.sni.clone();
             }
         }
-        let sign_with = ctx
-            .llm_upstream
-            .clone()
-            .or_else(|| ctx.route().map(|r| r.upstream.clone()));
+        let sign_with = ctx.upstream_name().map(str::to_string);
         if let Some(name) = sign_with
             && let Some(secret) = ctx.rt.signers.get(&name)
         {
@@ -1009,12 +1413,73 @@ impl ProxyHttp for Gateway {
             );
             upstream_request.insert_header(crate::signing::HEADER, sig)?;
         }
+        // A request with no body is copied to the route's mirror, once
+        // however many targets it tries.
+        if !ctx.mirrored
+            && let Some(i) = ctx.route
+            && ctx.rt.cfg.routes[i].mirror.is_some()
+            && safe_to_resend(session.req_header())
+        {
+            ctx.mirrored = true;
+            let mut bytes = Vec::with_capacity(512);
+            bytes.extend_from_slice(upstream_request.method.as_str().as_bytes());
+            bytes.push(b' ');
+            let pq = upstream_request
+                .uri
+                .path_and_query()
+                .map_or("/", |p| p.as_str());
+            bytes.extend_from_slice(pq.as_bytes());
+            bytes.extend_from_slice(b" HTTP/1.1\r\n");
+            if upstream_request.headers.get("host").is_none() {
+                bytes.extend_from_slice(format!("host: {host}\r\n").as_bytes());
+            }
+            for (n, v) in upstream_request.headers.iter() {
+                bytes.extend_from_slice(n.as_str().as_bytes());
+                bytes.extend_from_slice(b": ");
+                bytes.extend_from_slice(v.as_bytes());
+                bytes.extend_from_slice(b"\r\n");
+            }
+            bytes.extend_from_slice(b"\r\n");
+            crate::fastcore::mirror(&ctx.rt, i, &bytes);
+        }
         Ok(())
+    }
+
+    async fn upstream_response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        ctx.answered = true;
+        ctx.record_target(Some(upstream_response.status.as_u16()));
+        if let Some(r) = &mut ctx.idem {
+            r.head(
+                upstream_response.status.as_u16(),
+                upstream_response.headers.iter().filter_map(|(n, v)| {
+                    Some((n.as_str().to_string(), v.to_str().ok()?.to_string()))
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    fn upstream_response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Ctx,
+    ) -> Result<Option<std::time::Duration>> {
+        if let (Some(r), Some(b)) = (&mut ctx.idem, body.as_ref()) {
+            r.feed(b);
+        }
+        Ok(None)
     }
 
     async fn response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
@@ -1025,6 +1490,7 @@ impl ProxyHttp for Gateway {
             upstream_response.set_version(pingora::http::Version::HTTP_11);
         }
         let rt = Arc::clone(&ctx.rt);
+        let mut action = None;
         if let Some(route) = ctx.route.map(|i| &rt.cfg.routes[i])
             && rt.plugins.applies_to(&route.name)
         {
@@ -1045,6 +1511,49 @@ impl ProxyHttp for Gateway {
                 ctx.outcome = "plugin_failed";
                 return Err(Error::explain(HTTPStatus(500), "a gateway plugin failed"));
             }
+            action = Some(a);
+        }
+        if let Some(s) = ctx
+            .route
+            .and_then(|i| rt.shapes[i].as_ref())
+            .filter(|s| s.has_response_rules())
+        {
+            let headers = upstream_response
+                .headers
+                .iter()
+                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .collect::<Vec<_>>();
+            let a = s.response(ctx.origin.as_deref(), &headers);
+            action = Some(crate::shaping::merge_response(a, action));
+        }
+        // Pingora compresses (turned on in `early_request_filter`); turn it
+        // off for an answer the route's rules leave as it is.
+        if let Some(s) = ctx
+            .route
+            .and_then(|i| rt.shapes[i].as_ref())
+            .filter(|s| s.has_compress())
+        {
+            let headers = upstream_response
+                .headers
+                .iter()
+                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .collect::<Vec<_>>();
+            let accept = session
+                .req_header()
+                .headers
+                .get("accept-encoding")
+                .and_then(|v| v.to_str().ok());
+            if s.compression(accept, upstream_response.status.as_u16(), &headers)
+                .is_none()
+                && let Some(c) = session
+                    .downstream_modules_ctx
+                    .get_mut::<pingora::modules::http::compression::ResponseCompression>(
+                )
+            {
+                c.adjust_level(0);
+            }
+        }
+        if let Some(a) = action {
             for n in &a.remove_headers {
                 upstream_response.remove_header(n.as_str());
             }
@@ -1112,6 +1621,10 @@ impl ProxyHttp for Gateway {
                 503 if ctx.outcome == "no_healthy_upstream" => {
                     ("no_healthy_upstream", "no healthy upstream target")
                 }
+                413 => (
+                    "body_too_large",
+                    "the request body is larger than the route allows",
+                ),
                 500 if ctx.outcome == "plugin_failed" => {
                     ("plugin_failed", "a gateway plugin failed")
                 }
@@ -1137,6 +1650,27 @@ impl ProxyHttp for Gateway {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
+        if let Some(mut r) = ctx.idem.take() {
+            match e {
+                None if ctx.answered => r.finish(),
+                // Nothing reached a target: the key is free again.
+                Some(e)
+                    if !ctx.answered
+                        && matches!(
+                            e.etype(),
+                            pingora::ErrorType::ConnectRefused
+                                | pingora::ErrorType::ConnectTimedout
+                                | pingora::ErrorType::HTTPStatus(503)
+                        ) =>
+                {
+                    if let Some(t) = r.ticket.take() {
+                        t.release();
+                    }
+                }
+                // Dropped: the outcome is unknown.
+                _ => {}
+            }
+        }
         if let (Some(t), Some(llm)) = (ctx.llm.take(), ctx.rt.llm.as_ref()) {
             llm.finish(t);
         }
@@ -1204,6 +1738,46 @@ impl ProxyHttp for Gateway {
                 outcome,
                 error: e.map(|e| e.to_string()),
             });
+        }
+        if ctx.rt.attacks_for(ctx.route).is_some()
+            && let Some(peer) = ctx.client_ip
+            && !matches!(outcome, "health" | "acme_challenge")
+        {
+            let ip = crate::iplist::client_ip(
+                peer,
+                req.headers
+                    .get_all("x-forwarded-for")
+                    .iter()
+                    .map(|v| v.as_bytes()),
+                &ctx.rt.trusted_proxies,
+            );
+            let header = |n: &str| {
+                req.headers
+                    .get(n)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+            };
+            let project = ctx.route.and_then(|i| ctx.rt.policy.project_of(i));
+            self.shared.attacks.observe(
+                &ctx.rt.policy.for_project(project).attacks,
+                project,
+                &ctx.rt.attack_ignore,
+                &ctx.rt.trusted_proxies,
+                &crate::attacks::Seen {
+                    ts_ms,
+                    ip,
+                    method: req.method.as_str(),
+                    path: req.uri.path(),
+                    query: req.uri.query().unwrap_or(""),
+                    user_agent: header("user-agent"),
+                    referer: header("referer"),
+                    route: route.map(|r| r.name.as_str()),
+                    status,
+                    outcome,
+                    cross_site: header("sec-fetch-site").eq_ignore_ascii_case("cross-site"),
+                    block_in: crate::attacks::block_scope(&ctx.rt.cfg, project),
+                },
+            );
         }
         if outcome != "health" {
             self.shared.stats.record(Event {

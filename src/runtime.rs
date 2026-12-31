@@ -9,6 +9,7 @@
 //! halfway through a request.
 
 use crate::auth::KeyStore;
+use crate::balance::Balancer;
 use crate::config::{Config, ConfigError};
 use crate::llm::Llm;
 use crate::plugins::Plugins;
@@ -17,13 +18,13 @@ use crate::router::Router;
 use crate::stats::Stats;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use pingora::lb::LoadBalancer;
 use pingora::lb::health_check::{HttpHealthCheck, TcpHealthCheck};
-use pingora::lb::selection::RoundRobin;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,7 +42,7 @@ pub struct Runtime {
     pub client_certs: crate::auth::CertStore,
     /// Signing secrets, by upstream name.
     pub signers: HashMap<String, Arc<Vec<u8>>>,
-    pub balancers: HashMap<String, Arc<LoadBalancer<RoundRobin>>>,
+    pub balancers: HashMap<String, Arc<Balancer>>,
     /// LLM token limits and provider routing, when `[llm]` is set. Token
     /// buckets and counts carry over from the previous runtime on reload.
     pub llm: Option<Llm>,
@@ -51,6 +52,19 @@ pub struct Runtime {
     /// Each route's client address lists, by route index; `None` for a
     /// route without lists.
     pub ip_rules: Vec<Option<crate::iplist::IpRules>>,
+    /// Each route's request shaping, by route index; `None` for a route
+    /// without any.
+    pub shapes: Vec<Option<crate::shaping::Shape>>,
+    /// Clients that attack detection never reports.
+    pub attack_ignore: Vec<crate::iplist::Block>,
+    /// The global and project policies, with templates applied.
+    pub policy: crate::policy::Resolved,
+    /// Each route's rate limit, its own or its policy's, by route index.
+    pub route_limits: Vec<Option<crate::config::RateLimitConfig>>,
+    /// Attack detection settings outside any project; `None` when off.
+    attacks_global: Option<crate::config::AttacksConfig>,
+    /// Attack detection settings by project index; `None` when off.
+    attacks_projects: Vec<Option<crate::config::AttacksConfig>>,
     /// `server.trusted_proxies`, parsed. Empty: the peer is the client.
     pub trusted_proxies: Vec<crate::iplist::Block>,
 }
@@ -64,6 +78,20 @@ impl fmt::Debug for Runtime {
 }
 
 impl Runtime {
+    /// The attack detection settings for a request on this route, or on
+    /// no route; `None` when detection is off there.
+    pub fn attacks_for(&self, route: Option<usize>) -> Option<&crate::config::AttacksConfig> {
+        match route.and_then(|r| self.policy.project_of(r)) {
+            Some(p) => self.attacks_projects.get(p).and_then(|a| a.as_ref()),
+            None => self.attacks_global.as_ref(),
+        }
+    }
+
+    /// Whether attack detection is on for any route.
+    pub fn attacks_anywhere(&self) -> bool {
+        self.policy.attacks_anywhere()
+    }
+
     /// Builds a runtime from a validated config. Resolves upstream host
     /// names, so it can fail on DNS.
     pub fn build(cfg: Config) -> std::io::Result<Runtime> {
@@ -79,11 +107,23 @@ impl Runtime {
     pub fn build_reusing(
         cfg: Config,
         previous: Option<&Runtime>,
-    ) -> std::io::Result<(Runtime, Vec<Arc<LoadBalancer<RoundRobin>>>)> {
+    ) -> std::io::Result<(Runtime, Vec<Arc<Balancer>>)> {
+        Runtime::build_renewing(cfg, previous, &HashSet::new())
+    }
+
+    /// Like [`Runtime::build_reusing`], but the upstreams named in `renew`
+    /// get a new balancer, with their names looked up again, even if their
+    /// config is unchanged.
+    pub fn build_renewing(
+        cfg: Config,
+        previous: Option<&Runtime>,
+        renew: &HashSet<String>,
+    ) -> std::io::Result<(Runtime, Vec<Arc<Balancer>>)> {
+        crate::discovery::set_kubernetes(cfg.kubernetes.clone());
         let mut balancers = HashMap::new();
         let mut fresh = Vec::new();
         for u in &cfg.upstreams {
-            let reused = previous.and_then(|p| {
+            let reused = previous.filter(|_| !renew.contains(&u.name)).and_then(|p| {
                 (p.cfg.upstream(&u.name) == Some(u))
                     .then(|| p.balancers.get(&u.name).cloned())
                     .flatten()
@@ -91,18 +131,8 @@ impl Runtime {
             let lb = match reused {
                 Some(lb) => lb,
                 None => {
-                    let mut lb = LoadBalancer::<RoundRobin>::try_from_iter(
-                        u.targets.iter().map(String::as_str),
-                    )
-                    .map_err(|e| {
-                        std::io::Error::new(
-                            e.kind(),
-                            format!("cannot resolve upstream '{}' targets: {e}", u.name),
-                        )
-                    })?;
-                    if u.health_check_interval_secs > 0 {
-                        lb.set_health_check(health_check(u));
-                    }
+                    let check = (u.health_check_interval_secs > 0).then(|| health_check(u));
+                    let lb = Balancer::new(u, check)?;
                     let lb = Arc::new(lb);
                     if u.health_check_interval_secs > 0 {
                         fresh.push(Arc::clone(&lb));
@@ -112,13 +142,13 @@ impl Runtime {
             };
             balancers.insert(u.name.clone(), lb);
         }
-        let llm = cfg
-            .llm
-            .as_ref()
-            .map(|l| match previous.and_then(|p| p.llm.as_ref()) {
-                Some(old) => old.rebuild(l),
-                None => Llm::new(l),
-            });
+        let llm = (cfg.llm.is_some() || cfg.mcp.is_some()).then(|| {
+            Llm::build(
+                cfg.llm.as_ref(),
+                cfg.mcp.as_ref(),
+                previous.and_then(|p| p.llm.as_ref()),
+            )
+        });
         let mut signers = HashMap::new();
         for u in &cfg.upstreams {
             if let Some(path) = &u.sign_secret_file {
@@ -126,11 +156,38 @@ impl Runtime {
             }
         }
         let plugins = Arc::new(Plugins::load(&cfg.plugins).map_err(std::io::Error::other)?);
-        let ip_rules = cfg
+        let policy = crate::policy::Resolved::new(&cfg);
+        let ip_rules = (0..cfg.routes.len())
+            .map(|i| {
+                let p = policy.for_route(i);
+                crate::iplist::IpRules::new(&p.allow_ips, &p.deny_ips)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)?;
+        let shapes = cfg
             .routes
             .iter()
-            .map(|r| crate::iplist::IpRules::new(&r.allow_ips, &r.deny_ips))
+            .map(crate::shaping::Shape::build)
             .collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)?;
+        let route_limits = (0..cfg.routes.len())
+            .map(|i| policy.for_route(i).rate_limit)
+            .collect();
+        let detector =
+            |e: &crate::policy::Effective| e.attacks.enabled.then(|| e.detector_config(&cfg));
+        let attacks_global = detector(&policy.global);
+        let attacks_projects = policy.projects.iter().map(detector).collect();
+        let attack_ignore = cfg
+            .policy
+            .as_ref()
+            .map(|p| {
+                p.attacks
+                    .ignore_ips
+                    .iter()
+                    .map(|b| crate::iplist::Block::parse(b))
+                    .collect()
+            })
+            .unwrap_or(Ok(Vec::new()))
             .map_err(std::io::Error::other)?;
         let trusted_proxies = cfg
             .server
@@ -141,6 +198,12 @@ impl Runtime {
             .map_err(std::io::Error::other)?;
         let rt = Runtime {
             ip_rules,
+            shapes,
+            attack_ignore,
+            policy,
+            route_limits,
+            attacks_global,
+            attacks_projects,
             trusted_proxies,
             llm,
             plugins,
@@ -165,12 +228,14 @@ impl Runtime {
                     .balancers
                     .get(&u.name)
                     .map(|lb| {
+                        let open = lb.open_targets();
                         lb.backends()
                             .get_backend()
                             .iter()
                             .map(|b| TargetHealth {
                                 address: b.addr.to_string(),
                                 healthy: lb.backends().ready(b),
+                                circuit_open: b.addr.as_inet().is_some_and(|a| open.contains(a)),
                             })
                             .collect()
                     })
@@ -189,6 +254,9 @@ impl Runtime {
 pub struct TargetHealth {
     pub address: String,
     pub healthy: bool,
+    /// The circuit breaker has the target out for now.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub circuit_open: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -210,6 +278,13 @@ pub enum ApplyError {
     /// The config file was edited since the gateway last read or wrote it;
     /// saving would overwrite those edits.
     FileChanged(String),
+    /// The caller's `If-Match` names an older config: someone else changed
+    /// it since the caller read it.
+    Conflict(String),
+    /// The fleet refused the change: this site is a standby, another
+    /// gateway changed the config first, or the store can't be reached.
+    /// Carries the HTTP status and error code to answer with.
+    Cluster(u16, &'static str, String),
 }
 
 impl fmt::Display for ApplyError {
@@ -218,7 +293,9 @@ impl fmt::Display for ApplyError {
             ApplyError::Invalid(m)
             | ApplyError::NeedsRestart(m)
             | ApplyError::Io(m)
-            | ApplyError::FileChanged(m) => f.write_str(m),
+            | ApplyError::FileChanged(m)
+            | ApplyError::Conflict(m)
+            | ApplyError::Cluster(_, _, m) => f.write_str(m),
         }
     }
 }
@@ -279,7 +356,7 @@ fn health_check(
 const FIRST_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runs one health check on each load balancer, all at once.
-async fn check_now(lbs: Vec<Arc<LoadBalancer<RoundRobin>>>) {
+async fn check_now(lbs: Vec<Arc<Balancer>>) {
     if lbs.is_empty() {
         return;
     }
@@ -292,7 +369,7 @@ async fn check_now(lbs: Vec<Arc<LoadBalancer<RoundRobin>>>) {
     let _ = tokio::time::timeout(FIRST_CHECK_TIMEOUT, all).await;
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).into()
 }
@@ -302,6 +379,12 @@ pub struct Shared {
     runtime: ArcSwap<Runtime>,
     pub limiter: RateLimiter,
     pub stats: Stats,
+    /// Alert rules' state and recent alerts, for the dashboard.
+    pub alerts: crate::alerts::Board,
+    /// Attacks seen in the traffic, for email and the dashboard.
+    pub attacks: crate::attacks::Detector,
+    /// Idempotency keys and their answers, kept across reloads.
+    pub idempotency: Arc<crate::idempotency::Store>,
     /// Where admin changes are saved. `None` keeps changes in memory only.
     pub config_path: Option<PathBuf>,
     /// One config change at a time, so no change is lost.
@@ -310,6 +393,9 @@ pub struct Shared {
     /// an admin change never overwrites edits made to the file by hand.
     /// `None` when there is no file or it could not be read.
     file_hash: std::sync::Mutex<Option<[u8; 32]>>,
+    /// This gateway's fleet, when `[cluster]` is set: changes are passed
+    /// to it before they go live.
+    cluster: std::sync::OnceLock<Arc<crate::cluster::Cluster>>,
 }
 
 impl Shared {
@@ -322,10 +408,27 @@ impl Shared {
             runtime: ArcSwap::from_pointee(runtime),
             limiter: RateLimiter::new(MAX_BUCKETS),
             stats: Stats::new(),
+            alerts: crate::alerts::Board::default(),
+            attacks: crate::attacks::Detector::default(),
+            idempotency: Arc::new(crate::idempotency::Store::new()),
             config_path,
             write_lock: tokio::sync::Mutex::new(()),
             file_hash: std::sync::Mutex::new(file_hash),
+            cluster: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Joins this gateway to a fleet. Only the first call counts.
+    /// Idempotency keys are then shared through the site's store too.
+    pub fn set_cluster(&self, c: Arc<crate::cluster::Cluster>) {
+        if self.cluster.get().is_none() {
+            self.idempotency.share_through(c.key_stores(4));
+        }
+        let _ = self.cluster.set(c);
+    }
+
+    pub fn cluster(&self) -> Option<&Arc<crate::cluster::Cluster>> {
+        self.cluster.get()
     }
 
     pub fn current(&self) -> Arc<Runtime> {
@@ -351,6 +454,9 @@ impl Shared {
         F: FnOnce(&mut Config) -> Result<(), ApplyError>,
     {
         let _guard = self.write_lock.lock().await;
+        if let Some(c) = self.cluster() {
+            c.may_change()?;
+        }
         if let Some(path) = &self.config_path {
             let on_disk = std::fs::read(path).ok().map(|b| sha256(&b));
             if on_disk.is_none() || on_disk != self.known_hash() {
@@ -364,6 +470,9 @@ impl Shared {
         let mut cfg = self.current().cfg.clone();
         change(&mut cfg)?;
         let rt = self.prepare(cfg).await?;
+        if let Some(c) = self.cluster() {
+            c.publish(&rt.cfg).await?;
+        }
         if let Some(path) = &self.config_path {
             let text = rt.cfg.to_toml()?;
             write_atomically(path, &text)
@@ -373,9 +482,31 @@ impl Shared {
         Ok(self.go_live(rt))
     }
 
+    /// Replaces the routes and upstreams made from Kubernetes objects with
+    /// these. They are not written to the config file or shared with the
+    /// fleet: each gateway makes its own from its cluster, so this works on
+    /// a standby site too.
+    pub async fn apply_kubernetes(
+        &self,
+        routes: Vec<crate::config::RouteConfig>,
+        upstreams: Vec<crate::config::UpstreamConfig>,
+    ) -> Result<Arc<Runtime>, ApplyError> {
+        let _guard = self.write_lock.lock().await;
+        let mut cfg = self.current().cfg.clone();
+        cfg.routes.retain(|r| r.kubernetes.is_none());
+        cfg.upstreams.retain(|u| u.kubernetes.is_none());
+        cfg.upstreams.extend(upstreams);
+        cfg.routes.extend(routes);
+        let rt = self.prepare(cfg).await?;
+        Ok(self.go_live(rt))
+    }
+
     /// Re-reads the config file and applies it.
     pub async fn reload_from_file(&self) -> Result<Arc<Runtime>, ApplyError> {
         let _guard = self.write_lock.lock().await;
+        if let Some(c) = self.cluster() {
+            c.may_change()?;
+        }
         let path = self.config_path.as_ref().ok_or_else(|| {
             ApplyError::Io("the gateway was started without a config file".into())
         })?;
@@ -383,10 +514,143 @@ impl Shared {
             .map_err(|e| ApplyError::Io(format!("cannot read {}: {e}", path.display())))?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| ApplyError::Invalid(format!("{} is not UTF-8", path.display())))?;
-        let cfg = Config::from_toml(text).map_err(|e| ApplyError::Invalid(e.0))?;
+        let mut cfg = Config::from_toml(text).map_err(|e| ApplyError::Invalid(e.0))?;
+        // Routes made from Kubernetes are never in the file; keep them.
+        let cur = self.current();
+        if cur.cfg.has_kubernetes_parts() {
+            cfg.upstreams.extend(
+                cur.cfg
+                    .upstreams
+                    .iter()
+                    .filter(|u| u.kubernetes.is_some())
+                    .cloned(),
+            );
+            cfg.routes.extend(
+                cur.cfg
+                    .routes
+                    .iter()
+                    .filter(|r| r.kubernetes.is_some())
+                    .cloned(),
+            );
+        }
         let rt = self.prepare(cfg).await?;
+        if let Some(c) = self.cluster() {
+            c.publish(&rt.cfg).await?;
+        }
         self.set_known_hash(Some(sha256(&bytes)));
         Ok(self.go_live(rt))
+    }
+
+    /// Runs a config that came from the fleet, already merged with this
+    /// gateway's own parts. `still_wanted` is asked under the write lock,
+    /// so a config older than a change made here meanwhile is dropped.
+    ///
+    /// The config file is rewritten so the gateway starts with the fleet's
+    /// config when the store is down, unless it was edited by hand since it
+    /// was last read: then those edits are kept and the error says so,
+    /// while the new config still goes live.
+    pub async fn apply_from_fleet(
+        &self,
+        cfg: Config,
+        still_wanted: impl FnOnce() -> bool,
+    ) -> Result<Option<Arc<Runtime>>, ApplyError> {
+        let _guard = self.write_lock.lock().await;
+        if !still_wanted() {
+            return Ok(None);
+        }
+        let rt = self.prepare(cfg).await?;
+        let mut kept = None;
+        if let Some(path) = &self.config_path {
+            let on_disk = std::fs::read(path).ok().map(|b| sha256(&b));
+            if on_disk.is_some() && on_disk == self.known_hash() {
+                let text = rt.cfg.to_toml()?;
+                write_atomically(path, &text)
+                    .map_err(|e| ApplyError::Io(format!("cannot save {}: {e}", path.display())))?;
+                self.set_known_hash(Some(sha256(text.as_bytes())));
+            } else {
+                kept = Some(path.display().to_string());
+            }
+        }
+        let rt = self.go_live(rt);
+        match kept {
+            None => Ok(Some(rt)),
+            Some(p) => Err(ApplyError::FileChanged(format!(
+                "the fleet's config is live, but {p} was edited by hand, so it was not \
+                 saved there; restart or reload to settle it"
+            ))),
+        }
+    }
+
+    /// Looks up again the target names of the upstreams `due` picks, and
+    /// gives each whose addresses changed a new balancer, checked before it
+    /// takes traffic. Returns the upstreams that changed, with their old
+    /// and new addresses. A failed lookup keeps the addresses it had.
+    pub async fn refresh_dns(
+        &self,
+        due: impl Fn(&crate::config::UpstreamConfig) -> bool,
+    ) -> Vec<(String, Vec<SocketAddr>, Vec<SocketAddr>)> {
+        let rt = self.current();
+        let wanted: Vec<_> = rt
+            .cfg
+            .upstreams
+            .iter()
+            .filter(|u| refresh_every(u).is_some() && crate::balance::has_names(u) && due(u))
+            .cloned()
+            .collect();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let looked_up = {
+            let rt = Arc::clone(&rt);
+            tokio::task::spawn_blocking(move || {
+                wanted
+                    .into_iter()
+                    .filter_map(|u| {
+                        let now = match crate::balance::resolve(&u) {
+                            Ok(t) if !t.is_empty() => t,
+                            Ok(_) => return None,
+                            Err(e) => {
+                                log::warn!("upstream '{}': name lookup failed, keeping the addresses it had: {e}", u.name);
+                                return None;
+                            }
+                        };
+                        let before = rt.balancers.get(&u.name)?.addrs();
+                        (before != now).then(|| {
+                            let addrs = |v: &[(SocketAddr, u32)]| v.iter().map(|a| a.0).collect();
+                            (u.name.clone(), addrs(&before), addrs(&now))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default()
+        };
+        if looked_up.is_empty() {
+            return Vec::new();
+        }
+        let _guard = self.write_lock.lock().await;
+        let cur = self.current();
+        if !Arc::ptr_eq(&cur, &rt) {
+            // The config changed meanwhile; the next round looks again.
+            return Vec::new();
+        }
+        let renew: HashSet<String> = looked_up.iter().map(|c| c.0.clone()).collect();
+        let cfg = cur.cfg.clone();
+        let built =
+            tokio::task::spawn_blocking(move || Runtime::build_renewing(cfg, Some(&cur), &renew))
+                .await;
+        match built {
+            Ok(Ok((new, fresh))) => {
+                check_now(fresh).await;
+                self.go_live(new);
+                looked_up
+            }
+            Ok(Err(e)) => {
+                log::warn!("cannot apply new upstream addresses: {e}");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Checks and builds a new runtime without making it live.
@@ -407,6 +671,11 @@ impl Shared {
         if cfg.rate_limit_store != old.cfg.rate_limit_store {
             return Err(ApplyError::NeedsRestart(
                 "rate_limit_store applies at start; restart the gateway to change it".into(),
+            ));
+        }
+        if cfg.cluster != old.cfg.cluster {
+            return Err(ApplyError::NeedsRestart(
+                "cluster settings apply at start; restart the gateway to change them".into(),
             ));
         }
         if cfg.tracing != old.cfg.tracing {
@@ -572,6 +841,75 @@ impl BackgroundService for HealthChecker {
             tokio::select! {
                 _ = shutdown.changed() => return,
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+}
+
+/// How often an upstream's targets are looked up again: its discovery's
+/// `refresh_secs`, else `dns_refresh_secs`; `None` for never.
+fn refresh_every(u: &crate::config::UpstreamConfig) -> Option<Duration> {
+    match &u.discovery {
+        Some(d) => Some(Duration::from_secs(d.refresh_secs)),
+        None => (u.dns_refresh_secs > 0).then(|| Duration::from_secs(u.dns_refresh_secs)),
+    }
+}
+
+/// Background service that looks up upstream target names again every
+/// `dns_refresh_secs`, so a backend that moves to a new address is followed
+/// without a config change.
+pub struct DnsRefresher {
+    pub shared: Arc<Shared>,
+}
+
+/// One JSON line on stdout when an upstream's addresses change.
+fn log_dns_change(upstream: &str, before: &[SocketAddr], after: &[SocketAddr]) {
+    use std::io::Write;
+    let s = |v: &[SocketAddr]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let line = serde_json::json!({
+        "ts": crate::access_log::now_rfc3339(),
+        "kind": "upstream_dns",
+        "upstream": upstream,
+        "before": s(before),
+        "after": s(after),
+    });
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
+}
+
+#[async_trait]
+impl BackgroundService for DnsRefresher {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let mut last: HashMap<String, Instant> = HashMap::new();
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            let now = Instant::now();
+            let due: HashSet<String> = self
+                .shared
+                .current()
+                .cfg
+                .upstreams
+                .iter()
+                .filter(|u| {
+                    refresh_every(u).is_some_and(|every| {
+                        last.get(&u.name)
+                            .is_none_or(|t| now.duration_since(*t) >= every)
+                    })
+                })
+                .map(|u| u.name.clone())
+                .collect();
+            if due.is_empty() {
+                continue;
+            }
+            for name in &due {
+                last.insert(name.clone(), now);
+            }
+            for (upstream, before, after) in
+                self.shared.refresh_dns(|u| due.contains(&u.name)).await
+            {
+                log_dns_change(&upstream, &before, &after);
             }
         }
     }
@@ -760,10 +1098,12 @@ upstream = "u"
                     TargetHealth {
                         address: "a".into(),
                         healthy: a,
+                        circuit_open: false,
                     },
                     TargetHealth {
                         address: "b".into(),
                         healthy: b,
+                        circuit_open: false,
                     },
                 ],
             }]

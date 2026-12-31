@@ -3,39 +3,64 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Dwarpal admin</title>
 <link rel="stylesheet" href="/app.css">
+<script src="/shaping.js" defer></script>
 <script src="/app.js" defer></script>
 <script src="/pages.js" defer></script>
+<script src="/alerts.js" defer></script>
+<script src="/security.js" defer></script>
+<script src="/policies.js" defer></script>
+<script src="/access.js" defer></script>
+<script src="/gateways.js" defer></script>
 </head>
 <body>
 <header>
-  <h1>Dwarpal <span class="muted">admin</span></h1>
+  <h1 class="brand"><span class="logo" aria-hidden="true"></span>Dwarpal <span class="muted">admin</span></h1>
+  <label id="project-pick" class="project-pick" hidden>
+    <span class="muted small">Project</span>
+    <select id="project-picker" aria-label="Project"></select>
+  </label>
   <nav id="tabs" hidden>
     <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="projects">Projects</button>
     <button data-tab="routes">Routes</button>
     <button data-tab="upstreams">Upstreams</button>
     <button data-tab="keys">API keys</button>
     <button data-tab="portal">Portal</button>
-    <button data-tab="llm">LLM</button>
+    <button data-tab="llm">AI</button>
     <button data-tab="plugins">Plugins</button>
+    <button data-tab="observability">Observability</button>
+    <button data-tab="alerts">Alerts</button>
+    <button data-tab="security">Security</button>
+    <button data-tab="policies">Policies</button>
+    <button data-tab="gateways">Gateways</button>
     <button data-tab="settings">Settings</button>
+    <button data-tab="users" hidden>Users</button>
+    <button data-tab="history" hidden>History</button>
+    <span id="me" class="me muted small"></span>
     <button id="logout" class="link">Sign out</button>
   </nav>
 </header>
 
 <main>
-  <section id="login">
-    <h2>Sign in</h2>
-    <p class="muted">Enter the admin token. It stays in this browser tab only.</p>
+  <section id="login" class="login-card">
+    <span class="logo big" aria-hidden="true"></span>
+    <h2>Sign in to Dwarpal</h2>
+    <a id="sso-login" class="button sso" href="/auth/login" hidden>Sign in with <span id="sso-label"></span></a>
+    <p id="sso-or" class="muted small or" hidden>or use a token</p>
+    <p id="token-hint" class="muted">Enter the admin token or your personal token. It stays in this browser tab only.</p>
     <form id="login-form">
-      <input id="token" type="password" autocomplete="current-password" placeholder="Admin token" required>
+      <input id="token" type="password" autocomplete="current-password" placeholder="Token" required>
       <button type="submit">Sign in</button>
     </form>
     <p id="login-error" class="error"></p>
   </section>
 
   <section id="overview" class="tab" hidden>
+    <h2>Overview</h2>
+    <p class="lede">Traffic since the gateway started, refreshed every 2 seconds.</p>
     <div class="cards">
       <div class="card"><div class="label">Requests</div><div id="c-total" class="value">0</div></div>
       <div class="card"><div class="label">Requests / s</div><div id="c-rps" class="value">0</div></div>
@@ -45,28 +70,30 @@
       <div class="card"><div class="label">Uptime</div><div id="c-up" class="value">0s</div></div>
     </div>
     <h3>By route</h3>
-    <table id="t-routes"><thead><tr>
+    <div class="table-wrap"><table id="t-routes"><thead><tr>
       <th>Route</th><th>Requests</th><th>2xx</th><th>4xx</th><th>5xx</th><th>Rate limited</th><th>Auth failed</th><th>Upstream errors</th><th>Avg ms</th>
-    </tr></thead><tbody></tbody></table>
+    </tr></thead><tbody></tbody></table></div>
     <h3>Upstream health</h3>
-    <table id="t-health"><thead><tr><th>Upstream</th><th>Target</th><th>Health</th></tr></thead><tbody></tbody></table>
-    <h3>Live traffic <label class="muted small"><input id="pause" type="checkbox"> pause</label></h3>
-    <table id="t-recent"><thead><tr>
+    <div class="table-wrap"><table id="t-health"><thead><tr><th>Upstream</th><th>Target</th><th>Health</th></tr></thead><tbody></tbody></table></div>
+    <h3 class="with-control">Live traffic <label class="muted small"><input id="pause" type="checkbox"> Pause</label></h3>
+    <div class="table-wrap scroll"><table id="t-recent"><thead><tr>
       <th>Time</th><th>Method</th><th>Path</th><th>Route</th><th>Consumer</th><th>Status</th><th>ms</th><th>Outcome</th>
-    </tr></thead><tbody></tbody></table>
+    </tr></thead><tbody></tbody></table></div>
   </section>
 
   <section id="routes" class="tab" hidden>
     <h2>Routes</h2>
-    <table id="t-route-list"><thead><tr>
-      <th>Name</th><th>Host</th><th>Path prefix</th><th>Methods</th><th>Upstream</th><th>Auth</th><th>Rate limit</th><th></th>
-    </tr></thead><tbody></tbody></table>
+    <p class="lede">Which requests go where, how they sign in and how fast they may come.</p>
+    <div class="table-wrap"><table id="t-route-list"><thead><tr>
+      <th>Name</th><th class="project-col">Project</th><th>Host</th><th>Path prefix</th><th>Methods</th><th>Upstream</th><th>Auth</th><th>Rate limit</th><th>Shaping</th><th></th>
+    </tr></thead><tbody></tbody></table></div>
     <h3 id="route-form-title">Add or edit a route</h3>
     <form id="route-form" class="grid">
       <label>Name<input name="name" required pattern="[A-Za-z0-9._\-]{1,64}"></label>
       <label>Path prefix<input name="path_prefix" required placeholder="/api/orders"></label>
       <label>Host (optional)<input name="host" placeholder="api.example.com or *.example.com"></label>
       <label>Methods (comma separated, empty = any)<input name="methods" placeholder="GET, POST"></label>
+      <label>Project<select name="project"></select></label>
       <label>Upstream<select name="upstream" required></select></label>
       <label>Auth<select name="auth"><option value="none">none</option><option value="api_key">api_key</option><option value="jwt">jwt</option><option value="mtls">mtls</option></select></label>
       <label>JWT issuers (with jwt auth; empty = all)<input name="jwt_issuers" placeholder="workforce, partners"></label>
@@ -74,6 +101,14 @@
       <label>Refused addresses (checked first)<input name="deny_ips" placeholder="203.0.113.0/24"></label>
       <label>Requests per second (empty = no limit)<input name="rps" type="number" step="any" min="0"></label>
       <label>Burst<input name="burst" type="number" min="1"></label>
+      <label>Canary upstream (a new release; empty = none)<select name="canary_upstream"></select></label>
+      <label>Canary share, percent<input name="canary_percent" type="number" min="0" max="100" placeholder="10"></label>
+      <label>Canary header (1/always or 0/never picks a side)<input name="canary_header" placeholder="x-canary"></label>
+      <label>Keep clients on one side by (empty = per request)<input name="canary_sticky_on" placeholder="client_ip, header:x-user, cookie:sid"></label>
+      <label>Mirror upstream (gets copies, answers dropped)<select name="mirror_upstream"></select></label>
+      <label>Mirror share, percent<input name="mirror_percent" type="number" min="1" max="100" placeholder="100"></label>
+      <label class="check"><input name="idem" type="checkbox"> Idempotency keys (a retried POST is answered from the first)</label>
+      <label class="check"><input name="idem_required" type="checkbox"> Refuse POST and PATCH without a key</label>
       <label class="check"><input name="strip_prefix" type="checkbox"> Strip prefix before forwarding</label>
       <div class="actions"><button type="submit">Save route</button><button type="reset" class="secondary">Clear</button></div>
     </form>
@@ -81,13 +116,19 @@
 
   <section id="upstreams" class="tab" hidden>
     <h2>Upstreams</h2>
-    <table id="t-up-list"><thead><tr>
+    <p class="lede">The services behind the gateway, with health checks, timeouts and signing.</p>
+    <div class="table-wrap"><table id="t-up-list"><thead><tr>
       <th>Name</th><th>Targets</th><th>TLS</th><th>Health check</th><th>Timeouts</th><th>Signing</th><th></th>
-    </tr></thead><tbody></tbody></table>
+    </tr></thead><tbody></tbody></table></div>
     <h3>Add or edit an upstream</h3>
     <form id="up-form" class="grid">
       <label>Name<input name="name" required pattern="[A-Za-z0-9._\-]{1,64}"></label>
       <label>Targets (host:port, comma separated)<input name="targets" required placeholder="10.0.0.5:8080, 10.0.0.6:8080"></label>
+      <label>Weights (one per target, 1 to 1000; empty = equal)<input name="weights" placeholder="3, 1"></label>
+      <label>Balancing<select name="balance"><option value="round_robin">Round robin</option><option value="least_connections">Least connections</option><option value="hash">Sticky (hash)</option></select></label>
+      <label>Sticky on (for hash)<input name="hash_on" placeholder="client_ip, path, consumer, header:x-user, cookie:sid"></label>
+      <label>Circuit breaker: failures in a row (empty = off)<input name="cb_failures" type="number" min="1" max="1000" placeholder="5"></label>
+      <label>Circuit breaker: seconds a failing target stays out<input name="cb_open_secs" type="number" min="1" max="3600" placeholder="30"></label>
       <label>Health check interval, seconds (0 = off)<input name="interval" type="number" min="0" value="5"></label>
       <label>SNI (when TLS is on)<input name="sni"></label>
       <label class="check"><input name="tls" type="checkbox"> Connect over TLS</label>
@@ -108,8 +149,8 @@
 
   <section id="keys" class="tab" hidden>
     <h2>API keys</h2>
-    <p class="muted">Keys are stored as SHA-256 hashes. A new key is shown once, when you create it.</p>
-    <table id="t-key-list"><thead><tr><th>Name</th><th>Routes</th><th>Rate limit</th><th></th></tr></thead><tbody></tbody></table>
+    <p class="lede">Keys are stored as SHA-256 hashes. A new key is shown once, when you create it.</p>
+    <div class="table-wrap"><table id="t-key-list"><thead><tr><th>Name</th><th>Routes</th><th>Rate limit</th><th></th></tr></thead><tbody></tbody></table></div>
     <h3>Create a key</h3>
     <form id="key-form" class="grid">
       <label>Name<input name="name" required pattern="[A-Za-z0-9._\-]{1,64}"></label>
@@ -125,23 +166,75 @@
     </div>
   </section>
 
+  <section id="projects" class="tab" hidden>
+    <h2>Projects</h2>
+    <p class="lede">Group routes into projects, such as the modules of a product. Track and configure one project, or all of them, with the picker at the top.</p>
+    <div id="projects-body"></div>
+  </section>
+
   <section id="portal" class="tab" hidden>
     <h2>Portal invites</h2>
+    <p class="lede">Invite API users to the developer portal. Each link works once.</p>
     <div id="portal-body"></div>
   </section>
 
   <section id="llm" class="tab" hidden>
-    <h2>LLM routes</h2>
+    <h2>AI gateway</h2>
+    <p class="lede">Token limits, spend budgets, the prompt cache, prompt checks, providers and redaction for routes in front of LLM APIs, and tool rules for MCP servers.</p>
     <div id="llm-body"></div>
   </section>
 
   <section id="plugins" class="tab" hidden>
     <h2>Plugins</h2>
+    <p class="lede">WebAssembly plugins that run on request and response heads.</p>
     <div id="plugins-body"></div>
+  </section>
+
+  <section id="observability" class="tab" hidden>
+    <h2>Observability</h2>
+    <p class="lede">Traffic, errors and latency, and the failed requests behind them. Click a bar, a cause or an endpoint to see its requests.</p>
+    <div id="observability-body"></div>
+  </section>
+
+  <section id="alerts" class="tab" hidden>
+    <h2>Alerts</h2>
+    <p class="lede">Rules on traffic and upstream health, sent by email when they fire and when they resolve.</p>
+    <div id="alerts-body"></div>
+  </section>
+
+  <section id="security" class="tab" hidden>
+    <h2>Security</h2>
+    <p class="lede">Attacks spotted in the traffic, such as SQL injection, probes for secret files and password guessing, emailed as they happen.</p>
+    <div id="security-body"></div>
+  </section>
+
+  <section id="policies" class="tab" hidden>
+    <h2>Policies</h2>
+    <p class="lede">Settings for many routes at once: a global policy, one per project, and templates to start them from.</p>
+    <div id="policies-body"></div>
+  </section>
+
+  <section id="gateways" class="tab" hidden>
+    <h2>Gateways</h2>
+    <p class="lede">Every gateway that shares this config, in this site and the standby site, with the config version each runs and its traffic.</p>
+    <div id="gateways-body"></div>
+  </section>
+
+  <section id="users" class="tab" hidden>
+    <h2>Users</h2>
+    <p class="lede">Who may use this dashboard and the admin API, with a role on all projects or on single projects.</p>
+    <div id="users-body"></div>
+  </section>
+
+  <section id="history" class="tab" hidden>
+    <h2>History</h2>
+    <p class="lede">Who changed what, newest first, including sign-ins and refused changes. Kept since the gateway started; the full log goes to standard output.</p>
+    <div id="history-body"></div>
   </section>
 
   <section id="settings" class="tab" hidden>
     <h2>Settings</h2>
+    <p class="lede">The running gateway and the parts of the config the other tabs don't cover.</p>
     <dl id="status"></dl>
     <div id="settings-more"></div>
     <p class="muted">Changes made here are saved to the config file. Edits to the file itself take effect when you reload.</p>

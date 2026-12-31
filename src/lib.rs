@@ -9,26 +9,40 @@
 //! with unit tests, and `fastcore` and `proxy` only wire those decisions into
 //! a proxy engine.
 
+pub mod access;
 pub mod access_log;
 pub mod admin;
+pub mod alerts;
+pub mod attacks;
 pub mod auth;
+pub mod balance;
 pub mod certs;
+pub mod cluster;
 pub mod config;
+pub mod discovery;
 pub mod dns;
 pub mod fastcore;
+pub mod gateway_api;
 pub mod http_client;
+pub mod idempotency;
 pub mod iplist;
 pub mod jwt;
+pub mod kube;
 pub mod llm;
+pub mod mcp;
 pub mod metrics;
 pub mod otel;
 pub mod plugins;
+pub mod policy;
 pub mod portal;
 pub mod proxy;
 pub mod ratelimit;
 pub mod redact;
 pub mod router;
 pub mod runtime;
+pub mod shaping;
 pub mod sharedlimit;
 pub mod signing;
+pub mod smtp;
+pub mod sso;
 pub mod stats;

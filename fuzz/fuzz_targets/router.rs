@@ -16,6 +16,7 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
     RouteConfig {
         name: format!("r{name}"),
         path_prefix: prefix.to_string(),
+        path_exact: false,
         host: None,
         methods: Vec::new(),
         upstream: "u".into(),
@@ -27,6 +28,19 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         total_rate_limit: None,
         allow_ips: Vec::new(),
         deny_ips: Vec::new(),
+        project: String::new(),
+        cors: None,
+        request_headers: None,
+        response_headers: None,
+        rewrite: None,
+        redirect: None,
+        https_only: false,
+        max_body_bytes: None,
+        compress: None,
+        canary: None,
+        mirror: None,
+        idempotency: None,
+        kubernetes: None,
     }
 }
 

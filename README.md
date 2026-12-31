@@ -24,14 +24,34 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   differently (`..`, `//`, `;`, `%2F`, needless `%` escapes) is refused with
   400, so a route's key check can't be stepped around. Two routes whose
   prefixes differ only by case (`/Api` and `/api`) are refused in config.
+- **Kubernetes Gateway API and service discovery.** Dwarpal can be the
+  controller of a GatewayClass: HTTPRoutes attached to its Gateways become
+  routes, with their status written back. Upstreams can follow the ready
+  pods of a Kubernetes Service, the healthy instances of a Consul service,
+  or DNS SRV records. See [docs/KUBERNETES.md](docs/KUBERNETES.md).
+- **Request shaping per route:** CORS with preflights answered before
+  sign-in, headers set, removed or renamed both ways, regex path rewrites,
+  redirects (including HTTP to HTTPS), a request body size limit and
+  brotli or gzip compression of answers.
 - **Headers the gateway sets can't be forged.** A client's copy of the key,
   consumer, request id and forwarding headers is dropped, under the
   underscore spelling too (`x_consumer_name`), which many upstreams read as
   the same header. Chunked request trailers are not passed on, and a chunked
   body on HTTP/1.0 is refused.
-- **Load balancing** round robin across targets, with **TCP or HTTP health
-  checks**, connect and read timeouts, and retries on another target for
+- **Load balancing** across targets by weighted round robin, least
+  connections, or a consistent hash of the client address, a header, a
+  cookie, the path or the consumer (sticky sessions), with **TCP or HTTP
+  health checks**, a **circuit breaker** that takes a failing target out
+  at once, connect and read timeouts, and retries on another target for
   safe methods.
+- **Idempotency keys** per route: a retried POST with the same
+  `Idempotency-Key` is answered from the first request's answer, so a
+  payment is never charged twice; the same key for a different request,
+  or while the first is still running, is refused.
+- **Canary releases and request mirroring** per route: send a share of the
+  traffic to a new release, optionally keeping each client on one side or
+  letting a header choose, and copy a share of requests to a shadow
+  upstream whose answers are dropped.
 - **HTTPS, HTTP/2 and HTTP/3 for clients** on a second listener, with your
   certificate and key (`[server.tls]`). HTTP/2 works on both engines,
   HTTP/3 (QUIC, over UDP on the same port) on the core engine. Upstreams
@@ -77,6 +97,9 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   and hosted services). A caller's W3C `traceparent` is continued and the
   upstream gets the gateway's span as its parent, so a request shows as one
   trace from client to service.
+- **Alerts by email** (`[alerts]`): rules on error rate, latency, traffic,
+  refused requests and upstream health, sent over SMTP when they fire and
+  when they resolve. See [Alerts](#alerts).
 - **Structured access logs**, one JSON line per request, with a request id that
   is passed to the upstream and returned to the client. Query strings, keys and
   bodies are never logged. Gateway errors, including failed upstreams, are
@@ -157,18 +180,94 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Tab | What it does |
 |---|---|
 | Overview | request totals, requests per second, 5xx rate, rate-limit and auth failures, per-route table, upstream health, live list of recent requests |
+| Projects | add, edit and delete projects (modules), choose the routes in each, and see each one's requests per second, error rate and recent failures. The project picker in the header makes every tab show one project or all of them |
 | Routes | list, add, edit and delete routes, with auth (`api_key`, `jwt` and its issuers, `mtls`) and allowed or refused addresses |
 | Upstreams | list, add, edit and delete upstreams (in-use upstreams are protected), with timeouts, retries, HTTP health checks and request signing |
 | API keys | create keys (shown once, stored as a hash), scope them to routes, delete them |
 | Portal | invite API users (the link is shown once), list open invites, revoke them |
-| LLM | each LLM route's token limits, providers (and whether each key variable is set) and redaction, plus tokens used per route and key |
+| AI | each LLM route's token limits, spend budget, prompt cache, prompt checks, providers (and whether each key variable is set) and redaction; model prices; spend today and this month against each budget; tokens, cost, cache hits and money saved per route and key; each MCP route's tool rules and calls per tool |
 | Plugins | each plugin's routes, hooks, fuel and timeout, with calls, failures and timeouts |
+| Observability | live charts of failed requests by cause (click a bar or a cause to list its requests), error rate, requests per second and latency (p50, p95, p99), for all routes or one, over the last 1, 5 or 15 minutes; failing endpoints grouped by path with ids folded, and a searchable list of failed requests with their request ids |
+| Alerts | email settings with a test button, add, edit and delete alert rules, each rule's value and state now, and the last 100 alerts with how their email went |
 | Settings | version, config file path, reload from file, metrics, tracing, the rate-limit store and every certificate with its names and dates |
+| Users | who may use the dashboard, with a role on all projects or per project; add, change and remove people |
+| History | who changed what, including sign-ins and refused changes, filterable by person |
+
+### Users, roles and sign-in
+
+List the people who may use the dashboard and admin API under `[admin]`.
+Each gets a role on all projects (`role`), roles on single projects
+(`projects`), or both; a project role adds to the role on all projects.
+
+| Role | Can |
+|---|---|
+| `owner` | everything, including users, sign-in and gateway-wide settings (reload, create or delete projects). Only on all projects |
+| `admin` | everything in their projects: routes, upstreams, alerts, policies, API keys, invites and who has access |
+| `security` | policies, attack detection and blocked addresses, and the history; not routes or upstreams |
+| `editor` | routes, upstreams and alerts; not policies, keys or users |
+| `auditor` | sees what a viewer sees plus the history of who changed what; changes nothing |
+| `viewer` | sees dashboards, errors and alerts; changes nothing |
+
+```toml
+[[admin.user]]
+email = "olga@example.com"
+role = "owner"
+
+[[admin.user]]
+email = "priya@example.com"
+role = "viewer"
+projects = { payments = "admin" }   # Admin on payments, Viewer elsewhere
+
+[[admin.user]]
+email = "ci@example.com"
+projects = { payments = "editor" }
+token_sha256 = "..."   # a personal token for scripts, from `dwarpal new-key`
+```
+
+Routes in no project, attack detection, blocked addresses, the global policy
+and templates are gateway-wide: only a role on all projects reaches them.
+Someone with roles on single projects sees only those projects' routes,
+upstreams, keys, traffic, errors and history. An upstream belongs to every
+project whose routes send to it, as their upstream, canary or mirror: changing
+it, or pointing another route at it, needs a role on all of them. Upstreams of
+LLM providers get the provider's API key, so only an Owner may change them.
+A project Admin can give and
+take away roles on their own projects, never a role on all projects; only an
+Owner can make Owners, and the last Owner can't be removed. The admin token
+always acts as an Owner, so there is a way in when sign-in is down.
+
+To sign in with Google (or Microsoft Entra ID, Okta, Auth0, Keycloak or any
+other OpenID Connect provider), add `[admin.sso]`:
+
+```toml
+[admin.sso]
+label = "Google"
+issuer = "https://accounts.google.com"
+client_id = "1234-abc.apps.googleusercontent.com"
+client_secret_file = "/etc/dwarpal/google-client-secret"
+redirect_url = "https://admin.example.com/auth/callback"
+allowed_domains = ["example.com"]   # optional
+```
+
+The ID token must say the email is verified (`email_verified`). Some
+providers, such as Microsoft Entra ID, leave that claim out and let people
+set their own email; for those, set `allowed_domains` and
+`trust_unverified_email = true` only if you trust every account there.
+
+For Google: in Google Cloud console, APIs & Services, Credentials, create an
+OAuth client ID of type "Web application", add the `redirect_url` above as an
+authorized redirect URI, and put the client secret in the file. The dashboard
+then shows "Sign in with Google". Sign-in uses the authorization code flow
+with PKCE; the ID token's signature, issuer, audience, expiry and nonce are
+checked, and only an email listed in `[[admin.user]]` gets a session (8 hours
+by default, `session_hours` to change). The provider proves who someone is;
+their role always comes from the config, and a change to it applies at once.
 
 Security notes:
 
-- Every `/api` call needs `Authorization: Bearer <admin token>`. The token is
-  stored only as a SHA-256 hash. After 10 failed logins from one IP, further
+- Every `/api` call needs `Authorization: Bearer <token>`: the admin token,
+  a user's personal token or a sign-in session. Tokens are stored only as
+  SHA-256 hashes, and each call is checked against the caller's role. After 10 failed logins from one IP, further
   attempts wait (one every 6 seconds).
 - The dashboard is plain JavaScript with no third-party code, served with a
   strict Content-Security-Policy, and never renders data as HTML.
@@ -197,10 +296,18 @@ Security notes:
 |---|---|
 | `GET /api/status` | version, config file, counts |
 | `GET /api/config` | current config (without key hashes or other secrets) |
-| `GET /api/stats` | counters per route and the last 200 requests |
+| `GET /api/stats` | counters and latency buckets per route, and the last 200 requests |
 | `GET /api/health` | health of every upstream target |
-| `GET /api/llm/usage` | tokens, requests and refusals per LLM route and consumer |
+| `GET /api/llm/usage` | tokens, requests, cost (`cost_usd`), cache hits and money they saved (`saved_usd`), guard refusals (`blocked`) and all refusals per LLM route and consumer |
+| `GET /api/llm/spend` | each budget's spend this UTC day and month next to its limits (per key, and `*` for the whole route), and the size of each route's prompt cache |
+| `GET /api/mcp/usage` | calls, rule refusals (`denied`) and limit refusals (`limited`) per MCP route and tool |
 | `GET /api/plugins` | each plugin with its calls and failures, and the total of plugin timeouts |
+| `PUT /api/projects/{name}` / `DELETE` | create or replace a project: `{"name", "description"?}` / remove one that has no routes left |
+| `GET /api/policies` | the global and project policies, as written and in effect (with where each setting comes from), and every template |
+| `PUT /api/policies/global` | replace the global policy, with the fields of `[policy]` |
+| `PUT /api/policies/projects/{name}` | replace a project's policy; `{}` clears it |
+| `PUT /api/policies/templates/{name}` / `DELETE` | create or replace a template: `{"name", "description"?, "policy"}` / remove one no policy uses |
+| `GET /api/errors` / `GET /api/errors/{since_ms}` | the last 2000 failed requests (status 400 or above, at most 200 a second), newest first; with a time in Unix milliseconds, only those after it |
 | `GET /api/certificates` | every certificate in use: listener, names, `not_before`, `not_after` (Unix seconds) and whether it renews soon |
 | `PUT /api/routes/{name}` / `DELETE` | create or replace / remove a route |
 | `PUT /api/upstreams/{name}` / `DELETE` | create or replace / remove an upstream |
@@ -208,11 +315,262 @@ Security notes:
 | `PUT /api/keys/{name}` / `DELETE` | replace a key's routes and limit: `{"routes", "rate_limit"?}`, `routes` required (`[]` means every `api_key` route) / remove it |
 | `POST /api/invites` | invite an API user to the portal: `{"name", "routes"?, "rate_limit"?, "expires_in_hours"?}` (default 72, at most 720); returns the link once |
 | `GET /api/invites` / `DELETE /api/invites/{name}` | list open invites / cancel one |
+| `GET /api/alerts` | alert rules with their state and value, recent alerts, and the email settings (only whether the password is set) |
+| `PUT /api/alerts/rules/{name}` / `DELETE` | create or replace / remove an alert rule, with the fields of `[[alerts.rule]]` |
+| `POST /api/alerts/test` | send a test email and wait for the SMTP server's answer |
 | `POST /api/reload` | re-read the config file |
+| `GET /api/me` | who you are, your roles and what you may do, overall and per project |
+| `GET /api/users` / `PUT /api/users/{email}` / `DELETE` | list / add or change (`{"name"?, "role"?, "projects"?}`) / remove dashboard users |
+| `GET /api/audit` | who changed what, newest first (Auditor, Security, Admin and Owner). Kept in memory (the last 2,000) and printed to stdout; set `[admin] audit_file = "/var/lib/dwarpal/audit.jsonl"` to also append each entry to a file (owner-only) that is read back at start, so history outlives a restart |
+| `POST /api/logout` | end a sign-in session |
+
+A call the caller's role doesn't allow gets `403` with the permission it
+needs, and is written to the history.
 
 ```sh
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9901/api/stats
 ```
+
+## Alerts
+
+Alert rules watch the gateway's own counters and upstream health. Each rule
+sends one email when it starts firing and one when it resolves.
+
+```toml
+[alerts.email]
+smtp_host = "smtp.example.com"     # port 587 with STARTTLS by default
+username = "alerts@example.com"
+password_env = "SMTP_PASSWORD"     # the password itself stays out of this file
+from = "Dwarpal <alerts@example.com>"
+to = ["oncall@example.com"]
+
+[[alerts.rule]]
+name = "high-errors"
+metric = "error_rate"              # percent of requests answered 5xx
+above = 5
+window_secs = 300
+
+[[alerts.rule]]
+name = "target-down"
+metric = "unhealthy_targets"
+above = 0
+repeat_minutes = 60                # send again every hour while it lasts
+```
+
+| Metric | Value |
+|---|---|
+| `error_rate`, `client_error_rate` | percent of requests answered 5xx, or 4xx |
+| `latency_p95_ms`, `latency_p99_ms` | latency percentile in milliseconds, estimated from buckets that end at 10 s |
+| `requests_per_second` | average over the window; use `below` to catch traffic stopping |
+| `rate_limited`, `auth_failed`, `upstream_errors` | number of such requests in the window |
+| `unhealthy_targets` | upstream targets the health checks mark down now |
+
+- Rules can be added and changed on the dashboard's Alerts tab. Email settings
+  are read from the config file; reload it after a change, then use **Send a
+  test email**. Changing the password variable itself needs a restart.
+- Every alert is also a JSON line on stdout (`"kind":"alert"`) and, with
+  `[metrics]`, the `dwarpal_alert_firing` gauge. Without `[alerts.email]`
+  that is all that happens.
+- An email that cannot be sent is tried 3 times over about a minute; the
+  Alerts tab shows the server's error.
+- A rate or latency rule with fewer than `min_requests` in its window has no
+  data: it does not fire, and one that was firing resolves. Pair it with
+  `unhealthy_targets` or `requests_per_second` to catch a full outage.
+- Each gateway instance checks and sends for its own traffic. State is in
+  memory: after a restart, a problem that is still there alerts again.
+
+## Policies
+
+Settings that apply to many routes at once. The global policy, `[policy]`,
+applies to every route; each project can have its own, `[project.policy]`,
+for its routes. Either can start from a template and change a few fields.
+
+```toml
+[policy]                          # every route
+template = "standard"
+deny_ips = ["198.51.100.0/24"]
+[policy.attacks]
+block_minutes = 45
+ignore_ips = ["192.0.2.10"]       # your own scanner; global policy only
+
+[[project]]
+name = "billing"
+[project.policy]                  # this project's routes
+template = "strict"
+[project.policy.attacks]
+block = ["sql_injection", "brute_force"]
+
+[[policy_template]]               # templates of your own
+name = "partner"
+description = "Partner integrations"
+[policy_template.policy]
+allow_ips = ["203.0.113.0/24"]
+rate_limit = { requests_per_second = 50, burst = 100 }
+```
+
+A policy can set `rate_limit` (for routes without their own), `allow_ips`
+(for routes without their own; `[]` allows any client), `deny_ips`, and under
+`attacks`: `enabled`, `signatures`, `brute_force`, `scan`, `flood`,
+`window_secs`, `block` (`off`, `high`, `medium` for medium and high, `all`,
+or a list of kinds) and `block_minutes`.
+
+| Built-in template | Sets |
+|---|---|
+| `open` | detection on, blocks nothing |
+| `standard` | detection on, blocks high-severity attacks for 30 min, 100 requests a second per client |
+| `strict` | blocks medium and high for 2 h, lower brute force, scan and flood thresholds, 20 requests a second |
+| `internal` | allows only private and loopback addresses, detection on |
+
+Each setting comes from the most specific place that sets it: the route,
+then its project's policy and that policy's template, then the global policy
+and its template, then the built-in default. Denied addresses add up, so a
+project can refuse more clients but never fewer.
+
+To make a global setting hold everywhere, list it in the global policy's
+`enforce`: projects and routes then keep the global value whatever they
+set. For example, on an internal gateway, so no route can be opened to the
+internet:
+
+```toml
+[policy]
+template = "internal"
+enforce = ["allow_ips", "attacks.block"]
+```
+
+The names are `rate_limit`, `allow_ips`, `attacks.enabled`,
+`attacks.signatures`, `attacks.brute_force`, `attacks.scan`,
+`attacks.flood`, `attacks.window_secs`, `attacks.block` and
+`attacks.block_minutes`. The dashboard's Policies
+tab shows every setting in effect and where it came from, edits each policy
+and applies or manages templates.
+
+## Attack detection
+
+When a policy turns `attacks` on, the gateway looks at every request on its
+routes for signs of an attack and emails what it finds through
+`[alerts.email]`. What is detected is set in the policies above;
+`[alerts.attacks]` sets how often it emails.
+
+```toml
+[policy.attacks]                  # every setting below is optional
+enabled = true
+brute_force = 20                  # auth failures (401/403) from one client per window
+scan = 50                         # 404s from one client per window
+flood = 3000                      # requests from one client per window
+window_secs = 60
+
+[alerts.attacks]
+email_every_secs = 300            # the first email goes at once, later ones are batched
+repeat_minutes = 60               # report an attack that goes on again after an hour
+```
+
+An older config that put the detection settings in `[alerts.attacks]` still
+loads: they move to the global policy, and detection stays on.
+
+| Attack | Spotted by |
+|---|---|
+| SQL injection, command injection, path traversal, cross-site scripting | patterns in the decoded path and query (decoded twice, SQL comments and HTML entities undone) |
+| Log4Shell | `${jndi:` and its disguises, also in `user-agent` and `referer` |
+| Server-side request forgery | cloud metadata addresses and `file://`, `gopher://` and similar in the query |
+| Probe for secret files | `.env`, `.git/`, keys, backups and dumps; admin pages such as `wp-login.php` when no route serves them |
+| Attack tool | the `user-agent` of sqlmap, Nikto, Nuclei, masscan and about 30 more |
+| Brute force, scanning, flood | per client counts over the window (an IPv6 client by its /64) |
+
+- One email covers every new attack since the last: kind, client, routes, an
+  example request, what the upstream answered and what to do. A request
+  carrying an attack that the upstream answered with 2xx is flagged.
+- Without `block`, detection only watches: requests are handled as they
+  would be without it. Each new client and attack is also a JSON line on stdout
+  (`"kind":"attack"`) and, with `[metrics]`, counted in
+  `dwarpal_attack_requests_total`.
+- The dashboard's Security tab lists the attacks of the last day and turns
+  detection on, off or changes the global policy's settings.
+- It catches the common attacks that show in a request's line and headers.
+  It does not read bodies, and an attack that looks like normal traffic
+  passes. Clients are told apart by the address that connects to the
+  gateway, or the one read past `server.trusted_proxies`: list your load
+  balancers there, or every client counts as the balancer.
+
+### Blocking attackers
+
+A policy can also block the client that made an attack, for a while:
+
+```toml
+[policy.attacks]
+enabled = true
+block = "high"                    # off (default), high, medium, all, or ["sql_injection", "brute_force"]
+block_minutes = 60
+```
+
+- A blocked client gets `403` with `{"error":"blocked"}` and `retry-after`,
+  on both engines, until the block runs out. The health check and ACME
+  challenges still answer.
+- Attack patterns (SQL injection and the like) block a client once it has
+  sent 3 in a window, so one odd search or a mistyped link does not.
+  Brute force, scanning and flood block when their thresholds are passed.
+- A request a browser marks `sec-fetch-site: cross-site` was made by
+  another site's page (an `<img>` or form), not by its user, so it is
+  reported but never counted toward a block: otherwise any page could get
+  its visitors blocked by linking to an attack. A tool can send that
+  header too, so such a client is still reported, rate limited and can be
+  blocked by hand.
+- A project with its own policy blocks only on its own routes, so its
+  thresholds never lock a client out of other projects. Attacks on a
+  project that follows the global policy, on routes in no project, and
+  blocks set by hand cover every route. Counts are per client and project,
+  against that project's thresholds.
+- Loopback, `server.trusted_proxies` and `ignore_ips` are never blocked, so
+  a load balancer is never cut off. An IPv6 client is blocked by its /64.
+- The Security tab lists blocked addresses, how many requests each had
+  refused, and lifts a block or adds one by hand (`POST /api/attacks/blocks`
+  with `{"ip", "minutes", "reason"}`, `DELETE /api/attacks/blocks/{ip}`).
+  Each block is a `"kind":"attack_block"` line on stdout, the email says so,
+  and `dwarpal_attack_blocked_clients` counts them.
+- Blocks are kept in memory by each instance and end on restart.
+
+## Many gateways, one config
+
+With a `[cluster]` section, any number of gateways share one config through
+a Redis (or Valkey) server per site. A change made on any of them is
+checked, written to the store, and picked up by the others within
+`sync_secs`; each keeps its own listen addresses and TLS files. The
+**Gateways** tab of every dashboard shows the whole fleet, with the config
+version each runs and its traffic. Idempotency keys are shared too.
+
+A second site can follow as a **standby**: it copies every change, serves
+traffic, refuses changes of its own, and is promoted to primary in one step
+when the first site is lost (`dwarpal cluster promote`, or the Gateways
+tab). An epoch number fences the old primary: when it comes back it steps
+down by itself and follows. Configs in a store are signed with the fleet's
+secret, so write access to Redis alone can't change the gateways. The full
+guide, with a failover runbook, is
+[docs/DISASTER-RECOVERY.md](docs/DISASTER-RECOVERY.md);
+`tests/cluster/drill.sh` runs that runbook end to end.
+
+## Kubernetes and service discovery
+
+An upstream can take its targets from a registry instead of listing them:
+
+```toml
+[[upstream]]
+name = "orders"
+targets = []
+[upstream.discovery]
+kind = "kubernetes"      # or "consul", or "dns_srv"
+service = "orders"
+namespace = "shop"
+port = "80"              # the Service port, by number or name
+```
+
+They are looked up again every `refresh_secs` (default 10); a lookup that
+fails or finds nothing keeps the last good answer. With `[kubernetes]
+gateway_class = "dwarpal"` the gateway also serves the **Gateway API**:
+HTTPRoutes attached to Gateways of that class become routes, made again
+from the cluster on every change and never written to the config file. The
+Helm chart sets it all up with `kubernetes.enabled=true` and
+`kubernetes.gatewayClass=dwarpal`. The guide, with what maps to what, is
+[docs/KUBERNETES.md](docs/KUBERNETES.md); `tests/kubernetes/gateway-api.sh`
+runs it on a kind cluster in CI.
 
 ## Developer portal
 
@@ -316,6 +674,92 @@ key_header = "x-api-key"          # default `authorization`, with `Bearer `
   its own key in place of the client's, and its own request signature
   when it has `sign_secret_file`.
 
+### Spend budgets, prompt cache and prompt checks
+
+```toml
+[[llm.price]]                     # US dollars per million tokens; first match wins
+model = "gpt-5*"
+input = 1.25
+output = 10.0
+cached_input = 0.125              # prompt tokens the provider served from its own cache
+
+[[llm.route]]
+route = "chat"
+budget = { key_per_day = 5, key_per_month = 50, route_per_month = 2000 }
+cache = { ttl_secs = 300, max_entries = 1000, max_bytes = 67108864, shared = false }
+guard = { deny = ["(?i)internal use only"], block = ["card"], injection = true }
+```
+
+- `tokens_per_minute` may be left out (no token limit) when a route limits
+  money instead.
+- **Budgets** are in US dollars per UTC calendar day and month, for each
+  key (`key_per_day`, `key_per_month`; each client IP on an open route) and
+  for the whole route (`route_per_day`, `route_per_month`). A request
+  reserves its estimate's cost at the model's `[[llm.price]]`, and the real
+  cost, from the token counts the provider reports, replaces it at the end.
+  A request that would go past a budget gets 429 `budget_exceeded` with
+  `Retry-After` set to when the day or month starts again. On a route with a
+  budget, a model with no price gets 400 `unpriced_model`, so nothing is
+  spent uncounted. Cached prompt tokens are charged at `cached_input`
+  (OpenAI's `cached_tokens`, the Messages API's `cache_read_input_tokens`);
+  cache writes at `input`. Spend lives in each gateway's memory: it survives
+  config reloads but not a restart, and gateways don't share it yet.
+- **The prompt cache** answers a request whose method, path and body (after
+  redaction) are the same as an earlier one's, with that earlier answer and
+  `x-dwarpal-cache: hit`, without going to the provider and without using
+  tokens or budget. Only whole, unencoded 200 JSON answers are kept; streams
+  (`"stream": true`) and errors never are. Answers are per key unless
+  `shared = true`. A request with `cache-control: no-cache` skips the
+  lookup; with `no-store` it is not kept either. The cache is in memory,
+  per gateway, bounded by `max_entries` and `max_bytes`, oldest out first.
+- **Prompt checks** (`guard`) run first, before redaction, on the text a
+  person sent: chat messages other than `system` and `developer` ones,
+  `prompt` and `input`, or the whole body when it isn't a chat request. A
+  prompt is refused with 400 `prompt_blocked` when it matches a `deny`
+  pattern, holds personal data of a `block` kind (`email`, `card`, `phone`,
+  `ipv4`; refused instead of redacted), looks like a prompt injection
+  (`injection = true`: "ignore previous instructions", "reveal your system
+  prompt", "developer mode" and similar), or, when `allow` is set, matches
+  none of its patterns. The refusal names the rule, never the text. These
+  checks stop plain mistakes and the commonest attacks; they are not proof
+  against a determined attacker.
+
+## MCP gateway
+
+`[mcp]` puts rules in front of MCP (Model Context Protocol) servers that use
+the Streamable HTTP transport. Every JSON-RPC message or batch posted to an
+MCP route is read whole (up to `llm.max_body_bytes`, 1 MiB by default; 64
+KiB on the Pingora engine) and each `tools/call` in it is checked before
+anything goes on. Auth, rate limits, IP rules and the rest of the route's
+settings apply as on any route.
+
+```toml
+[[route]]
+name = "tools"
+path_prefix = "/mcp"
+upstream = "mcp-server"
+auth = "api_key"
+
+[mcp]
+[[mcp.route]]
+route = "tools"
+allow_tools = ["search_*", "read_*"]   # empty: every tool
+deny_tools = ["*_delete", "run_shell"] # wins over everything else
+keys = { reporting = ["search_*"] }    # a key's own, narrower list
+calls_per_minute = 60                  # tool calls per key (per client IP on an open route)
+```
+
+- A refused call gets 403 with a JSON-RPC error (code -32003) for its id,
+  so an MCP client shows the agent a clear error. A batch with any refused
+  call is refused whole, with an error for each request in it.
+- Past `calls_per_minute` the answer is 429 `tool_call_limit` with
+  `Retry-After`.
+- `initialize`, `tools/list`, notifications, answers to the server's own
+  requests, and the `GET` event stream pass untouched. `tools/list` is not
+  filtered, so a client may still see a tool it can't call.
+- A body that isn't JSON-RPC gets 400. A route can't be both an LLM and an
+  MCP route.
+
 ## WebAssembly plugins
 
 `[[plugin]]` loads a `.wasm` module that can look at each request and
@@ -390,11 +834,16 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
+| `[[admin.user]]` | `email`, `name`, `role`, `projects`, `token_sha256` | people who may use the dashboard, with a role on all projects and/or per project (see Users, roles and sign-in) |
+| `[admin.sso]` | `label`, `issuer`, `client_id`, `client_secret_file`, `redirect_url`, `allowed_domains`, `trust_unverified_email` | sign-in through an OpenID Connect provider such as Google |
 | `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |
 | | `server_certificate` | `true` to use `[server.tls]`'s certificate (files or ACME) instead |
 | `[llm]` | `max_body_bytes` | LLM limits (optional): the largest request body read on an LLM route (default 1 MiB) |
-| `[[llm.route]]` | `route`, `tokens_per_minute`, `max_tokens_per_request` | token budget per key (or client IP) on one route, and the most output tokens one request may ask for |
+| `[[llm.route]]` | `route`, `tokens_per_minute`, `max_tokens_per_request` | token budget per key (or client IP) on one route (left out: none), and the most output tokens one request may ask for |
 | `[[llm.route.provider]]` | `upstream`, `models`, `key_env`, `key_header`, `key_prefix` | send matching models to this upstream, signed in with the key from this environment variable |
+| `[[llm.route]]` | `budget`, `cache`, `guard` | spend limits in dollars per day and month, the prompt cache, and prompt checks (see [Spend budgets, prompt cache and prompt checks](#spend-budgets-prompt-cache-and-prompt-checks)) |
+| `[[llm.price]]` | `model`, `input`, `output`, `cached_input` | what a model costs, in US dollars per million tokens |
+| `[[mcp.route]]` | `route`, `allow_tools`, `deny_tools`, `keys`, `calls_per_minute` | tool rules and call limits for a route in front of an MCP server |
 | `[[plugin]]` | `name`, `file`, `routes` | a WebAssembly plugin, run on these routes (default: all) |
 | | `fail_open`, `fuel`, `max_memory_mb`, `timeout_ms` | what to do when it fails (default: answer 500), and its work, memory and time limits per call (default 10,000,000, 16 MiB and 1000 ms). Calls run on a thread pool of their own, so a slow plugin holds only its own request |
 | `[portal]` | `listen` | developer portal (optional); `listen` must be loopback unless `[portal.tls]` is set |
@@ -408,28 +857,65 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[metrics.tls]` | `cert_file`, `key_file`, `server_certificate` | serve metrics over HTTPS, as for `[admin.tls]`; it adds no token, so a non-loopback address still needs `allow_remote` |
 | `[rate_limit_store]` | `redis` | `host:port` of a Redis (or Valkey) server: gateway instances add up what each spent, so a rate limit holds across all of them. Decisions stay local; counts are exchanged every `sync_ms` (default `100`), so a burst can reach about one `burst` per instance. Plain TCP: keep it on a private network. Changing it needs a restart |
 | | `password_env`, `key_prefix` | environment variable with the server's password, sent with AUTH (optional), and the start of every key written (default `dwarpal:rl:`) |
+| `[cluster]` | `site`, `store`, `secret_env` | run this gateway as one of a fleet: the site's name, `host:port` of its Redis or Valkey server, and the environment variable holding the fleet's secret (32 bytes or more, the same on every gateway). See [docs/DISASTER-RECOVERY.md](docs/DISASTER-RECOVERY.md) |
+| | `peer_store`, `role` | the other site's store, and `"primary"` (default) or `"standby"`, which counts only while the site's store is empty |
+| | `node`, `admin_url`, `sync_secs` | this gateway's name (default: host name), its dashboard's address for the fleet view, and seconds between syncs, 1 to 60 (default `2`) |
+| | `password_env`, `peer_password_env`, `key_prefix` | the stores' passwords, sent with AUTH (optional), and the start of every key written (default `dwarpal:cluster:`) |
+| `[kubernetes]` | `gateway_class`, `controller_name`, `sync_secs` | serve the Gateway API for this GatewayClass (empty: off), whose `controllerName` must be `controller_name` (default `dwarpal.dev/gateway-controller`), reading the cluster every `sync_secs`, 1 to 300 (default `5`). See [docs/KUBERNETES.md](docs/KUBERNETES.md) |
+| | `api_url`, `token_file`, `ca_file`, `namespace`, `write_status` | where the API is and how to sign in (default: the pod's service account), the namespace discovery looks in when an upstream names none (default: the pod's own), and whether to write `status` on Gateway API objects (default `true`) |
+| `[alerts]` | `check_interval_secs` | seconds between checks of the alert rules, 5 to 300 (default `15`) |
+| `[alerts.email]` | `smtp_host`, `smtp_port`, `security` | the SMTP server, its port (default `587`), and `"starttls"` (default), `"tls"` (usually port 465) or `"none"` (loopback only) |
+| | `username`, `password_env` | sign in with this name and the password in this environment variable (optional) |
+| | `from`, `to` | the sender, and a list of 1 to 50 addresses that get every alert |
+| | `subject_prefix`, `timeout_secs` | start of every subject (default `[dwarpal]`), and longest wait for the server at each step (default `10`) |
+| `[[alerts.rule]]` | `name`, `metric`, `above` or `below` | what to watch and when it fires; see [Alerts](#alerts) for the metrics |
+| | `route`, `upstream` | only this route (or, for `unhealthy_targets`, this upstream); empty means all |
+| | `window_secs`, `min_requests` | span the value is taken over, 30 to 3600 (default `300`), and for rates and latency the fewest requests to judge (default `20`) |
+| | `repeat_minutes` | send again this often while it fires (default `0`, never) |
 | `[tracing]` | `endpoint` | OTLP/HTTP traces URL of a collector, for example `http://127.0.0.1:4318/v1/traces` (optional) |
 | | `service_name`, `sample_ratio` | `service.name` on every span (default `dwarpal`), and the share of new traces to record, 0 to 1 (default `1`; a caller's `traceparent` decides for its own trace) |
 | | `headers` | extra headers to the collector, such as an API key |
 | `[server.tls.client_auth]` | `ca_file`, `required` | ask HTTPS clients for a certificate signed by these CAs; `required = true` refuses the handshake without one (default `false`: only `mtls` routes need one) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
+| | `weights` | each target's share of the traffic, in the order of `targets`, 1 to 1000 (default: all the same) |
+| | `balance` | how a target is picked: `"round_robin"` (default, by weight), `"least_connections"` (fewest requests in flight for the weight) or `"hash"` (the same key always reaches the same target while it is healthy) |
+| | `circuit_breaker` | `{ failures = 5, open_secs = 30, failure_statuses = [502, 503, 504], max_open_percent = 50 }` (these are the defaults of each field): after `failures` failed requests in a row (connection errors, timeouts, those statuses) a target gets no requests for `open_secs`. Back, one more failure takes it out again, for longer each time (up to 10 × `open_secs`); a success clears it. At most `max_open_percent` of the targets are out at once, and an open target is still used when no other is left. Off when absent |
+| | `hash_on` | for `balance = "hash"`: `"client_ip"` (default, read past `trusted_proxies`), `"path"`, `"consumer"`, `"header:<name>"` or `"cookie:<name>"`; a request without the header or cookie goes round robin |
 | | `sign_secret_file` | sign every request to this upstream with the secret in this file (32 bytes or more) |
 | | `sign_body`, `sign_body_max_bytes` | also sign the body: each request body is read whole (up to `sign_body_max_bytes`, default 1 MiB, 413 past it), sent with `content-digest`, and signed as `v2` alongside `v1` |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | seconds between health checks, `0` turns them off (default `5`); a check opens a TCP connection unless `health_check_path` is set |
+| | `dns_refresh_secs` | seconds between new lookups of target host names, so a backend that moves address is followed (default `30`, `0` looks up only when the upstream changes); IP targets are never looked up |
+| `[upstream.discovery]` | `kind`, `service` | more targets from a registry, with `targets` allowed empty: `"kubernetes"` (the ready endpoints of a Service), `"consul"` (instances passing their checks) or `"dns_srv"` (SRV records, lowest priority, by weight); `service` is the Service, the Consul service or the SRV name |
+| | `namespace`, `port` | `kubernetes`: the Service's namespace (default `[kubernetes] namespace`), and its port by number or name (default: its only port) |
+| | `address`, `tag`, `datacenter`, `token_env` | `consul`: the agent (default `http://127.0.0.1:8500`), a tag the instances must have, the datacenter, and the environment variable holding an ACL token |
+| | `refresh_secs` | seconds between lookups, 1 to 3600 (default `10`); a failed or empty lookup keeps the last good answer |
 | | `health_check_path`, `health_check_host` | make the check an HTTP GET to this path (over TLS with `tls`), passing on any 2xx or 3xx; the Host header defaults to `sni` or the first target's host |
 | | `health_check_timeout_ms`, `health_check_failures`, `health_check_successes` | longest wait for one check (default `1000`), and checks in a row that must fail to take a target out and pass to put it back (default `1` each, at most `10`) |
 | | `connect_timeout_ms`, `read_timeout_secs` | longest wait to connect to a target (default `5000`), and for the response head and between reads of the body (default `60`); a timeout answers `504` |
 | | `retries` | other targets to try when one fails (default `1`, at most `5`): always when a target can't be connected to, and for GET, HEAD and OPTIONS with no body when a target fails before answering |
 | `[[route]]` | `name`, `path_prefix`, `upstream` | what to match and where it goes |
 | | `host`, `methods` | optional extra match rules |
+| | `path_exact` | match the path exactly instead of as a prefix (default `false`) |
 | | `strip_prefix` | remove `path_prefix` before forwarding |
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
+| | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
+| | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory, and with `[cluster]` also in the site's store, so every gateway of the site sees them and the per-caller quota counts across all of them. Not on LLM routes |
+| | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. Only GET, HEAD and OPTIONS without a body are copied, so a write is never carried out twice; the copy has no `x-dwarpal-signature`, and a TLS mirror gets its own name as `host`. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
 | | `ip_rate_limit` | a limit for each client address, checked before the API key, token or certificate, so failed sign-ins count too |
 | | `total_rate_limit` | one limit for the whole route, shared by every caller, on top of each caller's own; a caller it refuses keeps its own token |
 | | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer, or read past `server.trusted_proxies` |
+| | `project` | the project (module) the route belongs to, one of the `[[project]]` names; empty means none |
+| | `cors` | browser cross-origin access: `allow_origins` (exact, `https://*.example.com`, or `"*"` without credentials), `allow_methods`, `allow_headers`, `expose_headers`, `allow_credentials`, `max_age_secs` (default `600`). Preflights are answered by the gateway before any sign-in, and the gateway's own errors (401, 429) carry the CORS headers so a browser's script can read them. The upstream's own `access-control-*` headers are replaced |
+| | `request_headers`, `response_headers` | `set = { name = "value" }`, `remove = [..]`, `rename = { old = "new" }`. Request values may use `$consumer`, `$client_ip`, `$request_id` and `$route`. Headers the gateway writes itself (the key, consumer, request id, forwarding, framing and `host`) can't be changed. A plugin on the same route runs after and wins |
+| | `rewrite` | `{ from = "regex", to = "/path/$1" }`: rewrites the path sent upstream (after `strip_prefix`); the query stays. A path that doesn't match goes as it is, and a result the router would refuse (such as `//`) gets 400 |
+| | `redirect` | `{ to = "https://new.example.com$rest", status = 308 }`: answer every request with a redirect. `$host`, `$path` and `$rest` (the path after `path_prefix`) are filled in and the query is kept. Status 301, 302, 303, 307 or 308 (default) |
+| | `https_only` | redirect plain HTTP requests to the same URL over HTTPS with 308, which keeps the method and body |
+| | `compress` | `{ min_bytes = 1024, types = [] }`: compress answers for clients that accept it, brotli or gzip on the core engine (gzip on Pingora). Only uncompressed bodies of the listed types (default text, JSON, JavaScript, XML, SVG, `+json`, `+xml`) at least `min_bytes` long, never a `206`, a `no-transform` answer or an HTTP/1.0 client. The body goes chunked, `vary: accept-encoding` is added and a strong ETag turns weak. Each piece is flushed, so streamed answers still stream |
+| | `max_body_bytes` | largest request body the route takes; past it, 413. A chunked body is counted before any of it goes upstream (the core engine reads it whole, up to the limit) |
+| `[[project]]` | `name`, `description` | a project, such as one module of a product: a group of routes the dashboard tracks and configures on its own or together with the others. A project that still has routes can't be deleted from the dashboard API |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
 | | `routes` | routes this key may call (empty = all) |
 | | `rate_limit` | replaces the route's limit for this consumer |

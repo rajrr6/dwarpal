@@ -19,6 +19,13 @@ pub const RECENT_LIMIT: usize = 200;
 /// count every request; past this rate the list shows a sample.
 pub const RECENT_PER_SEC: u64 = 500;
 
+/// How many failed requests (status 400 or above) the error log keeps.
+pub const ERRORS_LIMIT: usize = 2000;
+
+/// Most failed requests per second copied into the error log. Counters
+/// still count every one; past this rate the log shows a sample.
+pub const ERRORS_PER_SEC: u64 = 200;
+
 /// Route name used for requests that matched no route.
 pub const NO_ROUTE: &str = "(no route)";
 
@@ -66,6 +73,15 @@ fn ser_ts<S: serde::Serializer>(ms: &u64, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&crate::access_log::format_unix_millis(*ms as i64))
 }
 
+/// One failed request in the error log, with its time also as Unix
+/// milliseconds so the dashboard can ask for what came after it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ErrorEntry {
+    pub ts_ms: u64,
+    #[serde(flatten)]
+    pub request: RecentRequest,
+}
+
 /// One finished request, as the dashboard shows it.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct RecentRequest {
@@ -101,8 +117,8 @@ pub struct RouteSnapshot {
     #[serde(skip)]
     pub total_micros: u64,
     /// Requests per latency bucket of `LATENCY_BOUNDS`, not cumulative; the
-    /// last entry is for requests slower than every bound.
-    #[serde(skip)]
+    /// last entry is for requests slower than every bound. The dashboard's
+    /// Observability tab reads latency percentiles from it.
     pub latency: Vec<u64>,
 }
 
@@ -155,6 +171,11 @@ pub struct Stats {
     /// The second the sample budget belongs to, and how much of it is used.
     sample_sec: AtomicU64,
     sample_used: AtomicU64,
+    /// Failed requests, oldest first, with their own budget per second, so
+    /// a burst of successes never pushes errors out of view.
+    errors: Mutex<VecDeque<ErrorEntry>>,
+    error_sec: AtomicU64,
+    error_used: AtomicU64,
 }
 
 impl Default for Stats {
@@ -173,6 +194,9 @@ impl Stats {
             recent: Mutex::new(VecDeque::with_capacity(RECENT_LIMIT)),
             sample_sec: AtomicU64::new(0),
             sample_used: AtomicU64::new(0),
+            errors: Mutex::new(VecDeque::new()),
+            error_sec: AtomicU64::new(0),
+            error_used: AtomicU64::new(0),
         }
     }
 
@@ -232,39 +256,54 @@ impl Stats {
             }
         }
 
-        if self.take_sample(r.ts_ms / 1000)
+        let copy = || RecentRequest {
+            ts_ms: r.ts_ms,
+            request_id: r.request_id.to_string(),
+            method: r.method.to_string(),
+            path: r.path.to_string(),
+            route: r.route.map(str::to_string),
+            consumer: r.consumer.map(str::to_string),
+            status: r.status,
+            duration_ms: r.duration_ms,
+            outcome: r.outcome.to_string(),
+            by_key: r.by_key,
+        };
+        let sec = r.ts_ms / 1000;
+        if take_budget(&self.sample_sec, &self.sample_used, sec, RECENT_PER_SEC)
             && let Ok(mut q) = self.recent.lock()
         {
             if q.len() == RECENT_LIMIT {
                 q.pop_front();
             }
-            q.push_back(RecentRequest {
+            q.push_back(copy());
+        }
+        if r.status >= 400
+            && take_budget(&self.error_sec, &self.error_used, sec, ERRORS_PER_SEC)
+            && let Ok(mut q) = self.errors.lock()
+        {
+            if q.len() == ERRORS_LIMIT {
+                q.pop_front();
+            }
+            q.push_back(ErrorEntry {
                 ts_ms: r.ts_ms,
-                request_id: r.request_id.to_string(),
-                method: r.method.to_string(),
-                path: r.path.to_string(),
-                route: r.route.map(str::to_string),
-                consumer: r.consumer.map(str::to_string),
-                status: r.status,
-                duration_ms: r.duration_ms,
-                outcome: r.outcome.to_string(),
-                by_key: r.by_key,
+                request: copy(),
             });
         }
     }
 
-    /// True while this second's sample budget lasts.
-    fn take_sample(&self, sec: u64) -> bool {
-        let cur = self.sample_sec.load(Ordering::Relaxed);
-        if sec != cur
-            && self
-                .sample_sec
-                .compare_exchange(cur, sec, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.sample_used.store(0, Ordering::Relaxed);
-        }
-        self.sample_used.fetch_add(1, Ordering::Relaxed) < RECENT_PER_SEC
+    /// Failed requests logged after `since_ms` (all of them for 0), newest
+    /// first.
+    pub fn errors_since(&self, since_ms: u64) -> Vec<ErrorEntry> {
+        self.errors
+            .lock()
+            .map(|q| {
+                q.iter()
+                    .rev()
+                    .take_while(|e| e.ts_ms > since_ms)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// One API user's counts, all zero if they have made no request.
@@ -346,6 +385,20 @@ impl Stats {
     }
 }
 
+/// True while this second's budget lasts: `used` counts calls in the
+/// second `cur_sec` holds, and starts again when the second changes.
+fn take_budget(cur_sec: &AtomicU64, used: &AtomicU64, sec: u64, limit: u64) -> bool {
+    let cur = cur_sec.load(Ordering::Relaxed);
+    if sec != cur
+        && cur_sec
+            .compare_exchange(cur, sec, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        used.store(0, Ordering::Relaxed);
+    }
+    used.fetch_add(1, Ordering::Relaxed) < limit
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +468,63 @@ mod tests {
         assert_eq!(a.avg_ms, 2.0);
         assert!(snap.routes.iter().any(|r| r.route == NO_ROUTE));
         assert_eq!(snap.recent[0].status, 404, "newest first");
+    }
+
+    #[test]
+    fn error_log_keeps_failures_only_and_answers_since() {
+        let s = Stats::new();
+        let at = |ts_ms, status, outcome| Event {
+            ts_ms,
+            ..req(Some("a"), status, outcome)
+        };
+        s.record(at(1_000, 200, "proxied"));
+        s.record(at(2_000, 502, "upstream_error"));
+        s.record(at(3_000, 429, "rate_limited"));
+        s.record(at(4_000, 204, "proxied"));
+        let all = s.errors_since(0);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].request.status, 429, "newest first");
+        assert_eq!(all[1].ts_ms, 2_000);
+        let newer = s.errors_since(2_000);
+        assert_eq!(newer.len(), 1);
+        assert_eq!(newer[0].request.outcome, "rate_limited");
+        let v = serde_json::to_value(&newer[0]).unwrap();
+        assert_eq!(v["ts_ms"], 3_000);
+        assert_eq!(v["status"], 429);
+        assert!(v["ts"].is_string());
+    }
+
+    #[test]
+    fn error_log_is_bounded_and_sampled_per_second() {
+        let s = Stats::new();
+        for i in 0..(ERRORS_PER_SEC + 50) {
+            s.record(Event {
+                ts_ms: 5_000 + (i % 1000),
+                ..req(Some("a"), 500, "proxied")
+            });
+        }
+        assert_eq!(s.errors_since(0).len() as u64, ERRORS_PER_SEC);
+        for sec in 0..(ERRORS_LIMIT as u64 / ERRORS_PER_SEC + 2) {
+            for _ in 0..ERRORS_PER_SEC {
+                s.record(Event {
+                    ts_ms: (10 + sec) * 1000,
+                    ..req(Some("a"), 500, "proxied")
+                });
+            }
+        }
+        assert_eq!(s.errors_since(0).len(), ERRORS_LIMIT);
+    }
+
+    #[test]
+    fn snapshot_json_carries_the_latency_buckets() {
+        let s = Stats::new();
+        s.record(req(Some("a"), 200, "proxied"));
+        let v = serde_json::to_value(s.snapshot()).unwrap();
+        let buckets = v["routes"][0]["latency"].as_array().unwrap();
+        assert_eq!(buckets.len(), LATENCY_BOUNDS.len() + 1);
+        // 2 ms falls in the bucket that ends at 2.5 ms.
+        assert_eq!(buckets[2], 1);
+        assert!(v["routes"][0].get("total_micros").is_none());
     }
 
     #[test]

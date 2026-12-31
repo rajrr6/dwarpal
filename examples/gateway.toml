@@ -61,6 +61,8 @@ listen = "0.0.0.0:8080"
 name = "users"
 targets = ["127.0.0.1:3001", "127.0.0.1:3002"]   # round robin
 health_check_interval_secs = 5                     # TCP check; 0 turns it off
+# weights = [3, 1]                 # three requests to the first for each to the second
+# balance = "least_connections"    # or "hash", with hash_on = "cookie:session"
 
 [[upstream]]
 name = "payments"
@@ -113,3 +115,29 @@ rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route'
 
 # Signed requests to an upstream: add to its [[upstream]]
 # sign_secret_file = "/etc/dwarpal/payments-hmac"
+
+# Alerts by email. Rules can also be added on the dashboard's Alerts tab.
+# [alerts.email]
+# smtp_host = "smtp.example.com"        # port 587 with STARTTLS by default
+# username = "alerts@example.com"
+# password_env = "SMTP_PASSWORD"
+# from = "Dwarpal <alerts@example.com>"
+# to = ["oncall@example.com"]
+#
+# [[alerts.rule]]
+# name = "high-errors"
+# metric = "error_rate"                 # percent of requests answered 5xx
+# above = 5
+# window_secs = 300
+#
+# How often attacks are emailed through [alerts.email].
+# [alerts.attacks]
+# email_every_secs = 300
+
+# Policies: settings for every route ([policy]) or a project's routes
+# ([project.policy]), from a template (open, standard, strict, internal or
+# your own [[policy_template]]). Also on the dashboard's Policies tab.
+# [policy]
+# template = "standard"                 # block high-severity attacks, 100 req/s per client
+# [policy.attacks]
+# brute_force = 20                      # auth failures from one client per minute
