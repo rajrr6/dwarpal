@@ -152,8 +152,8 @@ secret) and `nodes` (a hash of heartbeats).
   reads a peer primary with a higher epoch marks its own site standby, so
   an old primary that comes back, or was only cut off, steps down by
   itself.
-- **Idempotency keys** go to the site's store too: `SET NX` claims a new
-  key, and its answer (or unknown, or free) is written there afterwards,
+- **Idempotency keys** go to the site's store too: a Lua script claims a new
+  key and counts it against the caller's quota, and its answer (or unknown, or free) is written there afterwards,
   so another gateway answers a retry the same way. Four connections are
   used in turn; after a failure the store is skipped for 5 seconds and
   each gateway uses its own keys.
