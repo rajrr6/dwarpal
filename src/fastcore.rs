@@ -859,6 +859,19 @@ async fn read_more<R: AsyncRead + Unpin>(
     Ok(())
 }
 
+/// Whether an error means the peer closed or reset the connection, as an
+/// upstream does to a pooled connection it timed out while idle.
+fn closed_by_peer(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
+}
+
 fn valid_request_id(v: &[u8]) -> bool {
     !v.is_empty()
         && v.len() <= 128
@@ -2121,7 +2134,17 @@ async fn exchange<R: AsyncRead + Unpin>(
         .await;
         match sent {
             Ok(r) => return Ok((conn, r, target)),
-            Err(_) if pooled && stale < 2 && body == Framing::None && ubuf.is_empty() => {
+            // A pooled connection the upstream closed while it sat idle
+            // fails at once with a close; try a fresh one. A timeout is
+            // not that: the upstream has the request and may be acting on
+            // it, so sending it again could run it twice.
+            Err(e)
+                if pooled
+                    && stale < 2
+                    && body == Framing::None
+                    && ubuf.is_empty()
+                    && closed_by_peer(&e) =>
+            {
                 stale += 1;
             }
             Err(e) => {
@@ -2260,7 +2283,8 @@ fn write_whole_head(
 }
 
 /// For an upstream with `sign_body`: reads the body whole and writes the
-/// head with its digest and signature.
+/// head with its digest and signature. The permit holds room for the body
+/// under the gateway-wide cap; keep it until the request is sent.
 async fn body_gate<R: AsyncRead + Unpin>(
     c: &mut Conn,
     f: &mut Forward<'_>,
@@ -2268,9 +2292,23 @@ async fn body_gate<R: AsyncRead + Unpin>(
     src: &mut R,
     log: &mut ReqLog,
     rt: &Runtime,
-) -> Result<(), Answer> {
+) -> Result<crate::signing::BodyPermit, Answer> {
     let route = &rt.cfg.routes[log.route.expect("a forwarded request has a route")];
     let max = f.up.map_or(0, |u| u.sign_body_max_bytes);
+    let room = match f.framing {
+        Framing::None => 0,
+        Framing::Length(n) => usize::try_from(n).unwrap_or(usize::MAX).min(max),
+        _ => max,
+    };
+    let Some(permit) = crate::signing::reserve_body(room) else {
+        return Err(Answer::Refused {
+            status: 503,
+            error: "busy",
+            message: "too many large requests are in progress; try again shortly".into(),
+            extra: vec![("retry-after", "1".into())],
+            reuse: false,
+        });
+    };
     let body = match read_whole(f.framing, src, &mut c.buf, max).await {
         Ok(Some(b)) => b,
         Ok(None) => {
@@ -2305,7 +2343,7 @@ async fn body_gate<R: AsyncRead + Unpin>(
         f.framing != Framing::None,
     );
     f.framing = Framing::None;
-    Ok(())
+    Ok(permit)
 }
 
 /// The target of an LLM request whose route's own upstream had no healthy
@@ -2585,6 +2623,8 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     };
     let client_minor = head.minor;
     let mut llm_guard = None;
+    // Room held for a signed body until the request is done.
+    let mut _sign_permit = None;
     if f.llm {
         let headers = owned_headers(&c.buf, &head.hdrs);
         let method = std::str::from_utf8(slice(&c.buf, head.method))
@@ -2608,9 +2648,12 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             .unwrap_or("")
             .to_string();
         c.buf.advance(head.len);
-        if let Err(a) = body_gate(c, &mut f, &method, client, log, rt).await {
-            answer_h1(client, log, &a).await?;
-            return Ok(Next::Close);
+        match body_gate(c, &mut f, &method, client, log, rt).await {
+            Ok(p) => _sign_permit = Some(p),
+            Err(a) => {
+                answer_h1(client, log, &a).await?;
+                return Ok(Next::Close);
+            }
         }
     } else {
         c.buf.advance(head.len);
@@ -3424,6 +3467,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
         finished: false,
     };
     let mut llm_guard = None;
+    let mut _sign_permit = None;
     if f.llm {
         let path = log.path.clone();
         match llm_gate(
@@ -3441,10 +3485,11 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             Ok(g) => llm_guard = Some(g),
             Err(a) => return answer_mux(&mut respond, log, &a).await,
         }
-    } else if f.whole_body
-        && let Err(a) = body_gate(&mut c, &mut f, parts.method.as_str(), &mut src, log, rt).await
-    {
-        return answer_mux(&mut respond, log, &a).await;
+    } else if f.whole_body {
+        match body_gate(&mut c, &mut f, parts.method.as_str(), &mut src, log, rt).await {
+            Ok(p) => _sign_permit = Some(p),
+            Err(a) => return answer_mux(&mut respond, log, &a).await,
+        }
     }
     let (mut upstream, resp, target) = match exchange(
         worker,

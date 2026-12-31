@@ -12,7 +12,8 @@
 //!
 //! - `email`: `name@domain.tld`
 //! - `card`: 13 to 19 digits, spaces or dashes between them allowed, that
-//!   pass the Luhn check (so most other long numbers are left alone)
+//!   pass the Luhn check (so most other long numbers are left alone); a
+//!   card written next to its CVV or expiry is found within them
 //! - `phone`: a number starting with `+` and a country code, or written in
 //!   groups such as `(555) 123-4567` or `555-123-4567`
 //! - `ipv4`: dotted IPv4 addresses
@@ -63,7 +64,9 @@ fn builtin(kind: &str) -> Option<(&'static str, &'static str, bool)> {
             "[email]",
             false,
         ),
-        "card" => (r"\b\d(?:[ -]?\d){12,18}\b", "[card]", true),
+        // Up to 30 digits, so a card with its CVV or expiry next to it is
+        // one match; `card_within` finds the card in it.
+        "card" => (r"\b\d(?:[ -]?\d){12,29}\b", "[card]", true),
         "phone" => (
             r"(?:\+\d{1,3}[ .-]?(?:\(\d{1,4}\)[ .-]?)?\d{2,5}(?:[ .-]?\d{2,5}){1,3}|\(\d{2,4}\)[ .-]?\d{3,4}[ .-]\d{3,4}|\b\d{3}[.-]\d{3,4}[.-]\d{4}\b)",
             "[phone]",
@@ -98,6 +101,45 @@ fn luhn(s: &str) -> bool {
         })
         .sum();
     sum.is_multiple_of(10)
+}
+
+/// In a run of digit groups that fails the Luhn check as a whole, the
+/// longest run of whole groups, 13 to 19 digits, that passes: the card in
+/// "4111 1111 1111 1111 123" or "12 28 4111 1111 1111 1111". Its byte
+/// range in `s`.
+fn card_within(s: &str) -> Option<(usize, usize)> {
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut start = None;
+    for (i, ch) in s.char_indices() {
+        match (ch.is_ascii_digit(), start) {
+            (true, None) => start = Some(i),
+            (false, Some(st)) => {
+                groups.push((st, i));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(st) = start {
+        groups.push((st, s.len()));
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for i in 0..groups.len() {
+        for j in i..groups.len() {
+            if i == 0 && j == groups.len() - 1 {
+                continue;
+            }
+            let (a, b) = (groups[i].0, groups[j].1);
+            let digits = s[a..b].bytes().filter(u8::is_ascii_digit).count();
+            if (13..=19).contains(&digits)
+                && best.is_none_or(|(x, y)| b - a > y - x)
+                && luhn(&s[a..b])
+            {
+                best = Some((a, b));
+            }
+        }
+    }
+    best
 }
 
 fn compile(pattern: &str) -> Result<Regex, String> {
@@ -160,11 +202,21 @@ impl Redactor {
             let mut changed = false;
             let next = rule.re.replace_all(current, |c: &regex::Captures<'_>| {
                 let m = &c[0];
-                if m.is_empty() || (rule.luhn && !luhn(m)) {
-                    m.to_string()
-                } else {
+                if m.is_empty() {
+                    return m.to_string();
+                }
+                if !rule.luhn || luhn(m) {
                     changed = true;
-                    rule.label.to_string()
+                    return rule.label.to_string();
+                }
+                // A card written next to its CVV or expiry runs on into
+                // them; redact the card inside and keep the rest.
+                match card_within(m) {
+                    Some((start, end)) => {
+                        changed = true;
+                        format!("{}{}{}", &m[..start], rule.label, &m[end..])
+                    }
+                    None => m.to_string(),
                 }
             });
             if changed {
@@ -234,6 +286,20 @@ mod tests {
             "card [card] ok"
         );
         assert_eq!(r.redact_text("order 4111111111111112"), None);
+        // A card next to its CVV or expiry is still found.
+        assert_eq!(
+            r.redact_text("card 4111 1111 1111 1111 123 ok").unwrap(),
+            "card [card] 123 ok"
+        );
+        assert_eq!(
+            r.redact_text("4111111111111111 12/28").unwrap(),
+            "[card] 12/28"
+        );
+        assert_eq!(
+            r.redact_text("exp 01 29 4111-1111-1111-1111").unwrap(),
+            "exp 01 29 [card]"
+        );
+        assert_eq!(r.redact_text("order 4111 1111 1111 1112 123"), None);
         assert_eq!(
             r.redact_text("call +1 415 555 0100 or (415) 555-0100")
                 .unwrap(),
