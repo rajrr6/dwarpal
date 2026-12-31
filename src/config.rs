@@ -1334,6 +1334,13 @@ pub struct SsoConfig {
     /// When set, only email addresses in these domains may sign in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_domains: Vec<String>,
+    /// Accept an ID token that does not say the email is verified. Off:
+    /// some providers let people set their own email, so without the
+    /// claim anyone signed in there could claim an Owner's address. Turn
+    /// on only for a provider whose emails you trust, with
+    /// `allowed_domains` set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trust_unverified_email: bool,
 }
 
 fn default_sso_label() -> String {

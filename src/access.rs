@@ -496,6 +496,17 @@ pub fn filter(id: &Identity, cfg: &Config, segments: &[&str], v: &mut Value) {
                 .as_object()
                 .is_some_and(|m| m.keys().any(|k| projects.contains(k)))
         }),
+        ["attacks"] => {
+            drop_other_routes(v, &routes);
+            let n = v["incidents"].as_array().map_or(0, Vec::len);
+            if v.get("incident_count").is_some() {
+                v["incident_count"] = json!(n);
+            }
+            // Blocks apply to every route, so they are gateway-wide.
+            if v.get("blocked").is_some() {
+                v["blocked"] = json!([]);
+            }
+        }
         ["audit"] => retain_top(v, |x| {
             str_list(&x["projects"])
                 .iter()
@@ -526,12 +537,20 @@ fn retain_top(v: &mut Value, keep: impl Fn(&Value) -> bool) {
 fn drop_other_routes(v: &mut Value, routes: &HashSet<String>) {
     match v {
         Value::Array(a) => {
-            a.retain(|x| match x.get("route") {
-                Some(Value::String(r)) => routes.contains(r),
-                Some(Value::Null) => false,
+            a.retain(|x| match (x.get("route"), x.get("routes")) {
+                (Some(Value::String(r)), _) => routes.contains(r),
+                (Some(Value::Null), _) => false,
+                // Something seen on several routes, such as an attack
+                // incident: kept when one of them is visible.
+                (_, Some(Value::Array(rs))) => rs
+                    .iter()
+                    .any(|r| r.as_str().is_some_and(|r| routes.contains(r))),
                 _ => true,
             });
-            for x in a {
+            for x in a.iter_mut() {
+                if let Some(rs) = x.get_mut("routes").and_then(Value::as_array_mut) {
+                    rs.retain(|r| r.as_str().is_some_and(|r| routes.contains(r)));
+                }
                 drop_other_routes(x, routes);
             }
         }
@@ -595,6 +614,55 @@ mod tests {
         assert!(both.on("pay", Perm::Routes));
         assert!(both.on("", Perm::Read));
         assert!(!both.on("web", Perm::Routes));
+    }
+
+    #[test]
+    fn attack_incidents_and_blocks_follow_projects() {
+        let cfg = Config::from_toml(
+            r#"
+[server]
+listen = "127.0.0.1:1"
+[[project]]
+name = "pay"
+[[project]]
+name = "web"
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:9"]
+[[route]]
+name = "charge"
+path_prefix = "/c"
+upstream = "u"
+project = "pay"
+[[route]]
+name = "home"
+path_prefix = "/h"
+upstream = "u"
+project = "web"
+"#,
+        )
+        .unwrap();
+        let mut v = json!({
+            "incident_count": 3,
+            "incidents": [
+                { "client_ip": "1.1.1.1", "routes": ["charge"] },
+                { "client_ip": "2.2.2.2", "routes": ["home"] },
+                { "client_ip": "3.3.3.3", "routes": ["home", "charge"] },
+            ],
+            "blocked": [{ "client_ip": "2.2.2.2" }],
+        });
+        let id = user(None, &[("pay", AdminRole::Viewer)]);
+        filter(&id, &cfg, &["attacks"], &mut v);
+        let ips: Vec<&str> = v["incidents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["client_ip"].as_str().unwrap())
+            .collect();
+        assert_eq!(ips, ["1.1.1.1", "3.3.3.3"]);
+        assert_eq!(v["incidents"][1]["routes"], json!(["charge"]));
+        assert_eq!(v["incident_count"], 2);
+        assert_eq!(v["blocked"], json!([]));
     }
 
     #[test]

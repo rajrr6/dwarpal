@@ -225,6 +225,11 @@ redirect_url = "https://admin.example.com/auth/callback"
 allowed_domains = ["example.com"]   # optional
 ```
 
+The ID token must say the email is verified (`email_verified`). Some
+providers, such as Microsoft Entra ID, leave that claim out and let people
+set their own email; for those, set `allowed_domains` and
+`trust_unverified_email = true` only if you trust every account there.
+
 For Google: in Google Cloud console, APIs & Services, Credentials, create an
 OAuth client ID of type "Web application", add the `redirect_url` above as an
 authorized redirect URI, and put the client secret in the file. The dashboard
@@ -647,7 +652,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
 | `[[admin.user]]` | `email`, `name`, `role`, `projects`, `token_sha256` | people who may use the dashboard, with a role on all projects and/or per project (see Users, roles and sign-in) |
-| `[admin.sso]` | `label`, `issuer`, `client_id`, `client_secret_file`, `redirect_url`, `allowed_domains` | sign-in through an OpenID Connect provider such as Google |
+| `[admin.sso]` | `label`, `issuer`, `client_id`, `client_secret_file`, `redirect_url`, `allowed_domains`, `trust_unverified_email` | sign-in through an OpenID Connect provider such as Google |
 | `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |
 | | `server_certificate` | `true` to use `[server.tls]`'s certificate (files or ACME) instead |
 | `[llm]` | `max_body_bytes` | LLM limits (optional): the largest request body read on an LLM route (default 1 MiB) |

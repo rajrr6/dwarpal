@@ -362,9 +362,11 @@ fn check_claims(cfg: &SsoConfig, claims: &Value, nonce: &str) -> Result<SignedIn
     let email = claims["email"]
         .as_str()
         .ok_or("the provider did not share an email address; ask for the email scope")?;
-    if claims["email_verified"] == Value::Bool(false)
-        || claims["email_verified"].as_str() == Some("false")
-    {
+    let verified = claims["email_verified"] == Value::Bool(true)
+        || claims["email_verified"].as_str() == Some("true");
+    let unverified = claims["email_verified"] == Value::Bool(false)
+        || claims["email_verified"].as_str() == Some("false");
+    if unverified || (!verified && !cfg.trust_unverified_email) {
         return Err("the provider has not verified this email address".into());
     }
     if !crate::config::valid_email(email) {
@@ -399,6 +401,7 @@ mod tests {
             client_secret_file: "/nonexistent".into(),
             redirect_url: "http://127.0.0.1:9901/auth/callback".into(),
             allowed_domains: vec!["example.com".into()],
+            trust_unverified_email: false,
         }
     }
 
@@ -427,6 +430,16 @@ mod tests {
         let mut v = ok.clone();
         v["email_verified"] = json!(false);
         assert!(check_claims(&c, &v, "n").is_err());
+        // No claim at all is refused too, unless the config trusts it.
+        let mut v = ok.clone();
+        v.as_object_mut().unwrap().remove("email_verified");
+        assert!(check_claims(&c, &v, "n").is_err());
+        let mut trusting = c.clone();
+        trusting.trust_unverified_email = true;
+        assert!(check_claims(&trusting, &v, "n").is_ok());
+        let mut s = ok.clone();
+        s["email_verified"] = json!("true");
+        assert!(check_claims(&c, &s, "n").is_ok());
         let mut v = ok.clone();
         v["email"] = json!("ana@elsewhere.com");
         assert!(check_claims(&c, &v, "n").is_err());
