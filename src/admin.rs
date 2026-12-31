@@ -34,6 +34,7 @@ const APP_CSS: &str = include_str!("dashboard/app.css");
 const PAGES_JS: &str = include_str!("dashboard/pages.js");
 const ALERTS_JS: &str = include_str!("dashboard/alerts.js");
 const SECURITY_JS: &str = include_str!("dashboard/security.js");
+const POLICIES_JS: &str = include_str!("dashboard/policies.js");
 
 /// Largest request body the admin API reads.
 const MAX_BODY: usize = 1024 * 1024;
@@ -248,6 +249,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         ("GET", "/pages.js") => ("text/javascript; charset=utf-8", PAGES_JS),
         ("GET", "/alerts.js") => ("text/javascript; charset=utf-8", ALERTS_JS),
         ("GET", "/security.js") => ("text/javascript; charset=utf-8", SECURITY_JS),
+        ("GET", "/policies.js") => ("text/javascript; charset=utf-8", POLICIES_JS),
         ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),
         _ => return None,
     };
@@ -475,6 +477,87 @@ impl AdminApp {
                     c.projects.retain(|p| p.name != name);
                     if c.projects.len() == before {
                         return Err(ApplyError::Invalid(format!("no project named '{name}'")));
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("GET", ["policies"]) => json_response(200, policies_view(&rt)),
+            ("PUT", ["policies", "global"]) => {
+                let policy: crate::policy::PolicyConfig = match parse(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                };
+                self.change(ip, "put_global_policy", "global", move |c| {
+                    c.policy = (policy != Default::default()).then_some(policy);
+                    Ok(())
+                })
+                .await
+            }
+            ("PUT", ["policies", "projects", name]) => {
+                let policy: crate::policy::PolicyConfig = match parse(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                };
+                let name = name.to_string();
+                self.change(ip, "put_project_policy", &name.clone(), move |c| {
+                    let Some(p) = c.projects.iter_mut().find(|p| p.name == name) else {
+                        return Err(ApplyError::Invalid(format!("no project named '{name}'")));
+                    };
+                    p.policy = (policy != Default::default()).then_some(policy);
+                    Ok(())
+                })
+                .await
+            }
+            ("PUT", ["policies", "templates", name]) => {
+                let t: crate::policy::PolicyTemplate = match parse(&req.body) {
+                    Ok(t) => t,
+                    Err(e) => return e,
+                };
+                if t.name != *name {
+                    return error_response(
+                        400,
+                        "name_mismatch",
+                        "name in the body must match the URL",
+                    );
+                }
+                let name = name.to_string();
+                self.change(ip, "put_policy_template", &name, move |c| {
+                    match c.policy_templates.iter_mut().find(|x| x.name == t.name) {
+                        Some(x) => *x = t,
+                        None => c.policy_templates.push(t),
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("DELETE", ["policies", "templates", name]) => {
+                let name = name.to_string();
+                self.change(ip, "delete_policy_template", &name.clone(), move |c| {
+                    let uses = |p: &Option<crate::policy::PolicyConfig>| {
+                        p.as_ref().and_then(|p| p.template.as_deref()) == Some(name.as_str())
+                    };
+                    let mut users: Vec<String> = c
+                        .projects
+                        .iter()
+                        .filter(|p| uses(&p.policy))
+                        .map(|p| format!("project '{}'", p.name))
+                        .collect();
+                    if uses(&c.policy) {
+                        users.insert(0, "the global policy".into());
+                    }
+                    if !users.is_empty() {
+                        return Err(ApplyError::Invalid(format!(
+                            "template '{name}' is used by {}",
+                            users.join(", ")
+                        )));
+                    }
+                    let before = c.policy_templates.len();
+                    c.policy_templates.retain(|t| t.name != name);
+                    if c.policy_templates.len() == before {
+                        return Err(ApplyError::Invalid(format!(
+                            "no policy template named '{name}'"
+                        )));
                     }
                     Ok(())
                 })
@@ -792,6 +875,54 @@ impl AdminApp {
             Err(e) => apply_error(e),
         }
     }
+}
+
+/// Everything the Policies tab shows: each policy as written and with its
+/// layers applied, the templates, and the kinds of attack a block can name.
+fn policies_view(rt: &Runtime) -> serde_json::Value {
+    let cfg = &rt.cfg;
+    let routes_of = |name: &str| -> Vec<&str> {
+        cfg.routes
+            .iter()
+            .filter(|r| r.project == name)
+            .map(|r| r.name.as_str())
+            .collect()
+    };
+    let projects: Vec<serde_json::Value> = cfg
+        .projects
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "name": p.name,
+                "description": p.description,
+                "policy": p.policy.clone().unwrap_or_default(),
+                "effective": rt.policy.for_project(Some(i)),
+                "routes": routes_of(&p.name),
+            })
+        })
+        .collect();
+    let mut templates: Vec<serde_json::Value> = crate::policy::builtin_templates()
+        .into_iter()
+        .map(|t| json!({ "name": t.name, "description": t.description, "builtin": true, "policy": t.policy }))
+        .collect();
+    templates.extend(cfg.policy_templates.iter().map(
+        |t| json!({ "name": t.name, "description": t.description, "builtin": false, "policy": t.policy }),
+    ));
+    let kinds: Vec<serde_json::Value> = crate::attacks::ALL
+        .iter()
+        .map(|a| json!({ "attack": a, "name": a.name(), "severity": a.severity() }))
+        .collect();
+    json!({
+        "global": {
+            "policy": cfg.policy.clone().unwrap_or_default(),
+            "effective": rt.policy.global,
+            "routes": routes_of(""),
+        },
+        "projects": projects,
+        "templates": templates,
+        "kinds": kinds,
+    })
 }
 
 /// Reads the whole request body, or `None` if it is over `MAX_BODY` or
@@ -1155,6 +1286,100 @@ key_env = "SURELY_NOT_SET_KEY"
         // The name in the body must match the URL.
         let r = a.handle(put("/api/projects/a", r#"{"name":"b"}"#)).await;
         assert_eq!(r.status, 400);
+    }
+
+    #[tokio::test]
+    async fn policies_and_templates() {
+        let a = app();
+        let call = |m: &str, path: &str, body: &str| req(m, path, body, Some(TOKEN), "1.1.1.1");
+        let ok = |r: &AdminResponse| assert_eq!(r.status, 200, "{:?}", body(r));
+        ok(&a
+            .handle(call(
+                "PUT",
+                "/api/projects/billing",
+                r#"{"name":"billing"}"#,
+            ))
+            .await);
+        let route = r#"{"name":"inv","path_prefix":"/inv","upstream":"u","project":"billing"}"#;
+        ok(&a.handle(call("PUT", "/api/routes/inv", route)).await);
+
+        // Global from a built-in template, the project from one of ours.
+        ok(&a
+            .handle(call(
+                "PUT",
+                "/api/policies/global",
+                r#"{"template":"standard","deny_ips":["192.0.2.1"]}"#,
+            ))
+            .await);
+        let t = r#"{"name":"tight","description":"d","policy":{"rate_limit":{"requests_per_second":2,"burst":4},"attacks":{"block":["sql_injection"]}}}"#;
+        ok(&a
+            .handle(call("PUT", "/api/policies/templates/tight", t))
+            .await);
+        ok(&a
+            .handle(call(
+                "PUT",
+                "/api/policies/projects/billing",
+                r#"{"template":"tight","deny_ips":["192.0.2.2"]}"#,
+            ))
+            .await);
+        let v = body(&a.handle(call("GET", "/api/policies", "")).await);
+        assert_eq!(v["global"]["effective"]["attacks"]["block"], "high");
+        let e = &v["projects"][0]["effective"];
+        assert_eq!(e["rate_limit"]["burst"], 4);
+        assert_eq!(e["attacks"]["block"][0], "sql_injection");
+        assert_eq!(e["deny_ips"], json!(["192.0.2.1", "192.0.2.2"]));
+        assert_eq!(e["sources"]["rate_limit"]["from"], "project_template");
+        assert_eq!(v["templates"].as_array().unwrap().len(), 5);
+        assert_eq!(v["projects"][0]["routes"][0], "inv");
+        // The route runs with it.
+        let rt = a.shared.current();
+        assert_eq!(rt.route_limits.last().unwrap().unwrap().burst, 4);
+
+        // Saving the project's description keeps its policy.
+        ok(&a
+            .handle(call(
+                "PUT",
+                "/api/projects/billing",
+                r#"{"name":"billing","description":"x"}"#,
+            ))
+            .await);
+        assert!(a.shared.current().cfg.projects[0].policy.is_some());
+
+        // A template in use can't go; a bad policy is refused.
+        let r = a
+            .handle(call("DELETE", "/api/policies/templates/tight", ""))
+            .await;
+        assert_eq!(r.status, 400);
+        assert!(
+            body(&r)["message"]
+                .as_str()
+                .unwrap()
+                .contains("project 'billing'")
+        );
+        let r = a
+            .handle(call(
+                "PUT",
+                "/api/policies/projects/billing",
+                r#"{"template":"nope"}"#,
+            ))
+            .await;
+        assert_eq!(r.status, 400);
+        let r = a
+            .handle(call(
+                "PUT",
+                "/api/policies/projects/billing",
+                r#"{"attacks":{"ignore_ips":["10.0.0.1"]}}"#,
+            ))
+            .await;
+        assert_eq!(r.status, 400);
+        // Clearing the project's policy frees the template.
+        ok(&a
+            .handle(call("PUT", "/api/policies/projects/billing", "{}"))
+            .await);
+        ok(&a
+            .handle(call("DELETE", "/api/policies/templates/tight", ""))
+            .await);
+        assert!(a.shared.current().cfg.projects[0].policy.is_none());
     }
 
     #[tokio::test]
