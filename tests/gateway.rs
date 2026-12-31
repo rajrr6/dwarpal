@@ -3573,7 +3573,14 @@ email_every_secs = 10
 
     let auth = format!("Bearer {ADMIN_TOKEN}");
     let h = [("authorization", auth.as_str())];
-    let v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
+    // The test server hands the mail over before it answers the DATA, so
+    // the gateway records the delivery as sent a moment later.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
+    while !v.contains("\"delivery\":\"sent\"") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+        v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
+    }
     assert!(v.contains("\"incident_count\":4"), "{v}");
     assert!(v.contains("\"delivery\":\"sent\""), "{v}");
     let metrics = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
