@@ -133,13 +133,14 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Tab | What it does |
 |---|---|
 | Overview | request totals, requests per second, 5xx rate, rate-limit and auth failures, per-route table, upstream health, live list of recent requests |
+| Projects | add, edit and delete projects (modules), choose the routes in each, and see each one's requests per second, error rate and recent failures. The project picker in the header makes every tab show one project or all of them |
 | Routes | list, add, edit and delete routes, with auth (`api_key`, `jwt` and its issuers, `mtls`) and allowed or refused addresses |
 | Upstreams | list, add, edit and delete upstreams (in-use upstreams are protected), with timeouts, retries, HTTP health checks and request signing |
 | API keys | create keys (shown once, stored as a hash), scope them to routes, delete them |
 | Portal | invite API users (the link is shown once), list open invites, revoke them |
 | LLM | each LLM route's token limits, providers (and whether each key variable is set) and redaction, plus tokens used per route and key |
 | Plugins | each plugin's routes, hooks, fuel and timeout, with calls, failures and timeouts |
-| Observability | live charts of requests per second by status class, latency (p50, p95, p99) and refused or failed requests, for all routes or one, over the last 1, 5 or 15 minutes, with a per-route table of the same window |
+| Observability | live charts of failed requests by cause (click a bar or a cause to list its requests), error rate, requests per second and latency (p50, p95, p99), for all routes or one, over the last 1, 5 or 15 minutes; failing endpoints grouped by path with ids folded, and a searchable list of failed requests with their request ids |
 | Alerts | email settings with a test button, add, edit and delete alert rules, each rule's value and state now, and the last 100 alerts with how their email went |
 | Settings | version, config file path, reload from file, metrics, tracing, the rate-limit store and every certificate with its names and dates |
 
@@ -179,6 +180,8 @@ Security notes:
 | `GET /api/health` | health of every upstream target |
 | `GET /api/llm/usage` | tokens, requests and refusals per LLM route and consumer |
 | `GET /api/plugins` | each plugin with its calls and failures, and the total of plugin timeouts |
+| `PUT /api/projects/{name}` / `DELETE` | create or replace a project: `{"name", "description"?}` / remove one that has no routes left |
+| `GET /api/errors` / `GET /api/errors/{since_ms}` | the last 2000 failed requests (status 400 or above, at most 200 a second), newest first; with a time in Unix milliseconds, only those after it |
 | `GET /api/certificates` | every certificate in use: listener, names, `not_before`, `not_after` (Unix seconds) and whether it renews soon |
 | `PUT /api/routes/{name}` / `DELETE` | create or replace / remove a route |
 | `PUT /api/upstreams/{name}` / `DELETE` | create or replace / remove an upstream |
@@ -504,6 +507,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }` |
 | | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer |
+| | `project` | the project (module) the route belongs to, one of the `[[project]]` names; empty means none |
+| `[[project]]` | `name`, `description` | a project, such as one module of a product: a group of routes the dashboard tracks and configures on its own or together with the others. A project that still has routes can't be deleted from the dashboard API |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
 | | `routes` | routes this key may call (empty = all) |
 | | `rate_limit` | replaces the route's limit for this consumer |

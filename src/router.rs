@@ -257,6 +257,7 @@ mod tests {
             rate_limit: None,
             allow_ips: Vec::new(),
             deny_ips: Vec::new(),
+            project: String::new(),
         }
     }
 
