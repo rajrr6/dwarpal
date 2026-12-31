@@ -1016,10 +1016,14 @@ impl AdminApp {
                         .take(200)
                         .collect()
                 };
-                let until =
-                    self.shared
-                        .attacks
-                        .block(addr, access_log::now_ms(), b.minutes, None, reason);
+                let until = self.shared.attacks.block(
+                    addr,
+                    access_log::now_ms(),
+                    b.minutes,
+                    None,
+                    reason,
+                    None,
+                );
                 audit(ip, "block_ip", &addr.to_string(), true, "");
                 json_response(
                     200,

@@ -891,6 +891,8 @@ struct ReqLog {
     referer: String,
     /// `X-Forwarded-For`, kept for attack detection behind trusted proxies.
     forwarded_for: String,
+    /// The browser marked the request as sent by another site.
+    cross_site: bool,
     request_id: String,
     route: Option<usize>,
     consumer: Option<String>,
@@ -920,6 +922,7 @@ impl ReqLog {
             user_agent: String::new(),
             referer: String::new(),
             forwarded_for: String::new(),
+            cross_site: false,
             request_id: String::with_capacity(32),
             route: None,
             consumer: None,
@@ -943,6 +946,7 @@ impl ReqLog {
         self.user_agent.clear();
         self.referer.clear();
         self.forwarded_for.clear();
+        self.cross_site = false;
         self.request_id.clear();
         self.route = None;
         self.consumer = None;
@@ -1028,6 +1032,8 @@ impl ReqLog {
                     route: route.map(|r| r.name.as_str()),
                     status: self.status,
                     outcome: self.outcome,
+                    cross_site: self.cross_site,
+                    block_in: crate::attacks::block_scope(&rt.cfg, project),
                 },
             );
         }
@@ -1276,6 +1282,8 @@ async fn prepare<'r>(
         } else if attacks && eq_ic(name, "referer") {
             log.referer
                 .push_str(std::str::from_utf8(value).unwrap_or(""));
+        } else if attacks && eq_ic(name, "sec-fetch-site") {
+            log.cross_site = value.trim_ascii().eq_ignore_ascii_case(b"cross-site");
         } else if attacks && !rt.trusted_proxies.is_empty() && eq_ic(name, "x-forwarded-for") {
             // Several headers read as one list, in order.
             if !log.forwarded_for.is_empty() {
@@ -1372,29 +1380,6 @@ async fn prepare<'r>(
             reuse: can_reuse,
         });
     }
-    // A client blocked after an attack. Health checks and ACME still pass.
-    if let Some(peer) = c.client_ip.parse::<std::net::IpAddr>().ok()
-        && let Some(secs) = shared.attacks.blocked_for(
-            crate::iplist::client_ip(
-                peer,
-                head.hdrs
-                    .iter()
-                    .filter(|h| eq_ic(slice(b, h.name), "x-forwarded-for"))
-                    .map(|h| slice(b, h.value)),
-                &rt.trusted_proxies,
-            ),
-            access_log::now_ms(),
-        )
-    {
-        return Plan::Answer(Answer::Error {
-            status: 403,
-            error: "blocked",
-            message: "this address is blocked after an attack; try again later",
-            extra: vec![("retry-after", secs.to_string())],
-            reuse: can_reuse,
-        });
-    }
-
     let route_idx = match rt.router.find(host_str, method_str, path) {
         RouteMatch::Found(i) => i,
         RouteMatch::MethodNotAllowed => {
@@ -1435,6 +1420,21 @@ async fn prepare<'r>(
             .map(crate::iplist::limit_ip)
             .unwrap_or_default()
     };
+    // A client blocked after an attack, on this route's project or on
+    // every route. Health checks and ACME still pass.
+    if let Some(ip) = client_addr()
+        && let Some(secs) = shared
+            .attacks
+            .blocked_for(ip, &route.project, access_log::now_ms())
+    {
+        return Plan::Answer(Answer::Error {
+            status: 403,
+            error: "blocked",
+            message: "this address is blocked after an attack; try again later",
+            extra: vec![("retry-after", secs.to_string())],
+            reuse: can_reuse,
+        });
+    }
     if let Some(rules) = &rt.ip_rules[route_idx]
         && !rules.admits(client_addr())
     {
@@ -1652,6 +1652,7 @@ async fn prepare<'r>(
 
     // An idempotency key, on a route that takes them.
     let mut idem_key = None;
+    let mut idem_client = String::new();
     if let Some(i) = &route.idempotency
         && i.methods.iter().any(|m| m.as_bytes() == method)
         && upgrade_to.is_none()
@@ -1664,6 +1665,7 @@ async fn prepare<'r>(
         match sent {
             Some(k) if crate::idempotency::valid_key(k) => {
                 idem_key = Some(String::from_utf8_lossy(k).into_owned());
+                idem_client = client_addr().map(|a| a.to_string()).unwrap_or_default();
             }
             Some(_) => {
                 return Plan::Answer(Answer::Refused {
@@ -1891,6 +1893,7 @@ async fn prepare<'r>(
         whole_body,
         plugins,
         idem_key,
+        idem_client,
     })
 }
 
@@ -2092,6 +2095,9 @@ struct Forward<'r> {
     plugins: bool,
     /// The request's idempotency key, on a route that takes them.
     idem_key: Option<String>,
+    /// The client's address past trusted proxies, which keys are kept
+    /// under on a route without sign-in.
+    idem_client: String,
 }
 
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
@@ -2465,7 +2471,7 @@ async fn body_gate<R: AsyncRead + Unpin>(
     let line = c.out.split(|&b| b == b'\r').next().unwrap_or(b"");
     let target = String::from_utf8_lossy(line.split(|&b| b == b' ').nth(1).unwrap_or(b"/"));
     let fp = crate::idempotency::fingerprint(method, &target, &body);
-    let scope = idem_scope(&route.name, log, &c.client_ip);
+    let scope = idem_scope(&route.name, log, &f.idem_client);
     idem_begin(shared, &scope, key, fp, i).map(|r| (permit, r))
 }
 
@@ -2509,7 +2515,10 @@ fn idem_begin(
         extra: Vec::new(),
         reuse: false,
     };
-    match shared.idempotency.begin(scope, key, fp, ttl) {
+    match shared
+        .idempotency
+        .begin(scope, key, fp, ttl, i.max_keys_per_caller)
+    {
         Begin::Go(t) => Ok(Some(crate::idempotency::Recorder::new(t, i.max_body_bytes))),
         Begin::Replay(a) => {
             let mut headers = a.headers.clone();
@@ -2538,6 +2547,22 @@ fn idem_begin(
             "idempotency_key_reused",
             "this idempotency key was used for a different request",
         )),
+        Begin::CallerFull => Err(Answer::Refused {
+            status: 429,
+            error: "idempotency_keys_exhausted",
+            message:
+                "you hold the most idempotency keys this route allows; retry once older ones expire"
+                    .into(),
+            extra: vec![("retry-after", "60".into())],
+            reuse: false,
+        }),
+        Begin::Full => Err(Answer::Refused {
+            status: 503,
+            error: "idempotency_store_full",
+            message: "the gateway holds the most idempotency keys it can; retry shortly".into(),
+            extra: vec![("retry-after", "60".into())],
+            reuse: false,
+        }),
     }
 }
 

@@ -3905,14 +3905,31 @@ fn attackers_are_blocked(engine: &str) {
             .status,
         200
     );
-    // SQL injection is high: that client is refused from then on.
+    // SQL injection is high: after a few, that client is refused from
+    // then on.
     let sqli = "/public/items?id=1%27%20OR%20%271%27%3D%271";
+    // Sent by a browser because another site said so: never blocked.
+    for _ in 0..5 {
+        let h = [
+            ("x-forwarded-for", "198.51.100.10"),
+            ("sec-fetch-site", "cross-site"),
+        ];
+        assert_eq!(request(gw.port, "GET", sqli, &h).unwrap().status, 200);
+    }
     assert_eq!(
-        request(gw.port, "GET", sqli, &from("198.51.100.8"))
+        request(gw.port, "GET", "/public/x", &from("198.51.100.10"))
             .unwrap()
             .status,
         200
     );
+    for _ in 0..3 {
+        assert_eq!(
+            request(gw.port, "GET", sqli, &from("198.51.100.8"))
+                .unwrap()
+                .status,
+            200
+        );
+    }
     let r = request(gw.port, "GET", "/public/x", &from("198.51.100.8")).unwrap();
     assert_eq!(r.status, 403, "{}", r.body);
     assert!(r.body.contains("\"error\":\"blocked\""), "{}", r.body);
