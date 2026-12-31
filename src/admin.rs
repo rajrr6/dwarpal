@@ -443,7 +443,13 @@ impl AdminApp {
                 let name = name.to_string();
                 self.change(ip, "put_project", &name, move |c| {
                     match c.projects.iter_mut().find(|p| p.name == project.name) {
-                        Some(p) => *p = project,
+                        Some(p) => {
+                            // The Projects tab sends no policy: keep the one set
+                            // on the Policies tab.
+                            let policy = project.policy.clone().or(p.policy.take());
+                            *p = project;
+                            p.policy = policy;
+                        }
                         None => c.projects.push(project),
                     }
                     Ok(())
@@ -499,10 +505,12 @@ impl AdminApp {
             ("POST", ["alerts", "test"]) => self.test_alert(ip, &rt).await,
             ("GET", ["attacks"]) => {
                 let alerts = rt.cfg.alerts.as_ref();
+                let settings = rt.policy.global.detector_config(&rt.cfg);
                 json_response(
                     200,
                     self.shared.attacks.view(
-                        alerts.and_then(|a| a.attacks.as_ref()),
+                        Some(&settings),
+                        rt.attacks_anywhere(),
                         alerts.is_some_and(|a| a.email.is_some()),
                     ),
                 )
@@ -512,16 +520,34 @@ impl AdminApp {
                     Ok(r) => r,
                     Err(e) => return e,
                 };
+                if let Err(e) = crate::config::validate_attacks(&settings) {
+                    return error_response(400, "invalid", &e.0);
+                }
                 self.change(ip, "put_attack_detection", "attacks", move |c| {
-                    c.alerts.get_or_insert_with(AlertsConfig::default).attacks = Some(settings);
+                    c.alerts.get_or_insert_with(AlertsConfig::default).attacks =
+                        Some(crate::config::AttackEmailConfig::pacing_of(&settings));
+                    let a = &mut c.policy.get_or_insert_with(Default::default).attacks;
+                    a.enabled = Some(true);
+                    a.signatures = Some(settings.signatures);
+                    a.brute_force = Some(settings.brute_force);
+                    a.scan = Some(settings.scan);
+                    a.flood = Some(settings.flood);
+                    a.window_secs = Some(settings.window_secs);
+                    a.ignore_ips = settings.ignore_ips;
                     Ok(())
                 })
                 .await
             }
             ("DELETE", ["attacks"]) => {
                 self.change(ip, "delete_attack_detection", "attacks", move |c| {
-                    if let Some(a) = c.alerts.as_mut() {
-                        a.attacks = None;
+                    c.policy
+                        .get_or_insert_with(Default::default)
+                        .attacks
+                        .enabled = Some(false);
+                    for p in &mut c.projects {
+                        if let Some(pp) = p.policy.as_mut() {
+                            pp.attacks.enabled = None;
+                        }
                     }
                     Ok(())
                 })

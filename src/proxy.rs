@@ -603,7 +603,7 @@ impl ProxyHttp for Gateway {
             }
         }
 
-        if let Some(limit) = consumer_limit.or(route.rate_limit) {
+        if let Some(limit) = consumer_limit.or(rt.route_limits[index]) {
             let who = match (&rate_who, &ctx.consumer) {
                 (Some(w), _) => w.clone(),
                 (None, Some(c)) => format!("key:{c}"),
@@ -1156,7 +1156,7 @@ impl ProxyHttp for Gateway {
                 error: e.map(|e| e.to_string()),
             });
         }
-        if let Some(cfg) = ctx.rt.cfg.alerts.as_ref().and_then(|a| a.attacks.as_ref())
+        if let Some(cfg) = ctx.rt.attacks_for(ctx.route)
             && let Some(ip) = ctx.client_ip
             && !matches!(outcome, "health" | "acme_challenge")
         {
