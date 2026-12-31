@@ -64,6 +64,166 @@ pub struct Config {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub policy_templates: Vec<crate::policy::PolicyTemplate>,
+    /// Several gateways sharing one config through a store, and a standby
+    /// site for disaster recovery. Off (this gateway stands alone) when
+    /// this section is missing. See [`crate::cluster`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterConfig>,
+}
+
+/// Which part a site plays when its store is first set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SiteRole {
+    /// Takes config changes and passes them to every gateway of the site,
+    /// and to the standby site.
+    #[default]
+    Primary,
+    /// Follows the primary site's config, takes no changes of its own, and
+    /// can be promoted to primary when that site is lost.
+    Standby,
+}
+
+/// `[cluster]`: this gateway's place in a fleet.
+///
+/// Everything in the config is shared by the gateways of a fleet except
+/// what belongs to one machine: `[server]`, `[metrics]`, `[tracing]`,
+/// `[rate_limit_store]`, `[cluster]` itself, and the `listen`, `tls` and
+/// `allow_remote` settings of `[admin]` and `[portal]`. Those always come
+/// from this gateway's own file.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterConfig {
+    /// This gateway's name in the fleet view. Default: the host name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node: String,
+    /// Name of this gateway's site (data centre or region), such as
+    /// `mumbai`. Every gateway of a site shares its store.
+    pub site: String,
+    /// `host:port` of this site's Redis (or Valkey) server, where the
+    /// site's config and its gateways' heartbeats are kept. Plain TCP:
+    /// keep it on a private network.
+    pub store: String,
+    /// Environment variable holding the store's password, sent with AUTH.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_env: String,
+    /// For disaster recovery: `host:port` of the other site's store. A
+    /// standby site copies the primary's config from it; a primary uses it
+    /// to notice that the other site was promoted while it was away.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peer_store: String,
+    /// Environment variable holding the peer store's password.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peer_password_env: String,
+    /// The part this site plays when its store is empty: `primary` (the
+    /// default) or `standby`. After that the store remembers the site's
+    /// role, and only a promotion changes it.
+    #[serde(default, skip_serializing_if = "is_default_role")]
+    pub role: SiteRole,
+    /// Environment variable holding the fleet's secret, 32 bytes or more,
+    /// the same on every gateway of both sites. Every config put in a
+    /// store is signed with it, and one with a wrong signature is never
+    /// applied, so write access to the store alone can't change the
+    /// gateways.
+    pub secret_env: String,
+    /// Start of every key the gateway writes.
+    #[serde(default = "default_cluster_prefix")]
+    pub key_prefix: String,
+    /// How often, in seconds, each gateway looks for a new config and
+    /// reports that it is alive.
+    #[serde(default = "default_cluster_sync")]
+    pub sync_secs: u64,
+    /// Address of this gateway's dashboard, linked from the fleet view.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub admin_url: String,
+}
+
+fn is_default_role(r: &SiteRole) -> bool {
+    *r == SiteRole::Primary
+}
+
+fn default_cluster_prefix() -> String {
+    "dwarpal:cluster:".to_string()
+}
+
+fn default_cluster_sync() -> u64 {
+    2
+}
+
+fn validate_cluster(c: &ClusterConfig) -> Result<(), ConfigError> {
+    let node_ok = c.node.is_empty() || valid_name(&c.node);
+    if !node_ok {
+        return err("cluster.node may use only letters, digits, - _ .");
+    }
+    if !valid_name(&c.site) {
+        return err("cluster.site must be a name of letters, digits, - _ .");
+    }
+    let addr_ok = |a: &str| {
+        a.rsplit_once(':')
+            .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p != 0))
+    };
+    if !addr_ok(&c.store) {
+        return err(format!("cluster.store '{}' must be host:port", c.store));
+    }
+    if !c.peer_store.is_empty() && !addr_ok(&c.peer_store) {
+        return err(format!(
+            "cluster.peer_store '{}' must be host:port",
+            c.peer_store
+        ));
+    }
+    if c.peer_store.is_empty() && c.role == SiteRole::Standby {
+        return err(
+            "cluster.role = \"standby\" needs cluster.peer_store, the primary site's store",
+        );
+    }
+    if c.secret_env.is_empty() {
+        return err("cluster.secret_env must name the variable holding the fleet's secret");
+    }
+    if c.key_prefix.is_empty() || c.key_prefix.len() > 64 {
+        return err("cluster.key_prefix must be 1 to 64 characters");
+    }
+    if !(1..=60).contains(&c.sync_secs) {
+        return err("cluster.sync_secs must be 1 to 60");
+    }
+    if !c.admin_url.is_empty()
+        && !(c.admin_url.starts_with("https://") || c.admin_url.starts_with("http://"))
+    {
+        return err("cluster.admin_url must start with http:// or https://");
+    }
+    Ok(())
+}
+
+impl Config {
+    /// This config with everything that belongs to one machine taken from
+    /// `local`: what a gateway runs when its fleet shares `self`.
+    pub fn with_local_parts(mut self, local: &Config) -> Config {
+        self.server = local.server.clone();
+        self.metrics = local.metrics.clone();
+        self.tracing = local.tracing.clone();
+        self.rate_limit_store = local.rate_limit_store.clone();
+        self.cluster = local.cluster.clone();
+        self.admin = match (self.admin.take(), &local.admin) {
+            (_, None) => None,
+            (None, Some(l)) => Some(l.clone()),
+            (Some(mut s), Some(l)) => {
+                s.listen = l.listen.clone();
+                s.tls = l.tls.clone();
+                s.allow_remote = l.allow_remote;
+                Some(s)
+            }
+        };
+        self.portal = match (self.portal.take(), &local.portal) {
+            (_, None) => None,
+            (None, Some(l)) => Some(l.clone()),
+            (Some(mut s), Some(l)) => {
+                s.listen = l.listen.clone();
+                s.tls = l.tls.clone();
+                s.allow_remote = l.allow_remote;
+                Some(s)
+            }
+        };
+        self
+    }
 }
 
 /// A project: a named group of routes, such as one module of a product.
@@ -1036,6 +1196,23 @@ pub struct UpstreamConfig {
     pub health_check_failures: u8,
     #[serde(default = "default_check_count")]
     pub health_check_successes: u8,
+    /// How often, in seconds, target host names are looked up again, so a
+    /// backend that moves to a new address is followed. 0 looks them up
+    /// only when the upstream is created or changed. Targets given as IP
+    /// addresses are never looked up.
+    #[serde(
+        default = "default_dns_refresh",
+        skip_serializing_if = "is_default_dns_refresh"
+    )]
+    pub dns_refresh_secs: u64,
+}
+
+fn default_dns_refresh() -> u64 {
+    30
+}
+
+fn is_default_dns_refresh(s: &u64) -> bool {
+    *s == default_dns_refresh()
 }
 
 /// Most addresses and blocks a route's allow and deny lists may hold
@@ -2122,6 +2299,9 @@ impl Config {
         if let Some(t) = &self.tracing {
             validate_tracing(t)?;
         }
+        if let Some(c) = &self.cluster {
+            validate_cluster(c)?;
+        }
         if let Some(m) = &self.metrics {
             let taken = |addr: SocketAddr| {
                 [
@@ -2211,6 +2391,12 @@ impl Config {
             }
             if u.targets.is_empty() {
                 return err(format!("upstream '{}' has no targets", u.name));
+            }
+            if u.dns_refresh_secs > 86_400 {
+                return err(format!(
+                    "upstream '{}': dns_refresh_secs must be at most 86400 (a day)",
+                    u.name
+                ));
             }
             for t in &u.targets {
                 if !valid_target(t) {

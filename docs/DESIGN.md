@@ -12,7 +12,8 @@
 - **Room to grow** into AI-aware traffic control and payments-grade security
   without a rewrite.
 
-Non-goals so far: a database or clustering. Config stays one file.
+Non-goals so far: a database. Config stays one file per gateway; a fleet
+shares it through a store (see Fleets below).
 
 ## Engines
 
@@ -107,6 +108,55 @@ it. An admin change is refused (409 `config_file_changed`) if the file no
 longer matches, so hand edits are never overwritten; reloading takes them in
 and clears the refusal. A save keeps the file's permissions and writes
 through a symlink.
+
+A fleet's gateways also take changes from their site's store; see Fleets.
+
+Upstream targets given as host names are looked up again every
+`dns_refresh_secs` (default 30) by a background task, on a blocking
+thread. When an upstream's addresses change, a new runtime is built under
+the same write lock with a new balancer for that upstream only (its health
+and breaker state start over, and it is checked before going live); the
+config and the file stay as they are. A lookup that fails keeps the old
+addresses. The new runtime is dropped if the config changed meanwhile, and
+the next round looks again.
+
+### Fleets and disaster recovery
+
+`src/cluster.rs`. Each site has a store (Redis or Valkey) with three keys:
+`tag` (`epoch.version.role`), `state` (the config as TOML, with its epoch,
+version, role, writer and an HMAC-SHA256 over all of it with the fleet's
+secret) and `nodes` (a hash of heartbeats).
+
+- **A change** runs the usual apply (validate, build, check new upstreams),
+  then writes `state` with a compare-and-set on `tag` (a Lua script), then
+  saves the file and goes live. A gateway that hasn't picked up the latest
+  version yet, or loses the race, gets 409 `cluster_changed`; a store that
+  can't be reached refuses the change (503), so no gateway drifts alone.
+- **Sync**, every `sync_secs`: read `tag`; on a new one read `state`, check
+  the signature, parse and validate, and take this machine's own parts
+  (`[server]`, `[metrics]`, `[tracing]`, `[rate_limit_store]`, `[cluster]`,
+  and the listen and TLS settings of `[admin]` and `[portal]`) from the
+  running config. If the result differs it is applied like a reload and
+  saved, unless the file was edited by hand meanwhile. A config older than
+  one this gateway just wrote is dropped. Then the heartbeat is written and
+  both sites' heartbeats read for the fleet view.
+- **At start** a gateway reads its site's store on a runtime of its own and
+  starts with that config if it is good, so it never serves an old one.
+- **Standby**: before its own store, each gateway reads the peer store; a
+  newer primary config is copied, re-signed, into its own store with the
+  same compare-and-set (one gateway of the site wins, the rest see it
+  done), and then picked up as above. Changes are refused.
+- **Promote** writes the site's own store as primary with epoch
+  `max(own, peer) + 1` and the newest config either has, then, if the peer
+  store answers, rewrites it as standby with that epoch. A primary that
+  reads a peer primary with a higher epoch marks its own site standby, so
+  an old primary that comes back, or was only cut off, steps down by
+  itself.
+- **Idempotency keys** go to the site's store too: `SET NX` claims a new
+  key, and its answer (or unknown, or free) is written there afterwards,
+  so another gateway answers a retry the same way. Four connections are
+  used in turn; after a failure the store is skipped for 5 seconds and
+  each gateway uses its own keys.
 
 ### Certificates
 
