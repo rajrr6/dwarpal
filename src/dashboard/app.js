@@ -266,13 +266,18 @@ async function loadConfig() {
     cell(tr, r.name);
     if (showProjects) cell(tr, r.project || "–", r.project ? "" : "muted");
     cell(tr, r.host || "any");
-    cell(tr, r.path_prefix + (r.strip_prefix ? " (stripped)" : ""));
+    cell(tr, r.path_prefix + (r.path_exact ? " (exact)" : "") + (r.strip_prefix ? " (stripped)" : ""));
     cell(tr, r.methods.length ? r.methods.join(", ") : "any");
     cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : "") + (r.idempotency ? " · idempotency keys" + (r.idempotency.required ? " (required)" : "") : ""));
     cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : ""));
     cell(tr, limitText(r.rate_limit));
     const shaped = window.dwarpalShaping ? window.dwarpalShaping.summary(r) : "";
     cell(tr, shaped || "–", shaped ? "" : "muted");
+    if (r.kubernetes) {
+      // Made from the cluster again on every sync: change it there.
+      cell(tr, "From Kubernetes: " + r.kubernetes, "muted small");
+      return;
+    }
     const td = cell(tr, "");
     button(td, "Edit", "secondary", () => editRoute(r));
     button(td, "Delete", "danger", () => remove("routes", r.name));
@@ -289,7 +294,7 @@ async function loadConfig() {
   if (!$("#route-form")._orig) psel.value = state.project && state.project !== NO_PROJECT ? state.project : "";
   const sel = el($("#route-form"), "upstream");
   sel.replaceChildren();
-  for (const u of c.upstreams) {
+  for (const u of c.upstreams.filter((u) => !u.kubernetes)) {
     const o = document.createElement("option");
     o.value = u.name;
     o.textContent = u.name;
@@ -313,13 +318,18 @@ async function loadConfig() {
     cell(tr, u.name);
     const how = { least_connections: "least connections", hash: "sticky on " + (u.hash_on || "client_ip") }[u.balance] || "round robin";
     const cb = u.circuit_breaker ? " · breaker after " + u.circuit_breaker.failures + " failures" : "";
-    cell(tr, u.targets.map((t, i) => u.weights && u.weights.length ? t + " ×" + u.weights[i] : t).join(", ") + " · " + how + cb);
+    const listed = u.targets.map((t, i) => u.weights && u.weights.length ? t + " ×" + u.weights[i] : t).join(", ");
+    cell(tr, [listed, discoveryText(u.discovery), how + cb].filter(Boolean).join(" · "));
     cell(tr, u.tls ? "on (" + u.sni + ")" : "off");
     cell(tr, u.health_check_interval_secs
       ? (u.health_check_path ? "HTTP " + u.health_check_path : "TCP") + " every " + u.health_check_interval_secs + "s"
       : "off");
     cell(tr, "connect " + u.connect_timeout_ms + " ms, read " + u.read_timeout_secs + " s, " + u.retries + " retries");
     cell(tr, u.sign_secret_file ? (u.sign_body ? "headers and body" : "headers") : "off");
+    if (u.kubernetes) {
+      cell(tr, "From Kubernetes: " + u.kubernetes, "muted small");
+      return;
+    }
     const td = cell(tr, "");
     button(td, "Edit", "secondary", () => editUpstream(u));
     button(td, "Delete", "danger", () => remove("upstreams", u.name));
@@ -423,6 +433,15 @@ $("#route-form").addEventListener("submit", async (e) => {
 
 const UP_NUMBERS = ["connect_timeout_ms", "read_timeout_secs", "retries", "health_check_timeout_ms",
   "health_check_failures", "health_check_successes", "sign_body_max_bytes"];
+
+// Where an upstream finds more targets, in words.
+function discoveryText(d) {
+  if (!d) return "";
+  const every = " every " + (d.refresh_secs || 10) + "s";
+  if (d.kind === "kubernetes") return "pods of Service " + (d.namespace ? d.namespace + "/" : "") + d.service + (d.port ? ":" + d.port : "") + every;
+  if (d.kind === "consul") return "Consul service " + d.service + (d.tag ? " (tag " + d.tag + ")" : "") + every;
+  return "DNS SRV " + d.service + every;
+}
 
 function editUpstream(u) {
   const f = $("#up-form");

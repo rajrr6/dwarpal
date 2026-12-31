@@ -404,6 +404,14 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
             shared: Arc::clone(&shared),
         },
     ));
+    // Always runs, so a Gateway API class set later by a reload is served;
+    // without one it only waits.
+    server.add_service(background_service(
+        "gateway api",
+        dwarpal::gateway_api::GatewayController {
+            shared: Arc::clone(&shared),
+        },
+    ));
     if shared.cluster().is_some() {
         server.add_service(background_service(
             "cluster sync",

@@ -24,6 +24,11 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   differently (`..`, `//`, `;`, `%2F`, needless `%` escapes) is refused with
   400, so a route's key check can't be stepped around. Two routes whose
   prefixes differ only by case (`/Api` and `/api`) are refused in config.
+- **Kubernetes Gateway API and service discovery.** Dwarpal can be the
+  controller of a GatewayClass: HTTPRoutes attached to its Gateways become
+  routes, with their status written back. Upstreams can follow the ready
+  pods of a Kubernetes Service, the healthy instances of a Consul service,
+  or DNS SRV records. See [docs/KUBERNETES.md](docs/KUBERNETES.md).
 - **Request shaping per route:** CORS with preflights answered before
   sign-in, headers set, removed or renamed both ways, regex path rewrites,
   redirects (including HTTP to HTTPS), a request body size limit and
@@ -509,6 +514,31 @@ guide, with a failover runbook, is
 [docs/DISASTER-RECOVERY.md](docs/DISASTER-RECOVERY.md);
 `tests/cluster/drill.sh` runs that runbook end to end.
 
+## Kubernetes and service discovery
+
+An upstream can take its targets from a registry instead of listing them:
+
+```toml
+[[upstream]]
+name = "orders"
+targets = []
+[upstream.discovery]
+kind = "kubernetes"      # or "consul", or "dns_srv"
+service = "orders"
+namespace = "shop"
+port = "80"              # the Service port, by number or name
+```
+
+They are looked up again every `refresh_secs` (default 10); a lookup that
+fails or finds nothing keeps the last good answer. With `[kubernetes]
+gateway_class = "dwarpal"` the gateway also serves the **Gateway API**:
+HTTPRoutes attached to Gateways of that class become routes, made again
+from the cluster on every change and never written to the config file. The
+Helm chart sets it all up with `kubernetes.enabled=true` and
+`kubernetes.gatewayClass=dwarpal`. The guide, with what maps to what, is
+[docs/KUBERNETES.md](docs/KUBERNETES.md); `tests/kubernetes/gateway-api.sh`
+runs it on a kind cluster in CI.
+
 ## Developer portal
 
 A page where API users see the routes they may call, their docs, their
@@ -709,6 +739,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `peer_store`, `role` | the other site's store, and `"primary"` (default) or `"standby"`, which counts only while the site's store is empty |
 | | `node`, `admin_url`, `sync_secs` | this gateway's name (default: host name), its dashboard's address for the fleet view, and seconds between syncs, 1 to 60 (default `2`) |
 | | `password_env`, `peer_password_env`, `key_prefix` | the stores' passwords, sent with AUTH (optional), and the start of every key written (default `dwarpal:cluster:`) |
+| `[kubernetes]` | `gateway_class`, `controller_name`, `sync_secs` | serve the Gateway API for this GatewayClass (empty: off), whose `controllerName` must be `controller_name` (default `dwarpal.dev/gateway-controller`), reading the cluster every `sync_secs`, 1 to 300 (default `5`). See [docs/KUBERNETES.md](docs/KUBERNETES.md) |
+| | `api_url`, `token_file`, `ca_file`, `namespace`, `write_status` | where the API is and how to sign in (default: the pod's service account), the namespace discovery looks in when an upstream names none (default: the pod's own), and whether to write `status` on Gateway API objects (default `true`) |
 | `[alerts]` | `check_interval_secs` | seconds between checks of the alert rules, 5 to 300 (default `15`) |
 | `[alerts.email]` | `smtp_host`, `smtp_port`, `security` | the SMTP server, its port (default `587`), and `"starttls"` (default), `"tls"` (usually port 465) or `"none"` (loopback only) |
 | | `username`, `password_env` | sign in with this name and the password in this environment variable (optional) |
@@ -732,12 +764,17 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | seconds between health checks, `0` turns them off (default `5`); a check opens a TCP connection unless `health_check_path` is set |
 | | `dns_refresh_secs` | seconds between new lookups of target host names, so a backend that moves address is followed (default `30`, `0` looks up only when the upstream changes); IP targets are never looked up |
+| `[upstream.discovery]` | `kind`, `service` | more targets from a registry, with `targets` allowed empty: `"kubernetes"` (the ready endpoints of a Service), `"consul"` (instances passing their checks) or `"dns_srv"` (SRV records, lowest priority, by weight); `service` is the Service, the Consul service or the SRV name |
+| | `namespace`, `port` | `kubernetes`: the Service's namespace (default `[kubernetes] namespace`), and its port by number or name (default: its only port) |
+| | `address`, `tag`, `datacenter`, `token_env` | `consul`: the agent (default `http://127.0.0.1:8500`), a tag the instances must have, the datacenter, and the environment variable holding an ACL token |
+| | `refresh_secs` | seconds between lookups, 1 to 3600 (default `10`); a failed or empty lookup keeps the last good answer |
 | | `health_check_path`, `health_check_host` | make the check an HTTP GET to this path (over TLS with `tls`), passing on any 2xx or 3xx; the Host header defaults to `sni` or the first target's host |
 | | `health_check_timeout_ms`, `health_check_failures`, `health_check_successes` | longest wait for one check (default `1000`), and checks in a row that must fail to take a target out and pass to put it back (default `1` each, at most `10`) |
 | | `connect_timeout_ms`, `read_timeout_secs` | longest wait to connect to a target (default `5000`), and for the response head and between reads of the body (default `60`); a timeout answers `504` |
 | | `retries` | other targets to try when one fails (default `1`, at most `5`): always when a target can't be connected to, and for GET, HEAD and OPTIONS with no body when a target fails before answering |
 | `[[route]]` | `name`, `path_prefix`, `upstream` | what to match and where it goes |
 | | `host`, `methods` | optional extra match rules |
+| | `path_exact` | match the path exactly instead of as a prefix (default `false`) |
 | | `strip_prefix` | remove `path_prefix` before forwarding |
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |

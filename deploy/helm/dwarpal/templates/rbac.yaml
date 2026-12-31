@@ -1,0 +1,47 @@
+{{- if .Values.kubernetes.enabled }}
+{{- $wide := or .Values.kubernetes.clusterWide .Values.kubernetes.gatewayClass }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ if $wide }}ClusterRole{{ else }}Role{{ end }}
+metadata:
+  name: {{ include "dwarpal.fullname" . }}
+  {{- if not $wide }}
+  namespace: {{ .Release.Namespace }}
+  {{- end }}
+  labels:
+    {{- include "dwarpal.labels" . | nindent 4 }}
+rules:
+  # Upstreams that follow a Service's ready pods.
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list]
+  {{- if .Values.kubernetes.gatewayClass }}
+  # The Gateway API: read the objects, write their status.
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses, gateways, httproutes, referencegrants]
+    verbs: [get, list]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses/status, gateways/status, httproutes/status]
+    verbs: [patch, update]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ if $wide }}ClusterRoleBinding{{ else }}RoleBinding{{ end }}
+metadata:
+  name: {{ include "dwarpal.fullname" . }}
+  {{- if not $wide }}
+  namespace: {{ .Release.Namespace }}
+  {{- end }}
+  labels:
+    {{- include "dwarpal.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: {{ if $wide }}ClusterRole{{ else }}Role{{ end }}
+  name: {{ include "dwarpal.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "dwarpal.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

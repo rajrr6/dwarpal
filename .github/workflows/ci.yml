@@ -82,6 +82,35 @@ jobs:
           kubectl describe pods
           kubectl logs -l app.kubernetes.io/name=dwarpal --all-containers --tail=100
 
+  gateway-api:
+    name: Gateway API and service discovery on a kind cluster
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Render with the Gateway API on
+        run: |
+          helm lint --strict deploy/helm/dwarpal --set kubernetes.enabled=true --set kubernetes.gatewayClass=dwarpal
+          helm template t deploy/helm/dwarpal --set kubernetes.enabled=true --set kubernetes.gatewayClass=dwarpal > out.yaml
+          grep -q "kind: GatewayClass" out.yaml
+          grep -q "kind: ClusterRole" out.yaml
+          grep -q 'gateway_class = "dwarpal"' out.yaml
+          helm template t deploy/helm/dwarpal --set kubernetes.enabled=true --set kubernetes.clusterWide=false > role.yaml
+          grep -q "kind: Role" role.yaml
+          ! grep -q "GatewayClass" role.yaml
+      - run: docker build -t ghcr.io/rajrr6/dwarpal:ci .
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: dwarpal
+      - run: kind load docker-image ghcr.io/rajrr6/dwarpal:ci --name dwarpal
+      - run: tests/kubernetes/gateway-api.sh
+      - name: Logs
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          kubectl get gateway,httproute -A -o yaml
+          kubectl logs -l app.kubernetes.io/name=dwarpal --all-containers --tail=200
+
   acme:
     name: automatic certificates (Pebble, ${{ matrix.challenge }}, ${{ matrix.engine }} engine)
     runs-on: ubuntu-latest

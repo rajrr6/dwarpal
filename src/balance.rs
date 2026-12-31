@@ -168,7 +168,7 @@ impl Drop for InFlight {
 }
 
 /// Looks up an upstream's targets: each address once, with its weight, in
-/// the order given. Name lookups block, so call this off the async threads.
+/// the order given, then those its `discovery` finds. Name lookups block, so call this off the async threads.
 pub fn resolve(u: &UpstreamConfig) -> std::io::Result<Vec<(SocketAddr, u32)>> {
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
@@ -188,6 +188,13 @@ pub fn resolve(u: &UpstreamConfig) -> std::io::Result<Vec<(SocketAddr, u32)>> {
             }
         }
     }
+    if let Some(d) = &u.discovery {
+        for (addr, weight) in crate::discovery::lookup(&u.name, d) {
+            if seen.insert(addr) {
+                targets.push((addr, weight));
+            }
+        }
+    }
     if targets.len() > usize::from(u16::MAX) {
         return Err(std::io::Error::other(format!(
             "upstream '{}' resolves to too many targets",
@@ -200,13 +207,14 @@ pub fn resolve(u: &UpstreamConfig) -> std::io::Result<Vec<(SocketAddr, u32)>> {
 /// Whether any of an upstream's targets is a host name rather than an IP
 /// address, so that looking it up again could give another answer.
 pub fn has_names(u: &UpstreamConfig) -> bool {
-    u.targets.iter().any(|t| {
-        let host = t.rsplit_once(':').map_or(t.as_str(), |(h, _)| h);
-        host.trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_err()
-    })
+    u.discovery.is_some()
+        || u.targets.iter().any(|t| {
+            let host = t.rsplit_once(':').map_or(t.as_str(), |(h, _)| h);
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_err()
+        })
 }
 
 /// An upstream's targets and how one is picked.

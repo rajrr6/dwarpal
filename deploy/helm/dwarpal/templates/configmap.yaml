@@ -7,3 +7,10 @@ metadata:
 data:
   gateway.toml: |
     {{- .Values.config | nindent 4 }}
+    {{- if and .Values.kubernetes.enabled .Values.kubernetes.gatewayClass (not (contains "[kubernetes]" .Values.config)) }}
+    [kubernetes]
+    gateway_class = {{ .Values.kubernetes.gatewayClass | quote }}
+    {{- if ne .Values.kubernetes.controllerName "dwarpal.dev/gateway-controller" }}
+    controller_name = {{ .Values.kubernetes.controllerName | quote }}
+    {{- end }}
+    {{- end }}

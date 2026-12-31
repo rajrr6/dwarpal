@@ -69,7 +69,177 @@ pub struct Config {
     /// this section is missing. See [`crate::cluster`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<ClusterConfig>,
+    /// Access to the Kubernetes API, for upstreams found from Kubernetes
+    /// services and for routes from Gateway API objects. See
+    /// [`crate::kube`] and [`crate::gateway_api`]. Belongs to this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<KubernetesConfig>,
 }
+
+/// `[kubernetes]`: where the Kubernetes API is and what to take from it.
+/// Inside a pod every field can be left out: the API address, token,
+/// certificate authority and namespace come from the pod's service
+/// account.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesConfig {
+    /// The API server, such as `https://10.0.0.1:443`. Empty: from
+    /// `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_url: String,
+    /// A file holding the bearer token. It is read again on each call, so
+    /// a rotated service account token is picked up.
+    #[serde(
+        default = "default_kube_token",
+        skip_serializing_if = "is_default_kube_token"
+    )]
+    pub token_file: String,
+    /// The API server's certificate authority, PEM. Empty or missing file:
+    /// the system's trusted certificates.
+    #[serde(
+        default = "default_kube_ca",
+        skip_serializing_if = "is_default_kube_ca"
+    )]
+    pub ca_file: String,
+    /// The namespace upstreams look in when they name none. Empty: the
+    /// pod's own namespace, else `default`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
+    /// Serve the Gateway API: take routes from HTTPRoutes attached to
+    /// Gateways of this GatewayClass. Empty: off.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gateway_class: String,
+    /// The `controllerName` a GatewayClass must give to be served.
+    #[serde(
+        default = "default_controller_name",
+        skip_serializing_if = "is_default_controller_name"
+    )]
+    pub controller_name: String,
+    /// Seconds between reads of Gateway API objects, 1 to 300.
+    #[serde(
+        default = "default_kube_sync",
+        skip_serializing_if = "is_default_kube_sync"
+    )]
+    pub sync_secs: u64,
+    /// Write `status` on GatewayClasses, Gateways and HTTPRoutes, so
+    /// `kubectl` shows whether each was accepted and why not.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub write_status: bool,
+}
+
+pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+fn default_kube_token() -> String {
+    format!("{SERVICE_ACCOUNT_DIR}/token")
+}
+fn is_default_kube_token(s: &str) -> bool {
+    s == default_kube_token()
+}
+fn default_kube_ca() -> String {
+    format!("{SERVICE_ACCOUNT_DIR}/ca.crt")
+}
+fn is_default_kube_ca(s: &str) -> bool {
+    s == default_kube_ca()
+}
+fn default_controller_name() -> String {
+    "dwarpal.dev/gateway-controller".to_string()
+}
+fn is_default_controller_name(s: &str) -> bool {
+    s == default_controller_name()
+}
+fn default_kube_sync() -> u64 {
+    5
+}
+fn is_default_kube_sync(s: &u64) -> bool {
+    *s == default_kube_sync()
+}
+fn is_yes(b: &bool) -> bool {
+    *b
+}
+
+impl Default for KubernetesConfig {
+    fn default() -> Self {
+        KubernetesConfig {
+            api_url: String::new(),
+            token_file: default_kube_token(),
+            ca_file: default_kube_ca(),
+            namespace: String::new(),
+            gateway_class: String::new(),
+            controller_name: default_controller_name(),
+            sync_secs: default_kube_sync(),
+            write_status: true,
+        }
+    }
+}
+
+/// Where an upstream finds more targets, on top of `targets`, looked up
+/// again every `refresh_secs`. A lookup that fails, or finds nothing,
+/// keeps the targets the last good one found.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    pub kind: DiscoveryKind,
+    /// `kubernetes`: the Service's name. `consul`: the service's name.
+    /// `dns_srv`: the SRV name, such as `_http._tcp.api.example.com`.
+    pub service: String,
+    /// `kubernetes`: the Service's namespace. Empty: `[kubernetes]
+    /// namespace`, else the pod's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
+    /// `kubernetes`: the Service port, by name or number. Empty: the
+    /// Service's only port.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub port: String,
+    /// `consul`: the agent's address. Default `http://127.0.0.1:8500`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+    /// `consul`: only instances with this tag.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag: String,
+    /// `consul`: the datacenter. Empty: the agent's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub datacenter: String,
+    /// `consul`: the environment variable holding an ACL token.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token_env: String,
+    /// Seconds between lookups, 1 to 3600.
+    #[serde(
+        default = "default_discovery_refresh",
+        skip_serializing_if = "is_default_discovery_refresh"
+    )]
+    pub refresh_secs: u64,
+}
+
+fn default_discovery_refresh() -> u64 {
+    10
+}
+fn is_default_discovery_refresh(s: &u64) -> bool {
+    *s == default_discovery_refresh()
+}
+
+/// Where [`DiscoveryConfig`] looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryKind {
+    /// The ready endpoints of a Kubernetes Service, from its
+    /// EndpointSlices.
+    Kubernetes,
+    /// The instances of a Consul service that pass their health checks.
+    Consul,
+    /// DNS SRV records: each target's host, port and weight, lowest
+    /// priority only.
+    DnsSrv,
+}
+
+/// Names of routes and upstreams made from Kubernetes objects start with
+/// this; others may not.
+pub const KUBERNETES_PREFIX: &str = "k8s.";
+
+/// Which Kubernetes object a route or upstream was made from, such as
+/// `HTTPRoute shop/orders`. Such routes and upstreams belong to this
+/// gateway alone: they are never written to the config file or shared with
+/// a fleet, and are made again from the cluster after each change there.
+pub type KubernetesSource = Option<String>;
 
 /// Which part a site plays when its store is first set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -202,6 +372,25 @@ impl Config {
         self.tracing = local.tracing.clone();
         self.rate_limit_store = local.rate_limit_store.clone();
         self.cluster = local.cluster.clone();
+        self.kubernetes = local.kubernetes.clone();
+        // Routes and upstreams made from Kubernetes come from this
+        // gateway's own cluster, never the fleet's file.
+        self.routes.retain(|r| r.kubernetes.is_none());
+        self.upstreams.retain(|u| u.kubernetes.is_none());
+        self.upstreams.extend(
+            local
+                .upstreams
+                .iter()
+                .filter(|u| u.kubernetes.is_some())
+                .cloned(),
+        );
+        self.routes.extend(
+            local
+                .routes
+                .iter()
+                .filter(|r| r.kubernetes.is_some())
+                .cloned(),
+        );
         self.admin = match (self.admin.take(), &local.admin) {
             (_, None) => None,
             (None, Some(l)) => Some(l.clone()),
@@ -1205,6 +1394,14 @@ pub struct UpstreamConfig {
         skip_serializing_if = "is_default_dns_refresh"
     )]
     pub dns_refresh_secs: u64,
+    /// More targets found by a service registry: Kubernetes, Consul or
+    /// DNS SRV records. With it, `targets` may be empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<DiscoveryConfig>,
+    /// Set on upstreams made from Kubernetes objects; see
+    /// [`KubernetesSource`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: KubernetesSource,
 }
 
 fn default_dns_refresh() -> u64 {
@@ -1402,6 +1599,9 @@ pub struct RouteConfig {
     /// Path prefix, matched on whole segments: `/users` matches `/users` and
     /// `/users/42`, but not `/usersx`.
     pub path_prefix: String,
+    /// Match the path exactly (ignoring ASCII case) instead of as a prefix.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub path_exact: bool,
     /// Optional host to match: exact (`api.example.com`) or a leading
     /// wildcard (`*.example.com`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1476,6 +1676,10 @@ pub struct RouteConfig {
     /// client's idempotency key, so a payment is never made twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency: Option<Idempotency>,
+    /// Set on routes made from Kubernetes objects; see
+    /// [`KubernetesSource`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: KubernetesSource,
 }
 
 /// Idempotency keys on a route.
@@ -2234,8 +2438,25 @@ impl Config {
     }
 
     /// TOML text for this config. Comments in the original file are not kept.
+    /// Routes and upstreams made from Kubernetes are left out: they are
+    /// made again from the cluster.
     pub fn to_toml(&self) -> Result<String, ConfigError> {
-        toml::to_string_pretty(self).map_err(|e| ConfigError(format!("cannot write config: {e}")))
+        let out = |c: &Config| {
+            toml::to_string_pretty(c).map_err(|e| ConfigError(format!("cannot write config: {e}")))
+        };
+        if !self.has_kubernetes_parts() {
+            return out(self);
+        }
+        let mut c = self.clone();
+        c.routes.retain(|r| r.kubernetes.is_none());
+        c.upstreams.retain(|u| u.kubernetes.is_none());
+        out(&c)
+    }
+
+    /// Whether any route or upstream was made from Kubernetes objects.
+    pub fn has_kubernetes_parts(&self) -> bool {
+        self.routes.iter().any(|r| r.kubernetes.is_some())
+            || self.upstreams.iter().any(|u| u.kubernetes.is_some())
     }
 
     pub fn upstream(&self, name: &str) -> Option<&UpstreamConfig> {
@@ -2244,6 +2465,22 @@ impl Config {
 
     /// Check everything that would otherwise fail at request time.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(k) = &self.kubernetes {
+            if !(1..=300).contains(&k.sync_secs) {
+                return err("kubernetes.sync_secs must be 1 to 300");
+            }
+            if !k.api_url.is_empty() {
+                crate::http_client::Url::parse(&k.api_url)
+                    .map_err(|e| ConfigError(format!("kubernetes.api_url: {e}")))?;
+            }
+            if k.gateway_class.len() > 253
+                || !k.gateway_class.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.')
+                })
+            {
+                return err("kubernetes.gateway_class is not a GatewayClass name");
+            }
+        }
         if self.server.listen.parse::<SocketAddr>().is_err() {
             return err(format!(
                 "server.listen '{}' is not ip:port",
@@ -2374,8 +2611,17 @@ impl Config {
             if !names.insert(u.name.as_str()) {
                 return err(format!("upstream '{}' is defined twice", u.name));
             }
-            if u.targets.is_empty() {
+            if u.targets.is_empty() && u.discovery.is_none() {
                 return err(format!("upstream '{}' has no targets", u.name));
+            }
+            if u.name.starts_with(KUBERNETES_PREFIX) != u.kubernetes.is_some() {
+                return err(format!(
+                    "upstream '{}': names starting with '{KUBERNETES_PREFIX}' are kept for upstreams made from Kubernetes",
+                    u.name
+                ));
+            }
+            if let Some(d) = &u.discovery {
+                validate_discovery(&u.name, d)?;
             }
             if u.dns_refresh_secs > 86_400 {
                 return err(format!(
@@ -2579,6 +2825,26 @@ impl Config {
                     "route name '{}' may use only letters, digits, - _ .",
                     r.name
                 ));
+            }
+            if r.name.starts_with(KUBERNETES_PREFIX) != r.kubernetes.is_some() {
+                return err(format!(
+                    "route '{}': names starting with '{KUBERNETES_PREFIX}' are kept for routes made from Kubernetes",
+                    r.name
+                ));
+            }
+            if r.kubernetes.is_none() {
+                // The file must stand on its own once these are left out.
+                let uses = std::iter::once(r.upstream.as_str())
+                    .chain(r.canary.as_ref().map(|c| c.upstream.as_str()))
+                    .chain(r.mirror.as_ref().map(|m| m.upstream.as_str()));
+                for name in uses {
+                    if self.upstream(name).is_some_and(|u| u.kubernetes.is_some()) {
+                        return err(format!(
+                            "route '{}' uses upstream '{name}', which was made from Kubernetes; use an upstream with kind = \"kubernetes\" discovery instead",
+                            r.name
+                        ));
+                    }
+                }
             }
             if r.allow_ips.len() + r.deny_ips.len() > MAX_IP_BLOCKS {
                 return err(format!(
@@ -3163,6 +3429,75 @@ fn check_limit(rl: &RateLimitConfig, what: &str) -> Result<(), ConfigError> {
     }
     if rl.burst == 0 {
         return err(format!("{what} burst must be at least 1"));
+    }
+    Ok(())
+}
+
+fn validate_discovery(upstream: &str, d: &DiscoveryConfig) -> Result<(), ConfigError> {
+    let what = format!("upstream '{upstream}' discovery");
+    if !(1..=3600).contains(&d.refresh_secs) {
+        return err(format!("{what}: refresh_secs must be 1 to 3600"));
+    }
+    if d.service.is_empty() || d.service.len() > 253 {
+        return err(format!("{what}: service is needed"));
+    }
+    let dns_label = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 63
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    match d.kind {
+        DiscoveryKind::Kubernetes => {
+            if !dns_label(&d.service) {
+                return err(format!(
+                    "{what}: '{}' is not a Kubernetes Service name",
+                    d.service
+                ));
+            }
+            if !d.namespace.is_empty() && !dns_label(&d.namespace) {
+                return err(format!("{what}: '{}' is not a namespace", d.namespace));
+            }
+            if !d.port.is_empty() && d.port.parse::<u16>().is_err() && !dns_label(&d.port) {
+                return err(format!("{what}: port must be a port number or name"));
+            }
+        }
+        DiscoveryKind::Consul => {
+            if !d
+                .service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return err(format!(
+                    "{what}: '{}' is not a Consul service name",
+                    d.service
+                ));
+            }
+            if !d.address.is_empty() {
+                crate::http_client::Url::parse(&d.address)
+                    .map_err(|e| ConfigError(format!("{what}: address: {e}")))?;
+            }
+            for (name, v) in [("tag", &d.tag), ("datacenter", &d.datacenter)] {
+                if v.len() > 128
+                    || !v.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                    })
+                {
+                    return err(format!(
+                        "{what}: {name} may use only letters, digits, - _ . :"
+                    ));
+                }
+            }
+        }
+        DiscoveryKind::DnsSrv => {
+            if !d
+                .service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return err(format!("{what}: '{}' is not a DNS name", d.service));
+            }
+        }
     }
     Ok(())
 }
@@ -4049,5 +4384,69 @@ listen = "127.0.0.1:8080"
             "targets = [\"127.0.0.1:3000\"]\ntls = true",
         );
         assert!(Config::from_toml(&t).unwrap_err().0.contains("sni"));
+    }
+
+    #[test]
+    fn discovery_and_kubernetes_parts() {
+        let disc = |extra: &str| {
+            Config::from_toml(&format!(
+                "[server]\nlisten = \"127.0.0.1:8080\"\n[[upstream]]\nname = \"u\"\ntargets = []\n{extra}\n[[route]]\nname = \"r\"\npath_prefix = \"/\"\nupstream = \"u\"\n"
+            ))
+        };
+        assert!(disc("").is_err(), "no targets and no discovery");
+        disc("[upstream.discovery]\nkind = \"kubernetes\"\nservice = \"orders\"\nport = \"http\"")
+            .unwrap();
+        disc("[upstream.discovery]\nkind = \"consul\"\nservice = \"orders\"\ntag = \"v2\"")
+            .unwrap();
+        disc(
+            "[upstream.discovery]\nkind = \"dns_srv\"\nservice = \"_http._tcp.orders.example.com\"",
+        )
+        .unwrap();
+        assert!(disc("[upstream.discovery]\nkind = \"kubernetes\"\nservice = \"Orders\"").is_err());
+        assert!(
+            disc("[upstream.discovery]\nkind = \"consul\"\nservice = \"a\"\naddress = \"ftp://x\"")
+                .is_err()
+        );
+        assert!(
+            disc("[upstream.discovery]\nkind = \"dns_srv\"\nservice = \"a\"\nrefresh_secs = 0")
+                .is_err()
+        );
+        assert!(disc("[upstream.discovery]\nkind = \"etcd\"\nservice = \"a\"").is_err());
+
+        // The k8s. prefix is kept for parts made from Kubernetes.
+        let text = base().replace(
+            "name = \"users\"\npath_prefix",
+            "name = \"k8s.users\"\npath_prefix",
+        );
+        assert!(Config::from_toml(&text).is_err());
+
+        let mut cfg = Config::from_toml(&base()).unwrap();
+        let mut u = cfg.upstreams[0].clone();
+        u.name = "k8s.svc".into();
+        u.kubernetes = Some("Service a/b".into());
+        cfg.upstreams.push(u);
+        let mut r = cfg.routes[0].clone();
+        r.name = "k8s.r".into();
+        r.path_prefix = "/k".into();
+        r.upstream = "k8s.svc".into();
+        r.kubernetes = Some("HTTPRoute a/b".into());
+        cfg.routes.push(r);
+        cfg.validate().unwrap();
+        let text = cfg.to_toml().unwrap();
+        assert!(!text.contains("k8s."), "made parts stay out of the file");
+        // A file route may not lean on a made upstream.
+        let mut bad = cfg.clone();
+        bad.routes[0].upstream = "k8s.svc".into();
+        assert!(bad.validate().is_err());
+        // A fleet's config keeps this gateway's made parts.
+        let fleet = Config::from_toml(&base()).unwrap().with_local_parts(&cfg);
+        assert_eq!(fleet.routes.len(), 2);
+        assert_eq!(fleet.upstreams.len(), 2);
+
+        let k = |extra: &str| Config::from_toml(&format!("{}\n[kubernetes]\n{extra}\n", base()));
+        k("gateway_class = \"dwarpal\"").unwrap();
+        assert!(k("sync_secs = 0").is_err());
+        assert!(k("gateway_class = \"Bad Name\"").is_err());
+        assert!(k("api_url = \"not a url\"").is_err());
     }
 }
