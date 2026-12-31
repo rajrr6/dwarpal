@@ -22,11 +22,11 @@
   // The permission each tab's changes need, and the least role that has it.
   const TAB_NEEDS = {
     projects: "access", routes: "routes", upstreams: "routes", keys: "access", portal: "access",
-    alerts: "routes", security: "security", policies: "security", settings: "gateway",
+    alerts: "routes", security: "security", policies: "security", settings: "gateway", gateways: "gateway",
   };
   const NEED_ROLE = { routes: "Editor", security: "Security", access: "Admin", gateway: "Owner" };
   // Controls that change something, by their label.
-  const WRITE_LABEL = /^(Edit|Delete|Revoke|Remove|Turn off|Unblock|Block|Save|Create|Add|Send a test email|Clear|Reload)/;
+  const WRITE_LABEL = /^(Edit|Delete|Revoke|Remove|Turn off|Unblock|Block|Save|Create|Add|Send a test email|Clear|Reload|Promote)/;
 
   function make(tag, text, cls) {
     const n = document.createElement(tag);

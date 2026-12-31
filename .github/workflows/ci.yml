@@ -116,3 +116,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked
       - run: tests/otel/jaeger.sh
+
+  cluster:
+    name: fleet and disaster recovery drill
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-server
+      # The drill moves a backend's name in /etc/hosts.
+      - run: sudo chmod o+w /etc/hosts
+      - run: cargo build --locked
+      - run: tests/cluster/drill.sh

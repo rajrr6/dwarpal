@@ -2800,7 +2800,9 @@ async fn body_gate<R: AsyncRead + Unpin>(
     let target = String::from_utf8_lossy(line.split(|&b| b == b' ').nth(1).unwrap_or(b"/"));
     let fp = crate::idempotency::fingerprint(method, &target, &body);
     let scope = idem_scope(&route.name, log, &c.client_ip);
-    idem_begin(shared, &scope, key, fp, i).map(|r| (permit, r))
+    idem_begin(shared, &scope, key, fp, i)
+        .await
+        .map(|r| (permit, r))
 }
 
 /// An idempotent request whose exchange failed: a key whose request never
@@ -2827,7 +2829,7 @@ fn idem_scope(route: &str, log: &ReqLog, client_ip: &str) -> String {
 
 /// Looks a key up: a recorder for a first request, or the answer for one
 /// seen before.
-fn idem_begin(
+async fn idem_begin(
     shared: &Shared,
     scope: &str,
     key: &str,
@@ -2843,7 +2845,7 @@ fn idem_begin(
         extra: Vec::new(),
         reuse: false,
     };
-    match shared.idempotency.begin(scope, key, fp, ttl) {
+    match shared.idempotency.begin_fleet(scope, key, fp, ttl).await {
         Begin::Go(t) => Ok(Some(crate::idempotency::Recorder::new(t, i.max_body_bytes))),
         Begin::Replay(a) => {
             let mut headers = a.headers.clone();

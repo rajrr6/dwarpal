@@ -349,7 +349,12 @@ impl Gateway {
             ),
         };
         let ttl = std::time::Duration::from_secs(i.ttl_secs);
-        let (status, error, message) = match self.shared.idempotency.begin(&scope, key, fp, ttl) {
+        let (status, error, message) = match self
+            .shared
+            .idempotency
+            .begin_fleet(&scope, key, fp, ttl)
+            .await
+        {
             Begin::Go(t) => {
                 ctx.idem = Some(crate::idempotency::Recorder::new(t, i.max_body_bytes));
                 return Ok(false);
