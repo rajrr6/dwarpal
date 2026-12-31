@@ -68,6 +68,13 @@ pub struct Ctx {
     llm_permit: Option<crate::llm::BodyPermit>,
     /// What the request plugins changed, applied to the upstream request.
     plugin: Option<crate::plugins::RequestAction>,
+    /// The request's `origin`, when the route's CORS settings need it, and
+    /// the CORS headers the gateway's own answers carry.
+    origin: Option<String>,
+    cors: Vec<(String, String)>,
+    /// Request body bytes seen so far, against the route's
+    /// `max_body_bytes`.
+    body_seen: u64,
     /// Targets that failed for this request, and how many more the
     /// upstream lets it try (set when the first target is picked).
     tried: Vec<SocketAddr>,
@@ -193,6 +200,9 @@ impl Gateway {
         h.insert_header("x-request-id", ctx.request_id.as_str())?;
         for (k, v) in extra {
             h.insert_header(*k, v.as_str())?;
+        }
+        for (k, v) in &ctx.cors {
+            h.insert_header(k.clone(), v.as_str())?;
         }
         session.write_response_header(Box::new(h), false).await?;
         session.write_response_body(Some(body), true).await?;
@@ -353,6 +363,9 @@ impl ProxyHttp for Gateway {
             signed_body_len: None,
             llm_permit: None,
             plugin: None,
+            origin: None,
+            cors: Vec::new(),
+            body_seen: 0,
             tried: Vec::new(),
             retries_left: None,
         }
@@ -425,8 +438,23 @@ impl ProxyHttp for Gateway {
             return Ok(true);
         }
 
+        let preflight_method = req
+            .headers
+            .get("access-control-request-method")
+            .and_then(|v| v.to_str().ok())
+            .filter(|_| req.method == http::Method::OPTIONS);
         let index = match found {
             RouteMatch::Found(i) => i,
+            // A CORS preflight asks about another method: it belongs to the
+            // route that method would reach.
+            RouteMatch::MethodNotAllowed
+                if let Some(m) = preflight_method
+                    && let RouteMatch::Found(i) =
+                        rt.router.find(request_host(req), m.trim(), path)
+                    && rt.shapes[i].as_ref().is_some_and(|s| s.has_cors()) =>
+            {
+                i
+            }
             RouteMatch::MethodNotAllowed => {
                 return self
                     .respond_json(
@@ -498,6 +526,63 @@ impl ProxyHttp for Gateway {
                         "too many requests",
                         &d.refusal_headers(),
                     )
+                    .await;
+            }
+        }
+
+        // Request shaping that needs no sign-in: redirects, CORS preflights
+        // and the body size limit.
+        if let Some(s) = rt.shapes[index].as_ref() {
+            let req = session.req_header();
+            let header = |n: &str| req.headers.get(n).and_then(|v| v.to_str().ok());
+            let origin = header("origin").filter(|_| s.has_cors());
+            let https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
+            let early = s.early(&crate::shaping::Incoming {
+                method: req.method.as_str(),
+                path: req.uri.path(),
+                query: req.uri.query(),
+                host: request_host(req),
+                https,
+                origin,
+                preflight_method: header("access-control-request-method"),
+                preflight_headers: header("access-control-request-headers"),
+            });
+            let cors = origin.map(|o| s.cors_headers(o)).unwrap_or_default();
+            ctx.origin = origin.map(str::to_string);
+            let too_large = s.max_body().filter(|max| {
+                header("content-length")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .is_some_and(|n| n > *max)
+            });
+            if let Some(a) = early {
+                ctx.outcome = if a.status == 204 || a.status == 403 {
+                    "cors_preflight"
+                } else {
+                    "redirect"
+                };
+                let mut h = ResponseHeader::build(a.status, Some(a.headers.len() + 2))?;
+                for (k, v) in &a.headers {
+                    h.append_header(k.clone(), v.as_str())?;
+                }
+                h.insert_header("content-length", a.body.len().to_string())?;
+                h.insert_header("x-request-id", ctx.request_id.as_str())?;
+                let end = a.body.is_empty();
+                session.write_response_header(Box::new(h), end).await?;
+                if !end {
+                    session
+                        .write_response_body(Some(Bytes::from(a.body)), true)
+                        .await?;
+                }
+                return Ok(true);
+            }
+            // From here on, the gateway's own answers to an allowed origin
+            // carry CORS headers, so the browser's script can read them.
+            ctx.cors = cors;
+            if let Some(max) = too_large {
+                session.set_keepalive(None);
+                let message = format!("the request body is larger than {max} bytes");
+                return self
+                    .respond_json(session, ctx, 413, "body_too_large", &message, &[])
                     .await;
             }
         }
@@ -709,6 +794,25 @@ impl ProxyHttp for Gateway {
             }
             ctx.plugin = Some(action);
         }
+        if let Some(s) = rt.shapes[index].as_ref().filter(|s| s.has_request_rules()) {
+            let req = session.req_header();
+            let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
+            let headers = req
+                .headers
+                .iter()
+                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .collect::<Vec<_>>();
+            let a = s.request(
+                &headers,
+                &crate::shaping::Vars {
+                    consumer: ctx.consumer.as_deref(),
+                    client_ip: &ip,
+                    request_id: &ctx.request_id,
+                    route: &route.name,
+                },
+            );
+            ctx.plugin = Some(crate::shaping::merge_request(a, ctx.plugin.take()));
+        }
         if let Some(llm) = &rt.llm
             && llm.applies_to(&route.name)
         {
@@ -812,6 +916,21 @@ impl ProxyHttp for Gateway {
         end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        if let Some(b) = body.as_ref()
+            && let Some(max) = ctx
+                .route
+                .and_then(|i| ctx.rt.shapes[i].as_ref())
+                .and_then(|s| s.max_body())
+        {
+            ctx.body_seen += b.len() as u64;
+            if ctx.body_seen > max {
+                ctx.outcome = "body_too_large";
+                return Err(Error::explain(
+                    HTTPStatus(413),
+                    "the request body is larger than the route allows",
+                ));
+            }
+        }
         if let Some(new) = &ctx.llm_body {
             *body = end_of_stream.then(|| new.clone());
         }
@@ -848,6 +967,19 @@ impl ProxyHttp for Gateway {
             let uri = new
                 .parse()
                 .map_err(|_| Error::explain(InternalError, "rewritten path is not a valid URI"))?;
+            upstream_request.set_uri(uri);
+        }
+        if let Some(s) = ctx.route.and_then(|i| ctx.rt.shapes[i].as_ref())
+            && let Some(new) = s.rewrite(upstream_request.uri.path())
+        {
+            let new = new.map_err(|m| Error::explain(HTTPStatus(400), m))?;
+            let pq = match upstream_request.uri.query() {
+                Some(q) => format!("{new}?{q}"),
+                None => new,
+            };
+            let uri = pq.parse().map_err(|_| {
+                Error::explain(HTTPStatus(400), "rewritten path is not a valid URI")
+            })?;
             upstream_request.set_uri(uri);
         }
         // Never pass the client's key on, and never trust a client-sent
@@ -1009,6 +1141,7 @@ impl ProxyHttp for Gateway {
             upstream_response.set_version(pingora::http::Version::HTTP_11);
         }
         let rt = Arc::clone(&ctx.rt);
+        let mut action = None;
         if let Some(route) = ctx.route.map(|i| &rt.cfg.routes[i])
             && rt.plugins.applies_to(&route.name)
         {
@@ -1029,6 +1162,22 @@ impl ProxyHttp for Gateway {
                 ctx.outcome = "plugin_failed";
                 return Err(Error::explain(HTTPStatus(500), "a gateway plugin failed"));
             }
+            action = Some(a);
+        }
+        if let Some(s) = ctx
+            .route
+            .and_then(|i| rt.shapes[i].as_ref())
+            .filter(|s| s.has_response_rules())
+        {
+            let headers = upstream_response
+                .headers
+                .iter()
+                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .collect::<Vec<_>>();
+            let a = s.response(ctx.origin.as_deref(), &headers);
+            action = Some(crate::shaping::merge_response(a, action));
+        }
+        if let Some(a) = action {
             for n in &a.remove_headers {
                 upstream_response.remove_header(n.as_str());
             }
@@ -1096,6 +1245,10 @@ impl ProxyHttp for Gateway {
                 503 if ctx.outcome == "no_healthy_upstream" => {
                     ("no_healthy_upstream", "no healthy upstream target")
                 }
+                413 => (
+                    "body_too_large",
+                    "the request body is larger than the route allows",
+                ),
                 500 if ctx.outcome == "plugin_failed" => {
                     ("plugin_failed", "a gateway plugin failed")
                 }

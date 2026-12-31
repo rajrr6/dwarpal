@@ -3592,3 +3592,206 @@ email_every_secs = 10
     let v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
     assert!(v.contains("\"enabled\":false"), "{v}");
 }
+
+const SHAPED: &str = r#"
+[[route]]
+name = "shaped"
+path_prefix = "/shaped"
+upstream = "echo"
+strip_prefix = true
+max_body_bytes = 10
+
+[route.cors]
+allow_origins = ["https://app.example.com"]
+expose_headers = ["x-total"]
+
+[route.rewrite]
+from = "^/items/(\\d+)$"
+to = "/v2/items/$1"
+
+[route.request_headers]
+set = { "x-env" = "prod", "x-route" = "$route" }
+remove = ["cookie"]
+rename = { "x-old" = "x-new" }
+
+[route.response_headers]
+set = { "x-frame-options" = "DENY" }
+remove = ["content-type"]
+
+[[route]]
+name = "moved"
+path_prefix = "/moved"
+upstream = "echo"
+
+[route.redirect]
+to = "https://new.example.com$rest"
+status = 301
+
+[[route]]
+name = "secure"
+path_prefix = "/secure"
+upstream = "echo"
+https_only = true
+
+[[route]]
+name = "cors-keyed"
+path_prefix = "/keyed"
+upstream = "echo"
+methods = ["GET"]
+auth = "api_key"
+
+[route.cors]
+allow_origins = ["https://*.example.com"]
+allow_credentials = true
+"#;
+
+#[test]
+fn core_shapes_requests() {
+    shapes_requests("core");
+}
+
+#[test]
+fn pingora_shapes_requests() {
+    shapes_requests("pingora");
+}
+
+fn shapes_requests(engine: &str) {
+    let backend = start_echo_backend();
+    let gw = start_gateway_with(engine, backend, free_port(), SHAPED);
+    let origin = ("Origin", "https://app.example.com");
+
+    // Path rewrite after strip_prefix, header rules both ways, CORS.
+    let r = request(
+        gw.port,
+        "GET",
+        "/shaped/items/42?q=1",
+        &[origin, ("Cookie", "a=b"), ("X-Old", "1")],
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let sent = r.body.to_ascii_lowercase();
+    assert!(sent.starts_with("get /v2/items/42?q=1 http/1.1"), "{sent}");
+    assert!(sent.contains("x-env: prod"), "{sent}");
+    assert!(sent.contains("x-route: shaped"), "{sent}");
+    assert!(sent.contains("x-new: 1"), "{sent}");
+    assert!(!sent.contains("cookie:"), "{sent}");
+    assert!(!sent.contains("x-old:"), "{sent}");
+    assert_eq!(
+        r.header("access-control-allow-origin"),
+        Some("https://app.example.com")
+    );
+    assert_eq!(r.header("access-control-expose-headers"), Some("x-total"));
+    assert_eq!(r.header("vary"), Some("origin"));
+    assert_eq!(r.header("x-frame-options"), Some("DENY"));
+    assert_eq!(r.header("content-type"), None);
+    // A path the rewrite doesn't match goes as it is; another origin gets
+    // no CORS headers.
+    let r = request(
+        gw.port,
+        "GET",
+        "/shaped/other",
+        &[("Origin", "https://evil.test")],
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert!(r.body.starts_with("GET /other HTTP/1.1"), "{}", r.body);
+    assert_eq!(r.header("access-control-allow-origin"), None);
+
+    // Body size limit.
+    let r = request_with_body(gw.port, "POST", "/shaped/x", &[], "01234567890").unwrap();
+    assert_eq!(r.status, 413, "{}", r.body);
+    let r = request_with_body(gw.port, "POST", "/shaped/x", &[], "0123456789").unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // A preflight is answered before sign-in, for the method it asks about.
+    let r = request(
+        gw.port,
+        "OPTIONS",
+        "/keyed/x",
+        &[
+            ("Origin", "https://shop.example.com"),
+            ("Access-Control-Request-Method", "GET"),
+            ("Access-Control-Request-Headers", "x-api-key"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(r.status, 204, "{}", r.body);
+    assert_eq!(
+        r.header("access-control-allow-origin"),
+        Some("https://shop.example.com")
+    );
+    assert_eq!(r.header("access-control-allow-credentials"), Some("true"));
+    assert_eq!(r.header("access-control-allow-headers"), Some("x-api-key"));
+    assert_eq!(
+        r.header("access-control-allow-methods"),
+        Some("GET, OPTIONS")
+    );
+    let r = request(
+        gw.port,
+        "OPTIONS",
+        "/keyed/x",
+        &[
+            ("Origin", "https://example.net"),
+            ("Access-Control-Request-Method", "GET"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(r.status, 403);
+    // The gateway's own refusal still lets the browser read it.
+    let r = request(
+        gw.port,
+        "GET",
+        "/keyed/x",
+        &[("Origin", "https://shop.example.com")],
+    )
+    .unwrap();
+    assert_eq!(r.status, 401);
+    assert_eq!(
+        r.header("access-control-allow-origin"),
+        Some("https://shop.example.com")
+    );
+    let r = request(
+        gw.port,
+        "GET",
+        "/keyed/x",
+        &[("Origin", "https://shop.example.com"), ("x-api-key", KEY)],
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.header("access-control-allow-origin"),
+        Some("https://shop.example.com")
+    );
+
+    // Redirects.
+    let r = request(gw.port, "GET", "/moved/a/b?x=1", &[]).unwrap();
+    assert_eq!(r.status, 301);
+    assert_eq!(
+        r.header("location"),
+        Some("https://new.example.com/a/b?x=1")
+    );
+    let r = request(gw.port, "POST", "/secure/pay", &[]).unwrap();
+    assert_eq!(r.status, 308);
+    assert_eq!(r.header("location"), Some("https://localhost/secure/pay"));
+}
+
+#[test]
+fn core_limits_chunked_bodies() {
+    let backend = start_echo_backend();
+    let gw = start_gateway_with("core", backend, free_port(), SHAPED);
+    let big = raw(
+        gw.port,
+        b"POST /shaped/x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\n012345\r\n6\r\n678901\r\n0\r\n\r\n",
+    );
+    assert!(big.starts_with("HTTP/1.1 413"), "{big}");
+    let small = raw(
+        gw.port,
+        b"POST /shaped/x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\n0123\r\n0\r\n\r\n",
+    );
+    assert!(small.starts_with("HTTP/1.1 200"), "{small}");
+    // It went upstream with a length, read whole.
+    assert!(
+        small.to_ascii_lowercase().contains("content-length: 4"),
+        "{small}"
+    );
+}

@@ -51,6 +51,9 @@ pub struct Runtime {
     /// Each route's client address lists, by route index; `None` for a
     /// route without lists.
     pub ip_rules: Vec<Option<crate::iplist::IpRules>>,
+    /// Each route's request shaping, by route index; `None` for a route
+    /// without any.
+    pub shapes: Vec<Option<crate::shaping::Shape>>,
     /// Clients that attack detection never reports.
     pub attack_ignore: Vec<crate::iplist::Block>,
     /// `server.trusted_proxies`, parsed. Empty: the peer is the client.
@@ -134,6 +137,12 @@ impl Runtime {
             .map(|r| crate::iplist::IpRules::new(&r.allow_ips, &r.deny_ips))
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
+        let shapes = cfg
+            .routes
+            .iter()
+            .map(crate::shaping::Shape::build)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)?;
         let attack_ignore = cfg
             .alerts
             .as_ref()
@@ -155,6 +164,7 @@ impl Runtime {
             .map_err(std::io::Error::other)?;
         let rt = Runtime {
             ip_rules,
+            shapes,
             attack_ignore,
             trusted_proxies,
             llm,

@@ -260,6 +260,13 @@ mod tests {
             allow_ips: Vec::new(),
             deny_ips: Vec::new(),
             project: String::new(),
+            cors: None,
+            request_headers: None,
+            response_headers: None,
+            rewrite: None,
+            redirect: None,
+            https_only: false,
+            max_body_bytes: None,
         }
     }
 

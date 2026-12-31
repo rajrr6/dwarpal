@@ -1077,6 +1077,27 @@ pub struct RouteConfig {
     /// filters by. Empty means no project.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
+    /// Request shaping (see `shaping`): browser cross-origin access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<crate::shaping::CorsConfig>,
+    /// Headers to set, remove or rename on the way to the upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_headers: Option<crate::shaping::HeaderRules>,
+    /// Headers to set, remove or rename on the way back to the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<crate::shaping::HeaderRules>,
+    /// A regex rewrite of the path sent upstream, after `strip_prefix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<crate::shaping::RewriteConfig>,
+    /// Answer every request with a redirect instead of forwarding it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<crate::shaping::RedirectConfig>,
+    /// Redirect plain HTTP requests to HTTPS (308, which keeps the method).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub https_only: bool,
+    /// The largest request body this route takes; past it, 413.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -1904,6 +1925,11 @@ impl Config {
             }
             if let Some(rl) = &r.rate_limit {
                 check_limit(rl, &format!("route '{}'", r.name))?;
+            }
+            if let Err(e) =
+                crate::shaping::check(r, &self.server.api_key_header, &self.server.consumer_header)
+            {
+                return err(format!("route '{}': {e}", r.name));
             }
             if let Some(rl) = &r.ip_rate_limit {
                 check_limit(rl, &format!("route '{}' ip_rate_limit", r.name))?;

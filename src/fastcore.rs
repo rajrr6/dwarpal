@@ -894,6 +894,8 @@ struct ReqLog {
     /// The host header, kept only when tracing is on.
     host: String,
     target: Option<SocketAddr>,
+    /// CORS headers for the gateway's own answers to an allowed origin.
+    cors: Vec<(String, String)>,
 }
 
 impl ReqLog {
@@ -918,6 +920,7 @@ impl ReqLog {
             trace: None,
             host: String::new(),
             target: None,
+            cors: Vec::new(),
         }
     }
 
@@ -933,6 +936,7 @@ impl ReqLog {
         self.route = None;
         self.consumer = None;
         self.consumer_auth = None;
+        self.cors.clear();
         self.status = 0;
         self.outcome = "proxied";
         self.error = None;
@@ -1073,7 +1077,11 @@ async fn respond_error<C: AsyncWrite + Unpin>(
         body.len(),
         log.request_id
     );
-    for (k, v) in extra {
+    for (k, v) in extra
+        .iter()
+        .map(|(k, v)| (*k, v))
+        .chain(log.cors.iter().map(|(k, v)| (k.as_str(), v)))
+    {
         let _ = write!(out, "{k}: {v}\r\n");
     }
     if !keepalive {
@@ -1356,8 +1364,24 @@ async fn prepare<'r>(
         });
     }
 
+    let find_header = |n: &str| {
+        head.hdrs
+            .iter()
+            .find(|h| eq_ic(slice(b, h.name), n))
+            .and_then(|h| std::str::from_utf8(slice(b, h.value)).ok())
+    };
     let route_idx = match rt.router.find(host_str, method_str, path) {
         RouteMatch::Found(i) => i,
+        // A CORS preflight asks about another method: it belongs to the
+        // route that method would reach.
+        RouteMatch::MethodNotAllowed
+            if let Some(m) = find_header("access-control-request-method")
+                .filter(|_| method_str == "OPTIONS")
+                && let RouteMatch::Found(i) = rt.router.find(host_str, m.trim(), path)
+                && rt.shapes[i].as_ref().is_some_and(|s| s.has_cors()) =>
+        {
+            i
+        }
         RouteMatch::MethodNotAllowed => {
             return Plan::Answer(Answer::Error {
                 status: 405,
@@ -1422,6 +1446,54 @@ async fn prepare<'r>(
             });
         }
     }
+
+    // Request shaping that needs no sign-in: redirects, CORS preflights
+    // and the body size limit.
+    let shape = rt.shapes[route_idx].as_ref();
+    let origin = shape
+        .filter(|s| s.has_cors())
+        .and_then(|_| find_header("origin"));
+    if let Some(s) = shape {
+        if let Some(a) = s.early(&crate::shaping::Incoming {
+            method: method_str,
+            path,
+            query: target_str.split_once('?').map(|(_, q)| q),
+            host: host_str,
+            https: c.https,
+            origin,
+            preflight_method: find_header("access-control-request-method"),
+            preflight_headers: find_header("access-control-request-headers"),
+        }) {
+            return Plan::Answer(Answer::Plugin {
+                outcome: if a.status == 204 || a.status == 403 {
+                    "cors_preflight"
+                } else {
+                    "redirect"
+                },
+                status: a.status,
+                headers: a.headers,
+                body: a.body,
+                reuse: can_reuse,
+            });
+        }
+        // From here on, the gateway's own answers to an allowed origin
+        // carry CORS headers, so the browser's script can read them.
+        if let Some(o) = origin {
+            log.cors = s.cors_headers(o);
+        }
+        if let (Some(max), Framing::Length(n)) = (s.max_body(), framing)
+            && n > max
+        {
+            return Plan::Answer(Answer::Refused {
+                status: 413,
+                error: "body_too_large",
+                message: format!("the request body is larger than {max} bytes"),
+                extra: Vec::new(),
+                reuse: false,
+            });
+        }
+    }
+    let origin = origin.map(str::to_string);
 
     // API key or token, and rate limit, as in the Pingora engine.
     let mut consumer_limit = None;
@@ -1590,6 +1662,7 @@ async fn prepare<'r>(
             .await;
         if let Some(a) = action.respond {
             return Plan::Answer(Answer::Plugin {
+                outcome: "plugin",
                 status: a.status,
                 headers: a.headers,
                 body: a.body,
@@ -1597,6 +1670,28 @@ async fn prepare<'r>(
             });
         }
         plugin = Some(action);
+    }
+    if let Some(s) = shape.filter(|s| s.has_request_rules()) {
+        let headers = head
+            .hdrs
+            .iter()
+            .filter_map(|h| {
+                Some((
+                    std::str::from_utf8(slice(b, h.name)).ok()?,
+                    std::str::from_utf8(slice(b, h.value)).ok()?,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let a = s.request(
+            &headers,
+            &crate::shaping::Vars {
+                consumer: log.consumer.as_deref(),
+                client_ip: &c.client_ip,
+                request_id: &log.request_id,
+                route: &route.name,
+            },
+        );
+        plugin = Some(crate::shaping::merge_request(a, plugin));
     }
     // A plugin's path replaces the request's, before the route's own
     // prefix is stripped; the query stays.
@@ -1609,6 +1704,37 @@ async fn prepare<'r>(
                 None => p.clone(),
             });
     let target_str = plugin_target.as_deref().unwrap_or(target_str);
+    // The path sent upstream: the prefix stripped, then any rewrite.
+    let mut upstream_target: std::borrow::Cow<'_, str> = if route.strip_prefix {
+        router::strip_path_prefix(&route.path_prefix, target_str).into()
+    } else {
+        target_str.into()
+    };
+    if let Some(s) = shape {
+        let (p, q) = match upstream_target.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (upstream_target.as_ref(), None),
+        };
+        match s.rewrite(p) {
+            None => {}
+            Some(Ok(new)) => {
+                upstream_target = match q {
+                    Some(q) => format!("{new}?{q}"),
+                    None => new,
+                }
+                .into();
+            }
+            Some(Err(message)) => {
+                return Plan::Answer(Answer::Error {
+                    status: 400,
+                    error: "bad_request",
+                    message,
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
+            }
+        }
+    }
 
     // Pick a healthy target.
     let up_cfg = rt.cfg.upstream(&route.upstream);
@@ -1647,11 +1773,7 @@ async fn prepare<'r>(
     out.extend_from_slice(method);
     out.push(b' ');
     let target_at = out.len();
-    if route.strip_prefix {
-        out.extend_from_slice(router::strip_path_prefix(&route.path_prefix, target_str).as_bytes());
-    } else {
-        out.extend_from_slice(target_str.as_bytes());
-    }
+    out.extend_from_slice(upstream_target.as_bytes());
     let target_end = out.len();
     out.extend_from_slice(if head.minor == 1 {
         b" HTTP/1.1\r\n"
@@ -1723,7 +1845,12 @@ async fn prepare<'r>(
         t.write_headers(out);
     }
     // A route whose upstream signs bodies is signed once the body is read.
-    let whole_body = !llm && upgrade_to.is_none() && up_cfg.is_some_and(|u| u.sign_body);
+    // So is a chunked body on a route with a size limit, to count it before
+    // any of it goes upstream.
+    let whole_body = !llm
+        && upgrade_to.is_none()
+        && (up_cfg.is_some_and(|u| u.sign_body)
+            || (framing == Framing::Chunked && shape.is_some_and(|s| s.max_body().is_some())));
     if let Some(secret) = rt.signers.get(&route.upstream)
         && !whole_body
     {
@@ -1766,6 +1893,8 @@ async fn prepare<'r>(
         llm,
         whole_body,
         plugins,
+        shape,
+        origin,
     })
 }
 
@@ -1850,6 +1979,33 @@ async fn plugin_response(
     (!a.fail).then_some(a)
 }
 
+/// The route's response header changes and CORS headers, with the
+/// plugins' (which win where both set one).
+fn shape_response(
+    shape: Option<&crate::shaping::Shape>,
+    origin: Option<&str>,
+    buf: &[u8],
+    hdrs: &[Hdr],
+    plugin: Option<crate::plugins::ResponseAction>,
+) -> Option<crate::plugins::ResponseAction> {
+    let Some(s) = shape.filter(|s| s.has_response_rules()) else {
+        return plugin;
+    };
+    let headers = hdrs
+        .iter()
+        .filter_map(|h| {
+            Some((
+                std::str::from_utf8(slice(buf, h.name)).ok()?,
+                std::str::from_utf8(slice(buf, h.value)).ok()?,
+            ))
+        })
+        .collect::<Vec<_>>();
+    Some(crate::shaping::merge_response(
+        s.response(origin, &headers),
+        plugin,
+    ))
+}
+
 fn plugin_failed() -> Answer {
     Answer::Error {
         status: 500,
@@ -1882,8 +2038,10 @@ enum Answer {
         extra: Vec<(&'static str, String)>,
         reuse: bool,
     },
-    /// A plugin's own answer.
+    /// A plugin's own answer, or request shaping's (a redirect, a CORS
+    /// preflight): `outcome` says which.
     Plugin {
+        outcome: &'static str,
         status: u16,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
@@ -1963,6 +2121,10 @@ struct Forward<'r> {
     whole_body: bool,
     /// Plugins run on this route's responses.
     plugins: bool,
+    /// The route's request shaping, and the request's `origin` header when
+    /// its CORS settings need it.
+    shape: Option<&'r crate::shaping::Shape>,
+    origin: Option<String>,
 }
 
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
@@ -2015,13 +2177,14 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
             reuse,
         } => respond_error(client, log, *status, error, message, extra, *reuse).await,
         Answer::Plugin {
+            outcome,
             status,
             headers,
             body,
             reuse,
         } => {
             log.status = *status;
-            log.outcome = "plugin";
+            log.outcome = outcome;
             let mut out = Vec::with_capacity(256 + body.len());
             let _ = write!(
                 out,
@@ -2031,7 +2194,7 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
                     .and_then(|c| c.canonical_reason())
                     .unwrap_or("")
             );
-            for (k, v) in headers {
+            for (k, v) in headers.iter().chain(&log.cors) {
                 if k != "x-request-id" {
                     let _ = write!(out, "{k}: {v}\r\n");
                 }
@@ -2245,7 +2408,15 @@ async fn body_gate<R: AsyncRead + Unpin>(
     rt: &Runtime,
 ) -> Result<(), Answer> {
     let route = &rt.cfg.routes[log.route.expect("a forwarded request has a route")];
-    let max = f.up.map_or(0, |u| u.sign_body_max_bytes);
+    let sign_max = f.up.filter(|u| u.sign_body).map(|u| u.sign_body_max_bytes);
+    let route_max = f
+        .shape
+        .and_then(|s| s.max_body())
+        .map(|m| usize::try_from(m).unwrap_or(usize::MAX));
+    let max = match (sign_max, route_max) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b).unwrap_or(0),
+    };
     let body = match read_whole(f.framing, src, &mut c.buf, max).await {
         Ok(Some(b)) => b,
         Ok(None) => {
@@ -2419,16 +2590,21 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
             reuse: false,
         });
     };
-    let body = match read_whole(f.framing, src, &mut c.buf, llm.max_body_bytes()).await {
+    let max = f
+        .shape
+        .and_then(|s| s.max_body())
+        .map_or(llm.max_body_bytes(), |m| {
+            usize::try_from(m)
+                .unwrap_or(usize::MAX)
+                .min(llm.max_body_bytes())
+        });
+    let body = match read_whole(f.framing, src, &mut c.buf, max).await {
         Ok(Some(b)) => b,
         Ok(None) => {
             return Err(Answer::Refused {
                 status: 413,
                 error: "body_too_large",
-                message: format!(
-                    "the request body is larger than {} bytes",
-                    llm.max_body_bytes()
-                ),
+                message: format!("the request body is larger than {max} bytes"),
                 extra: Vec::new(),
                 reuse: false,
             });
@@ -2602,6 +2778,8 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         is_head,
         llm: f_llm,
         plugins,
+        shape,
+        origin,
         ..
     } = f;
     // A request body already read in full goes out with the head.
@@ -2707,6 +2885,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
                 return Ok(Next::Close);
             }
         }
+    }
+    if resp.status != 101 {
+        plugin = shape_response(shape, origin.as_deref(), ub, &resp.hdrs, plugin);
     }
 
     if resp.status == 101 && upgrade_to.is_some() {
@@ -3097,6 +3278,7 @@ impl Responder for H2Responder {
 /// Sends a response the gateway makes itself.
 async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> io::Result<()> {
     if let Answer::Plugin {
+        outcome,
         status,
         headers,
         body,
@@ -3104,9 +3286,9 @@ async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> 
     } = a
     {
         log.status = *status;
-        log.outcome = "plugin";
+        log.outcome = outcome;
         let mut resp = http::Response::builder().status(*status);
-        for (k, v) in headers {
+        for (k, v) in headers.iter().chain(&log.cors) {
             if k != "x-request-id" {
                 resp = resp.header(k.as_str(), v.as_str());
             }
@@ -3169,6 +3351,9 @@ async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> 
         .header("x-request-id", log.request_id.as_str());
     for (k, v) in extra {
         resp = resp.header(*k, v.as_str());
+    }
+    for (k, v) in &log.cors {
+        resp = resp.header(k.as_str(), v.as_str());
     }
     let resp = resp.body(()).map_err(io::Error::other)?;
     out.head(resp, false).await?;
@@ -3491,6 +3676,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             None => return answer_mux(&mut respond, log, &plugin_failed()).await,
         }
     }
+    plugin = shape_response(f.shape, f.origin.as_deref(), ub, &resp.hdrs, plugin);
 
     let mut out = http::Response::builder().status(resp.status);
     if let Some(headers) = out.headers_mut() {
