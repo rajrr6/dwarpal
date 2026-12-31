@@ -66,6 +66,8 @@ pub struct Ctx {
     /// The room this request's body holds, given back when the request
     /// ends.
     llm_permit: Option<crate::llm::BodyPermit>,
+    /// The same for a body read whole for `sign_body`.
+    sign_permit: Option<crate::signing::BodyPermit>,
     /// What the request plugins changed, applied to the upstream request.
     plugin: Option<crate::plugins::RequestAction>,
     /// Targets that failed for this request, and how many more the
@@ -259,6 +261,19 @@ impl Gateway {
         max: usize,
     ) -> Result<bool> {
         let max = max.min(PINGORA_LLM_BODY);
+        let Some(permit) = crate::signing::reserve_body(max) else {
+            return self
+                .respond_json(
+                    session,
+                    ctx,
+                    503,
+                    "busy",
+                    "too many large requests are in progress; try again shortly",
+                    &[("retry-after", "1".to_string())],
+                )
+                .await;
+        };
+        ctx.sign_permit = Some(permit);
         session.enable_retry_buffering();
         let mut body = Vec::new();
         while let Some(chunk) = session.read_request_body().await? {
@@ -494,6 +509,7 @@ impl ProxyHttp for Gateway {
             body_digest: None,
             signed_body_len: None,
             llm_permit: None,
+            sign_permit: None,
             plugin: None,
             tried: Vec::new(),
             retries_left: None,
