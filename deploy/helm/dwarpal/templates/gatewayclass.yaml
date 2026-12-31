@@ -1,0 +1,11 @@
+{{- if and .Values.kubernetes.enabled .Values.kubernetes.gatewayClass .Values.kubernetes.createGatewayClass }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: {{ .Values.kubernetes.gatewayClass }}
+  labels:
+    {{- include "dwarpal.labels" . | nindent 4 }}
+spec:
+  controllerName: {{ .Values.kubernetes.controllerName }}
+  description: Routes served by dwarpal
+{{- end }}

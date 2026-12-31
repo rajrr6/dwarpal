@@ -79,6 +79,23 @@ pub fn request(
     body: &[u8],
     timeout: Duration,
 ) -> io::Result<Response> {
+    request_with(method, url, headers, body, timeout, None, MAX_BODY)
+}
+
+/// Largest response body [`request`] reads.
+pub const MAX_BODY: usize = 4 << 20;
+
+/// Like [`request`], with TLS settings of its own (such as a private
+/// certificate authority, for the Kubernetes API) and a body limit.
+pub fn request_with(
+    method: &str,
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: Duration,
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    max_body: usize,
+) -> io::Result<Response> {
     let addr = (url.host.as_str(), url.port)
         .to_socket_addrs()?
         .next()
@@ -102,7 +119,10 @@ pub fn request(
     req.extend_from_slice(b"\r\n");
     req.extend_from_slice(body);
     let mut s: Box<dyn Stream> = if url.tls {
-        let config = crate::fastcore::tls_config()?;
+        let config = match tls {
+            Some(c) => c,
+            None => crate::fastcore::tls_config()?,
+        };
         let name = rustls::pki_types::ServerName::try_from(url.host.clone())
             .map_err(|e| io::Error::other(e.to_string()))?;
         let conn = rustls::ClientConnection::new(config, name).map_err(io::Error::other)?;
@@ -112,13 +132,13 @@ pub fn request(
     };
     s.write_all(&req)?;
     s.flush()?;
-    read_response(&mut s)
+    read_response(&mut s, max_body)
 }
 
 /// Reads a response to the end of its body: by content length, chunked, or
-/// until the connection closes. Bodies past 4 MiB are refused.
-fn read_response<R: Read + ?Sized>(r: &mut R) -> io::Result<Response> {
-    const MAX: usize = 4 << 20;
+/// until the connection closes. Bodies past `max` bytes are refused.
+fn read_response<R: Read + ?Sized>(r: &mut R, max: usize) -> io::Result<Response> {
+    let max_body = max;
     let mut all = Vec::new();
     let mut buf = [0u8; 8192];
     let head_end = loop {
@@ -156,7 +176,7 @@ fn read_response<R: Read + ?Sized>(r: &mut R) -> io::Result<Response> {
     let mut rest = all.split_off(head_end + 4);
     let mut fill = |rest: &mut Vec<u8>, want: usize| -> io::Result<bool> {
         while rest.len() < want {
-            if rest.len() > MAX {
+            if rest.len() > max_body {
                 return Err(io::Error::other("response body too large"));
             }
             let n = read_some(r, &mut buf)?;
@@ -188,7 +208,7 @@ fn read_response<R: Read + ?Sized>(r: &mut R) -> io::Result<Response> {
             if size == 0 {
                 break out;
             }
-            if out.len() + size > MAX {
+            if out.len() + size > max_body {
                 return Err(io::Error::other("response body too large"));
             }
             if !fill(&mut rest, at + size + 2)? {
@@ -198,7 +218,7 @@ fn read_response<R: Read + ?Sized>(r: &mut R) -> io::Result<Response> {
             at += size + 2;
         }
     } else if let Some(n) = length {
-        if n > MAX {
+        if n > max_body {
             return Err(io::Error::other("response body too large"));
         }
         if !fill(&mut rest, n)? {
@@ -226,7 +246,7 @@ mod tests {
     use super::*;
 
     fn read(raw: &[u8]) -> io::Result<Response> {
-        read_response(&mut &raw[..])
+        read_response(&mut &raw[..], MAX_BODY)
     }
 
     #[test]

@@ -62,6 +62,26 @@ extraVolumeMounts: []
 #    mountPath: /etc/dwarpal/tls
 #    readOnly: true
 
+# Let the gateway read the Kubernetes API: for upstreams with
+# `discovery.kind = "kubernetes"`, and to serve the Gateway API. Turning it
+# on mounts the service account token and grants read access to Services
+# and EndpointSlices.
+kubernetes:
+  enabled: false
+  # Serve the Gateway API as this GatewayClass: routes come from the
+  # HTTPRoutes attached to Gateways of the class. Needs the Gateway API
+  # CRDs (https://gateway-api.sigs.k8s.io/guides/#installing-gateway-api).
+  # Adds `[kubernetes] gateway_class` to `config` unless `config` has a
+  # [kubernetes] section of its own. Empty: off.
+  gatewayClass: ""
+  # Create the GatewayClass object too.
+  createGatewayClass: true
+  controllerName: dwarpal.dev/gateway-controller
+  # Read Services and EndpointSlices in every namespace (a ClusterRole), or
+  # only in the release's namespace (a Role). The Gateway API always needs
+  # cluster-wide reads, since routes may live in any namespace.
+  clusterWide: true
+
 serviceAccount:
   create: true
   name: ""

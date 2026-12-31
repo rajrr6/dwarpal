@@ -119,6 +119,7 @@ impl Runtime {
         previous: Option<&Runtime>,
         renew: &HashSet<String>,
     ) -> std::io::Result<(Runtime, Vec<Arc<Balancer>>)> {
+        crate::discovery::set_kubernetes(cfg.kubernetes.clone());
         let mut balancers = HashMap::new();
         let mut fresh = Vec::new();
         for u in &cfg.upstreams {
@@ -481,6 +482,25 @@ impl Shared {
         Ok(self.go_live(rt))
     }
 
+    /// Replaces the routes and upstreams made from Kubernetes objects with
+    /// these. They are not written to the config file or shared with the
+    /// fleet: each gateway makes its own from its cluster, so this works on
+    /// a standby site too.
+    pub async fn apply_kubernetes(
+        &self,
+        routes: Vec<crate::config::RouteConfig>,
+        upstreams: Vec<crate::config::UpstreamConfig>,
+    ) -> Result<Arc<Runtime>, ApplyError> {
+        let _guard = self.write_lock.lock().await;
+        let mut cfg = self.current().cfg.clone();
+        cfg.routes.retain(|r| r.kubernetes.is_none());
+        cfg.upstreams.retain(|u| u.kubernetes.is_none());
+        cfg.upstreams.extend(upstreams);
+        cfg.routes.extend(routes);
+        let rt = self.prepare(cfg).await?;
+        Ok(self.go_live(rt))
+    }
+
     /// Re-reads the config file and applies it.
     pub async fn reload_from_file(&self) -> Result<Arc<Runtime>, ApplyError> {
         let _guard = self.write_lock.lock().await;
@@ -494,7 +514,25 @@ impl Shared {
             .map_err(|e| ApplyError::Io(format!("cannot read {}: {e}", path.display())))?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| ApplyError::Invalid(format!("{} is not UTF-8", path.display())))?;
-        let cfg = Config::from_toml(text).map_err(|e| ApplyError::Invalid(e.0))?;
+        let mut cfg = Config::from_toml(text).map_err(|e| ApplyError::Invalid(e.0))?;
+        // Routes made from Kubernetes are never in the file; keep them.
+        let cur = self.current();
+        if cur.cfg.has_kubernetes_parts() {
+            cfg.upstreams.extend(
+                cur.cfg
+                    .upstreams
+                    .iter()
+                    .filter(|u| u.kubernetes.is_some())
+                    .cloned(),
+            );
+            cfg.routes.extend(
+                cur.cfg
+                    .routes
+                    .iter()
+                    .filter(|r| r.kubernetes.is_some())
+                    .cloned(),
+            );
+        }
         let rt = self.prepare(cfg).await?;
         if let Some(c) = self.cluster() {
             c.publish(&rt.cfg).await?;
@@ -556,7 +594,7 @@ impl Shared {
             .cfg
             .upstreams
             .iter()
-            .filter(|u| u.dns_refresh_secs > 0 && crate::balance::has_names(u) && due(u))
+            .filter(|u| refresh_every(u).is_some() && crate::balance::has_names(u) && due(u))
             .cloned()
             .collect();
         if wanted.is_empty() {
@@ -808,6 +846,15 @@ impl BackgroundService for HealthChecker {
     }
 }
 
+/// How often an upstream's targets are looked up again: its discovery's
+/// `refresh_secs`, else `dns_refresh_secs`; `None` for never.
+fn refresh_every(u: &crate::config::UpstreamConfig) -> Option<Duration> {
+    match &u.discovery {
+        Some(d) => Some(Duration::from_secs(d.refresh_secs)),
+        None => (u.dns_refresh_secs > 0).then(|| Duration::from_secs(u.dns_refresh_secs)),
+    }
+}
+
 /// Background service that looks up upstream target names again every
 /// `dns_refresh_secs`, so a backend that moves to a new address is followed
 /// without a config change.
@@ -846,10 +893,10 @@ impl BackgroundService for DnsRefresher {
                 .upstreams
                 .iter()
                 .filter(|u| {
-                    u.dns_refresh_secs > 0
-                        && last.get(&u.name).is_none_or(|t| {
-                            now.duration_since(*t) >= Duration::from_secs(u.dns_refresh_secs)
-                        })
+                    refresh_every(u).is_some_and(|every| {
+                        last.get(&u.name)
+                            .is_none_or(|t| now.duration_since(*t) >= every)
+                    })
                 })
                 .map(|u| u.name.clone())
                 .collect();
