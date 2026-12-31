@@ -1381,7 +1381,9 @@ async fn prepare<'r>(
         });
     }
     // A client blocked after an attack. Health checks and ACME still pass.
-    if let Some(peer) = c.client_ip.parse::<std::net::IpAddr>().ok()
+    // With nothing blocked, skip finding the client address.
+    if shared.attacks.blocked_now() > 0
+        && let Some(peer) = c.client_ip.parse::<std::net::IpAddr>().ok()
         && let Some(secs) = shared.attacks.blocked_for(
             crate::iplist::client_ip(
                 peer,
