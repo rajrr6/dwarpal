@@ -30,6 +30,10 @@ USAGE:
     dwarpal validate --config <file>   Check a config file and exit
     dwarpal hash-key                   Read an API key on stdin, print its SHA-256
     dwarpal new-key                    Make a random key or admin token and its SHA-256
+    dwarpal cluster status --config <file>
+                                       Show this site's and the other site's store
+    dwarpal cluster promote --config <file> --site <name>
+                                       Make this site the primary (disaster recovery)
 ";
 
 /// Pingora TLS settings that take their certificate from `certs`, which
@@ -82,6 +86,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("cluster") => cluster_command(&args),
         Some("hash-key") => {
             let mut key = String::new();
             if std::io::stdin().read_to_string(&mut key).is_err() {
@@ -108,6 +113,78 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        _ => {
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `dwarpal cluster status|promote`, for when the dashboard can't be
+/// reached: it talks to the stores directly.
+fn cluster_command(args: &[String]) -> ExitCode {
+    let Some(path) = config_path(args) else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let cfg = match Config::from_file(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("dwarpal: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(cc) = &cfg.cluster else {
+        eprintln!("dwarpal: {} has no [cluster] section", path.display());
+        return ExitCode::from(1);
+    };
+    let cluster = match dwarpal::cluster::from_config(cc) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("dwarpal: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("dwarpal: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match args.get(1).map(String::as_str) {
+        Some("status") => {
+            let s = rt.block_on(cluster.status());
+            println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Some("promote") => {
+            // Naming the site guards against promoting the wrong one.
+            let site = args
+                .iter()
+                .position(|a| a == "--site")
+                .and_then(|i| args.get(i + 1));
+            if site != Some(&cc.site) {
+                eprintln!(
+                    "dwarpal: to promote this site, add --site {} (the name in cluster.site)",
+                    cc.site
+                );
+                return ExitCode::from(2);
+            }
+            match rt.block_on(cluster.promote()) {
+                Ok(r) => {
+                    println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("dwarpal: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
             eprint!("{USAGE}");
             ExitCode::from(2)
@@ -168,6 +245,41 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         );
     }
 
+    // With [cluster], start from the fleet's config when the store has
+    // one, so a new or restarted gateway never serves an old config.
+    let cluster = match &cfg.cluster {
+        Some(cc) => match dwarpal::cluster::from_config(cc) {
+            Ok(c) => Some(Arc::new(c)),
+            Err(e) => {
+                eprintln!("dwarpal: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    let mut cfg = cfg;
+    if let Some(c) = &cluster {
+        let fetched = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+            .and_then(|rt| rt.block_on(dwarpal::cluster::startup_config(c, &cfg)));
+        match fetched {
+            Ok(Some(fleet)) => {
+                eprintln!(
+                    "dwarpal: starting with the config from site '{}''s store",
+                    c.cfg.site
+                );
+                cfg = fleet;
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "dwarpal: cannot read the site's store ({e}); starting from {} and catching up when it can be read",
+                path.display()
+            ),
+        }
+    }
+
     let runtime = match Runtime::build(cfg) {
         Ok(rt) => rt,
         Err(e) => {
@@ -176,6 +288,9 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         }
     };
     let shared = Arc::new(Shared::new(runtime, Some(path)));
+    if let Some(c) = cluster {
+        shared.set_cluster(c);
+    }
 
     // The HTTPS certificate, from files or ACME: one source for the proxy
     // and for any listener that shares it.
@@ -282,6 +397,20 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
                 },
             ));
         }
+    }
+    server.add_service(background_service(
+        "dns refresh",
+        dwarpal::runtime::DnsRefresher {
+            shared: Arc::clone(&shared),
+        },
+    ));
+    if shared.cluster().is_some() {
+        server.add_service(background_service(
+            "cluster sync",
+            dwarpal::cluster::ClusterSync {
+                shared: Arc::clone(&shared),
+            },
+        ));
     }
     server.add_service(background_service(
         "health checks",

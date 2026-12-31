@@ -22,7 +22,9 @@ use pingora::lb::health_check::{HttpHealthCheck, TcpHealthCheck};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -106,10 +108,21 @@ impl Runtime {
         cfg: Config,
         previous: Option<&Runtime>,
     ) -> std::io::Result<(Runtime, Vec<Arc<Balancer>>)> {
+        Runtime::build_renewing(cfg, previous, &HashSet::new())
+    }
+
+    /// Like [`Runtime::build_reusing`], but the upstreams named in `renew`
+    /// get a new balancer, with their names looked up again, even if their
+    /// config is unchanged.
+    pub fn build_renewing(
+        cfg: Config,
+        previous: Option<&Runtime>,
+        renew: &HashSet<String>,
+    ) -> std::io::Result<(Runtime, Vec<Arc<Balancer>>)> {
         let mut balancers = HashMap::new();
         let mut fresh = Vec::new();
         for u in &cfg.upstreams {
-            let reused = previous.and_then(|p| {
+            let reused = previous.filter(|_| !renew.contains(&u.name)).and_then(|p| {
                 (p.cfg.upstream(&u.name) == Some(u))
                     .then(|| p.balancers.get(&u.name).cloned())
                     .flatten()
@@ -264,6 +277,10 @@ pub enum ApplyError {
     /// The config file was edited since the gateway last read or wrote it;
     /// saving would overwrite those edits.
     FileChanged(String),
+    /// The fleet refused the change: this site is a standby, another
+    /// gateway changed the config first, or the store can't be reached.
+    /// Carries the HTTP status and error code to answer with.
+    Cluster(u16, &'static str, String),
 }
 
 impl fmt::Display for ApplyError {
@@ -272,7 +289,8 @@ impl fmt::Display for ApplyError {
             ApplyError::Invalid(m)
             | ApplyError::NeedsRestart(m)
             | ApplyError::Io(m)
-            | ApplyError::FileChanged(m) => f.write_str(m),
+            | ApplyError::FileChanged(m)
+            | ApplyError::Cluster(_, _, m) => f.write_str(m),
         }
     }
 }
@@ -370,6 +388,9 @@ pub struct Shared {
     /// an admin change never overwrites edits made to the file by hand.
     /// `None` when there is no file or it could not be read.
     file_hash: std::sync::Mutex<Option<[u8; 32]>>,
+    /// This gateway's fleet, when `[cluster]` is set: changes are passed
+    /// to it before they go live.
+    cluster: std::sync::OnceLock<Arc<crate::cluster::Cluster>>,
 }
 
 impl Shared {
@@ -388,7 +409,21 @@ impl Shared {
             config_path,
             write_lock: tokio::sync::Mutex::new(()),
             file_hash: std::sync::Mutex::new(file_hash),
+            cluster: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Joins this gateway to a fleet. Only the first call counts.
+    /// Idempotency keys are then shared through the site's store too.
+    pub fn set_cluster(&self, c: Arc<crate::cluster::Cluster>) {
+        if self.cluster.get().is_none() {
+            self.idempotency.share_through(c.key_stores(4));
+        }
+        let _ = self.cluster.set(c);
+    }
+
+    pub fn cluster(&self) -> Option<&Arc<crate::cluster::Cluster>> {
+        self.cluster.get()
     }
 
     pub fn current(&self) -> Arc<Runtime> {
@@ -414,6 +449,9 @@ impl Shared {
         F: FnOnce(&mut Config) -> Result<(), ApplyError>,
     {
         let _guard = self.write_lock.lock().await;
+        if let Some(c) = self.cluster() {
+            c.may_change()?;
+        }
         if let Some(path) = &self.config_path {
             let on_disk = std::fs::read(path).ok().map(|b| sha256(&b));
             if on_disk.is_none() || on_disk != self.known_hash() {
@@ -427,6 +465,9 @@ impl Shared {
         let mut cfg = self.current().cfg.clone();
         change(&mut cfg)?;
         let rt = self.prepare(cfg).await?;
+        if let Some(c) = self.cluster() {
+            c.publish(&rt.cfg).await?;
+        }
         if let Some(path) = &self.config_path {
             let text = rt.cfg.to_toml()?;
             write_atomically(path, &text)
@@ -439,6 +480,9 @@ impl Shared {
     /// Re-reads the config file and applies it.
     pub async fn reload_from_file(&self) -> Result<Arc<Runtime>, ApplyError> {
         let _guard = self.write_lock.lock().await;
+        if let Some(c) = self.cluster() {
+            c.may_change()?;
+        }
         let path = self.config_path.as_ref().ok_or_else(|| {
             ApplyError::Io("the gateway was started without a config file".into())
         })?;
@@ -448,8 +492,123 @@ impl Shared {
             .map_err(|_| ApplyError::Invalid(format!("{} is not UTF-8", path.display())))?;
         let cfg = Config::from_toml(text).map_err(|e| ApplyError::Invalid(e.0))?;
         let rt = self.prepare(cfg).await?;
+        if let Some(c) = self.cluster() {
+            c.publish(&rt.cfg).await?;
+        }
         self.set_known_hash(Some(sha256(&bytes)));
         Ok(self.go_live(rt))
+    }
+
+    /// Runs a config that came from the fleet, already merged with this
+    /// gateway's own parts. `still_wanted` is asked under the write lock,
+    /// so a config older than a change made here meanwhile is dropped.
+    ///
+    /// The config file is rewritten so the gateway starts with the fleet's
+    /// config when the store is down, unless it was edited by hand since it
+    /// was last read: then those edits are kept and the error says so,
+    /// while the new config still goes live.
+    pub async fn apply_from_fleet(
+        &self,
+        cfg: Config,
+        still_wanted: impl FnOnce() -> bool,
+    ) -> Result<Option<Arc<Runtime>>, ApplyError> {
+        let _guard = self.write_lock.lock().await;
+        if !still_wanted() {
+            return Ok(None);
+        }
+        let rt = self.prepare(cfg).await?;
+        let mut kept = None;
+        if let Some(path) = &self.config_path {
+            let on_disk = std::fs::read(path).ok().map(|b| sha256(&b));
+            if on_disk.is_some() && on_disk == self.known_hash() {
+                let text = rt.cfg.to_toml()?;
+                write_atomically(path, &text)
+                    .map_err(|e| ApplyError::Io(format!("cannot save {}: {e}", path.display())))?;
+                self.set_known_hash(Some(sha256(text.as_bytes())));
+            } else {
+                kept = Some(path.display().to_string());
+            }
+        }
+        let rt = self.go_live(rt);
+        match kept {
+            None => Ok(Some(rt)),
+            Some(p) => Err(ApplyError::FileChanged(format!(
+                "the fleet's config is live, but {p} was edited by hand, so it was not \
+                 saved there; restart or reload to settle it"
+            ))),
+        }
+    }
+
+    /// Looks up again the target names of the upstreams `due` picks, and
+    /// gives each whose addresses changed a new balancer, checked before it
+    /// takes traffic. Returns the upstreams that changed, with their old
+    /// and new addresses. A failed lookup keeps the addresses it had.
+    pub async fn refresh_dns(
+        &self,
+        due: impl Fn(&crate::config::UpstreamConfig) -> bool,
+    ) -> Vec<(String, Vec<SocketAddr>, Vec<SocketAddr>)> {
+        let rt = self.current();
+        let wanted: Vec<_> = rt
+            .cfg
+            .upstreams
+            .iter()
+            .filter(|u| u.dns_refresh_secs > 0 && crate::balance::has_names(u) && due(u))
+            .cloned()
+            .collect();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let looked_up = {
+            let rt = Arc::clone(&rt);
+            tokio::task::spawn_blocking(move || {
+                wanted
+                    .into_iter()
+                    .filter_map(|u| {
+                        let now = match crate::balance::resolve(&u) {
+                            Ok(t) if !t.is_empty() => t,
+                            Ok(_) => return None,
+                            Err(e) => {
+                                log::warn!("upstream '{}': name lookup failed, keeping the addresses it had: {e}", u.name);
+                                return None;
+                            }
+                        };
+                        let before = rt.balancers.get(&u.name)?.addrs();
+                        (before != now).then(|| {
+                            let addrs = |v: &[(SocketAddr, u32)]| v.iter().map(|a| a.0).collect();
+                            (u.name.clone(), addrs(&before), addrs(&now))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default()
+        };
+        if looked_up.is_empty() {
+            return Vec::new();
+        }
+        let _guard = self.write_lock.lock().await;
+        let cur = self.current();
+        if !Arc::ptr_eq(&cur, &rt) {
+            // The config changed meanwhile; the next round looks again.
+            return Vec::new();
+        }
+        let renew: HashSet<String> = looked_up.iter().map(|c| c.0.clone()).collect();
+        let cfg = cur.cfg.clone();
+        let built =
+            tokio::task::spawn_blocking(move || Runtime::build_renewing(cfg, Some(&cur), &renew))
+                .await;
+        match built {
+            Ok(Ok((new, fresh))) => {
+                check_now(fresh).await;
+                self.go_live(new);
+                looked_up
+            }
+            Ok(Err(e)) => {
+                log::warn!("cannot apply new upstream addresses: {e}");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Checks and builds a new runtime without making it live.
@@ -470,6 +629,11 @@ impl Shared {
         if cfg.rate_limit_store != old.cfg.rate_limit_store {
             return Err(ApplyError::NeedsRestart(
                 "rate_limit_store applies at start; restart the gateway to change it".into(),
+            ));
+        }
+        if cfg.cluster != old.cfg.cluster {
+            return Err(ApplyError::NeedsRestart(
+                "cluster settings apply at start; restart the gateway to change them".into(),
             ));
         }
         if cfg.tracing != old.cfg.tracing {
@@ -635,6 +799,66 @@ impl BackgroundService for HealthChecker {
             tokio::select! {
                 _ = shutdown.changed() => return,
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+}
+
+/// Background service that looks up upstream target names again every
+/// `dns_refresh_secs`, so a backend that moves to a new address is followed
+/// without a config change.
+pub struct DnsRefresher {
+    pub shared: Arc<Shared>,
+}
+
+/// One JSON line on stdout when an upstream's addresses change.
+fn log_dns_change(upstream: &str, before: &[SocketAddr], after: &[SocketAddr]) {
+    use std::io::Write;
+    let s = |v: &[SocketAddr]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let line = serde_json::json!({
+        "ts": crate::access_log::now_rfc3339(),
+        "kind": "upstream_dns",
+        "upstream": upstream,
+        "before": s(before),
+        "after": s(after),
+    });
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
+}
+
+#[async_trait]
+impl BackgroundService for DnsRefresher {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let mut last: HashMap<String, Instant> = HashMap::new();
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            let now = Instant::now();
+            let due: HashSet<String> = self
+                .shared
+                .current()
+                .cfg
+                .upstreams
+                .iter()
+                .filter(|u| {
+                    u.dns_refresh_secs > 0
+                        && last.get(&u.name).is_none_or(|t| {
+                            now.duration_since(*t) >= Duration::from_secs(u.dns_refresh_secs)
+                        })
+                })
+                .map(|u| u.name.clone())
+                .collect();
+            if due.is_empty() {
+                continue;
+            }
+            for name in &due {
+                last.insert(name.clone(), now);
+            }
+            for (upstream, before, after) in
+                self.shared.refresh_dns(|u| due.contains(&u.name)).await
+            {
+                log_dns_change(&upstream, &before, &after);
             }
         }
     }

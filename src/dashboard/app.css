@@ -297,3 +297,10 @@ fieldset.kinds legend { font-size: 12px; font-weight: 550; color: var(--muted); 
 fieldset.kinds label.check { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--fg); }
 td button + button { margin-left: 6px; }
 @media (max-width: 600px) { .policy-grid { grid-template-columns: 1fr; } .policy-card .grid { grid-template-columns: 1fr; } }
+
+/* Gateways tab */
+#gateways .site { margin-top: 22px; }
+#gateways .pill { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor; vertical-align: middle; text-transform: capitalize; }
+#gateways .panel { margin-top: 26px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
+#gateways form.inline { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+#gateways form.inline input { min-width: 220px; }

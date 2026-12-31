@@ -17,6 +17,7 @@ pub mod attacks;
 pub mod auth;
 pub mod balance;
 pub mod certs;
+pub mod cluster;
 pub mod config;
 pub mod dns;
 pub mod fastcore;

@@ -492,6 +492,25 @@ block_minutes = 60
   and `dwarpal_attack_blocked_clients` counts them.
 - Blocks are kept in memory by each instance and end on restart.
 
+## Many gateways, one config
+
+With a `[cluster]` section, any number of gateways share one config through
+a Redis (or Valkey) server per site. A change made on any of them is
+checked, written to the store, and picked up by the others within
+`sync_secs`; each keeps its own listen addresses and TLS files. The
+**Gateways** tab of every dashboard shows the whole fleet, with the config
+version each runs and its traffic. Idempotency keys are shared too.
+
+A second site can follow as a **standby**: it copies every change, serves
+traffic, refuses changes of its own, and is promoted to primary in one step
+when the first site is lost (`dwarpal cluster promote`, or the Gateways
+tab). An epoch number fences the old primary: when it comes back it steps
+down by itself and follows. Configs in a store are signed with the fleet's
+secret, so write access to Redis alone can't change the gateways. The full
+guide, with a failover runbook, is
+[docs/DISASTER-RECOVERY.md](docs/DISASTER-RECOVERY.md);
+`tests/cluster/drill.sh` runs that runbook end to end.
+
 ## Developer portal
 
 A page where API users see the routes they may call, their docs, their
@@ -777,6 +796,10 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[metrics.tls]` | `cert_file`, `key_file`, `server_certificate` | serve metrics over HTTPS, as for `[admin.tls]`; it adds no token, so a non-loopback address still needs `allow_remote` |
 | `[rate_limit_store]` | `redis` | `host:port` of a Redis (or Valkey) server: gateway instances add up what each spent, so a rate limit holds across all of them. Decisions stay local; counts are exchanged every `sync_ms` (default `100`), so a burst can reach about one `burst` per instance. Plain TCP: keep it on a private network. Changing it needs a restart |
 | | `password_env`, `key_prefix` | environment variable with the server's password, sent with AUTH (optional), and the start of every key written (default `dwarpal:rl:`) |
+| `[cluster]` | `site`, `store`, `secret_env` | run this gateway as one of a fleet: the site's name, `host:port` of its Redis or Valkey server, and the environment variable holding the fleet's secret (32 bytes or more, the same on every gateway). See [docs/DISASTER-RECOVERY.md](docs/DISASTER-RECOVERY.md) |
+| | `peer_store`, `role` | the other site's store, and `"primary"` (default) or `"standby"`, which counts only while the site's store is empty |
+| | `node`, `admin_url`, `sync_secs` | this gateway's name (default: host name), its dashboard's address for the fleet view, and seconds between syncs, 1 to 60 (default `2`) |
+| | `password_env`, `peer_password_env`, `key_prefix` | the stores' passwords, sent with AUTH (optional), and the start of every key written (default `dwarpal:cluster:`) |
 | `[alerts]` | `check_interval_secs` | seconds between checks of the alert rules, 5 to 300 (default `15`) |
 | `[alerts.email]` | `smtp_host`, `smtp_port`, `security` | the SMTP server, its port (default `587`), and `"starttls"` (default), `"tls"` (usually port 465) or `"none"` (loopback only) |
 | | `username`, `password_env` | sign in with this name and the password in this environment variable (optional) |
@@ -799,6 +822,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `sign_body`, `sign_body_max_bytes` | also sign the body: each request body is read whole (up to `sign_body_max_bytes`, default 1 MiB, 413 past it), sent with `content-digest`, and signed as `v2` alongside `v1` |
 | | `tls`, `sni` | connect to targets over TLS |
 | | `health_check_interval_secs` | seconds between health checks, `0` turns them off (default `5`); a check opens a TCP connection unless `health_check_path` is set |
+| | `dns_refresh_secs` | seconds between new lookups of target host names, so a backend that moves address is followed (default `30`, `0` looks up only when the upstream changes); IP targets are never looked up |
 | | `health_check_path`, `health_check_host` | make the check an HTTP GET to this path (over TLS with `tls`), passing on any 2xx or 3xx; the Host header defaults to `sni` or the first target's host |
 | | `health_check_timeout_ms`, `health_check_failures`, `health_check_successes` | longest wait for one check (default `1000`), and checks in a row that must fail to take a target out and pass to put it back (default `1` each, at most `10`) |
 | | `connect_timeout_ms`, `read_timeout_secs` | longest wait to connect to a target (default `5000`), and for the response head and between reads of the body (default `60`); a timeout answers `504` |
@@ -808,7 +832,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `strip_prefix` | remove `path_prefix` before forwarding |
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
-| | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. Keys live in each gateway's memory (at most 100,000 keys and 256 MiB of answers). Not on LLM routes |
+| | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. Keys live in each gateway's memory (at most 100,000 keys and 256 MiB of answers), and with `[cluster]` also in the site's store, so every gateway of the site sees them. Not on LLM routes |
 | | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. The fast core copies requests whose body it holds whole (up to 64 KiB, or a signed body); the Pingora engine copies GET, HEAD and OPTIONS without a body. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
