@@ -3422,3 +3422,89 @@ window_secs = 30
     let v = request(gw.admin, "GET", "/api/alerts", &h).unwrap().body;
     assert!(v.contains("\"state\":\"ok\""), "{v}");
 }
+
+#[test]
+fn attacks_are_emailed_core() {
+    attacks_are_emailed("core");
+}
+
+#[test]
+fn attacks_are_emailed_pingora() {
+    attacks_are_emailed("pingora");
+}
+
+fn attacks_are_emailed(engine: &str) {
+    let (smtp, mail) = start_smtp();
+    let gw = start_gateway_with(
+        engine,
+        start_echo_backend(),
+        free_port(),
+        &format!(
+            r#"
+[alerts.email]
+smtp_host = "127.0.0.1"
+smtp_port = {smtp}
+security = "none"
+from = "Dwarpal <gw@example.com>"
+to = ["ops@example.com"]
+[alerts.attacks]
+brute_force = 3
+email_every_secs = 10
+"#
+        ),
+    );
+    // Plain traffic is not an attack.
+    assert_eq!(
+        request(gw.port, "GET", "/public/items?page=2&q=union+station", &[])
+            .unwrap()
+            .status,
+        200
+    );
+    let sqli = "/public/items?id=1%27%20OR%20%271%27%3D%271";
+    assert_eq!(request(gw.port, "GET", sqli, &[]).unwrap().status, 200);
+    assert_eq!(request(gw.port, "GET", "/.env", &[]).unwrap().status, 404);
+    let tool = [("user-agent", "sqlmap/1.7.2#stable")];
+    request(gw.port, "GET", "/public/", &tool).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            request(gw.port, "GET", "/orders/1", &[]).unwrap().status,
+            401
+        );
+    }
+
+    // All of it in one email, worst first.
+    let m = mail.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(
+        m.contains("Subject: [dwarpal] ATTACKS: 4 from 1 client (SQL injection, Brute force on auth, Probe for secret files and 1 more)"),
+        "{m}"
+    );
+    assert!(
+        m.contains("1. SQL injection from 127.0.0.1 (severity high)"),
+        "{m}"
+    );
+    assert!(m.contains("Warning:"), "{m}");
+    assert!(m.contains("Brute force on auth"), "{m}");
+    assert!(m.contains("Attack tool"), "{m}");
+    assert!(!m.contains("Request flood"), "{m}");
+
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    let v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
+    assert!(v.contains("\"incident_count\":4"), "{v}");
+    assert!(v.contains("\"delivery\":\"sent\""), "{v}");
+    let metrics = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+    assert!(
+        metrics.contains("dwarpal_attack_requests_total{attack=\"sql_injection\"} 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("dwarpal_attack_requests_total{attack=\"brute_force\"} 3"),
+        "{metrics}"
+    );
+
+    // Turned off from the dashboard.
+    let r = request(gw.admin, "DELETE", "/api/attacks", &h).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
+    assert!(v.contains("\"enabled\":false"), "{v}");
+}

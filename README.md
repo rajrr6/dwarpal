@@ -246,6 +246,45 @@ repeat_minutes = 60                # send again every hour while it lasts
 - Each gateway instance checks and sends for its own traffic. State is in
   memory: after a restart, a problem that is still there alerts again.
 
+## Attack detection
+
+With `[alerts.attacks]`, the gateway looks at every request for signs of an
+attack and emails what it finds through `[alerts.email]`.
+
+```toml
+[alerts.attacks]                  # every setting below is optional
+brute_force = 20                  # auth failures (401/403) from one client per window
+scan = 50                         # 404s from one client per window
+flood = 3000                      # requests from one client per window
+window_secs = 60
+email_every_secs = 300            # the first email goes at once, later ones are batched
+repeat_minutes = 60               # report an attack that goes on again after an hour
+ignore_ips = ["192.0.2.10"]       # your own scanner or monitoring
+```
+
+| Attack | Spotted by |
+|---|---|
+| SQL injection, command injection, path traversal, cross-site scripting | patterns in the decoded path and query (decoded twice, SQL comments and HTML entities undone) |
+| Log4Shell | `${jndi:` and its disguises, also in `user-agent` and `referer` |
+| Server-side request forgery | cloud metadata addresses and `file://`, `gopher://` and similar in the query |
+| Probe for secret files | `.env`, `.git/`, keys, backups and dumps; admin pages such as `wp-login.php` when no route serves them |
+| Attack tool | the `user-agent` of sqlmap, Nikto, Nuclei, masscan and about 30 more |
+| Brute force, scanning, flood | per client counts over the window (an IPv6 client by its /64) |
+
+- One email covers every new attack since the last: kind, client, routes, an
+  example request, what the upstream answered and what to do. A request
+  carrying an attack that the upstream answered with 2xx is flagged.
+- Detection only watches: requests are handled as they would be without it.
+  Each new client and attack is also a JSON line on stdout
+  (`"kind":"attack"`) and, with `[metrics]`, counted in
+  `dwarpal_attack_requests_total`.
+- The dashboard's Security tab lists the attacks of the last day and turns
+  detection on, off or changes its settings.
+- It catches the common attacks that show in a request's line and headers.
+  It does not read bodies, and an attack that looks like normal traffic
+  passes. Clients are told apart by the address that connects to the
+  gateway, so behind a load balancer the counts are per balancer.
+
 ## Developer portal
 
 A page where API users see the routes they may call, their docs, their

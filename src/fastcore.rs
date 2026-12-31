@@ -871,6 +871,10 @@ struct ReqLog {
     start: Instant,
     method: String,
     path: String,
+    /// The query, user-agent and referer, kept only for attack detection.
+    query: String,
+    user_agent: String,
+    referer: String,
     request_id: String,
     route: Option<usize>,
     consumer: Option<String>,
@@ -896,6 +900,9 @@ impl ReqLog {
             start: Instant::now(),
             method: String::with_capacity(8),
             path: String::with_capacity(64),
+            query: String::new(),
+            user_agent: String::new(),
+            referer: String::new(),
             request_id: String::with_capacity(32),
             route: None,
             consumer: None,
@@ -915,6 +922,9 @@ impl ReqLog {
         self.start = Instant::now();
         self.method.clear();
         self.path.clear();
+        self.query.clear();
+        self.user_agent.clear();
+        self.referer.clear();
         self.request_id.clear();
         self.route = None;
         self.consumer = None;
@@ -973,6 +983,27 @@ impl ReqLog {
                 outcome: self.outcome,
                 error: self.error.clone(),
             });
+        }
+        if let Some(cfg) = rt.cfg.alerts.as_ref().and_then(|a| a.attacks.as_ref())
+            && !matches!(self.outcome, "health" | "acme_challenge")
+            && let Ok(ip) = client_ip.parse::<std::net::IpAddr>()
+        {
+            shared.attacks.observe(
+                cfg,
+                &rt.attack_ignore,
+                &crate::attacks::Seen {
+                    ts_ms,
+                    ip,
+                    method: &self.method,
+                    path: &self.path,
+                    query: &self.query,
+                    user_agent: &self.user_agent,
+                    referer: &self.referer,
+                    route: route.map(|r| r.name.as_str()),
+                    status: self.status,
+                    outcome: self.outcome,
+                },
+            );
         }
         if self.outcome != "health" {
             shared.stats.record(Event {
@@ -1179,6 +1210,10 @@ async fn prepare<'r>(
     let target_str = std::str::from_utf8(target).unwrap_or("");
     log.path
         .push_str(target_str.split('?').next().unwrap_or(""));
+    let attacks = rt.cfg.alerts.as_ref().is_some_and(|a| a.attacks.is_some());
+    if attacks && let Some((_, q)) = target_str.split_once('?') {
+        log.query.push_str(q);
+    }
 
     // Keep-alive, host, request id and body framing from the headers.
     let mut keepalive = head.minor == 1;
@@ -1209,6 +1244,12 @@ async fn prepare<'r>(
         } else if eq_ic(name, "host") {
             host = value;
             host_count += 1;
+        } else if attacks && eq_ic(name, "user-agent") {
+            log.user_agent
+                .push_str(std::str::from_utf8(value).unwrap_or(""));
+        } else if attacks && eq_ic(name, "referer") {
+            log.referer
+                .push_str(std::str::from_utf8(value).unwrap_or(""));
         } else if eq_ic(name, "x-request-id")
             && log.request_id.is_empty()
             && valid_request_id(value)

@@ -1156,6 +1156,33 @@ impl ProxyHttp for Gateway {
                 error: e.map(|e| e.to_string()),
             });
         }
+        if let Some(cfg) = ctx.rt.cfg.alerts.as_ref().and_then(|a| a.attacks.as_ref())
+            && let Some(ip) = ctx.client_ip
+            && !matches!(outcome, "health" | "acme_challenge")
+        {
+            let header = |n: &str| {
+                req.headers
+                    .get(n)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+            };
+            self.shared.attacks.observe(
+                cfg,
+                &ctx.rt.attack_ignore,
+                &crate::attacks::Seen {
+                    ts_ms,
+                    ip,
+                    method: req.method.as_str(),
+                    path: req.uri.path(),
+                    query: req.uri.query().unwrap_or(""),
+                    user_agent: header("user-agent"),
+                    referer: header("referer"),
+                    route: route.map(|r| r.name.as_str()),
+                    status,
+                    outcome,
+                },
+            );
+        }
         if outcome != "health" {
             self.shared.stats.record(Event {
                 ts_ms,

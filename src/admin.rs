@@ -33,6 +33,7 @@ const APP_JS: &str = include_str!("dashboard/app.js");
 const APP_CSS: &str = include_str!("dashboard/app.css");
 const PAGES_JS: &str = include_str!("dashboard/pages.js");
 const ALERTS_JS: &str = include_str!("dashboard/alerts.js");
+const SECURITY_JS: &str = include_str!("dashboard/security.js");
 
 /// Largest request body the admin API reads.
 const MAX_BODY: usize = 1024 * 1024;
@@ -246,6 +247,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         ("GET", "/app.js") => ("text/javascript; charset=utf-8", APP_JS),
         ("GET", "/pages.js") => ("text/javascript; charset=utf-8", PAGES_JS),
         ("GET", "/alerts.js") => ("text/javascript; charset=utf-8", ALERTS_JS),
+        ("GET", "/security.js") => ("text/javascript; charset=utf-8", SECURITY_JS),
         ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),
         _ => return None,
     };
@@ -495,6 +497,36 @@ impl AdminApp {
                 json_response(200, self.shared.alerts.view(rt.cfg.alerts.as_ref()))
             }
             ("POST", ["alerts", "test"]) => self.test_alert(ip, &rt).await,
+            ("GET", ["attacks"]) => {
+                let alerts = rt.cfg.alerts.as_ref();
+                json_response(
+                    200,
+                    self.shared.attacks.view(
+                        alerts.and_then(|a| a.attacks.as_ref()),
+                        alerts.is_some_and(|a| a.email.is_some()),
+                    ),
+                )
+            }
+            ("PUT", ["attacks"]) => {
+                let settings: crate::config::AttacksConfig = match parse(&req.body) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                self.change(ip, "put_attack_detection", "attacks", move |c| {
+                    c.alerts.get_or_insert_with(AlertsConfig::default).attacks = Some(settings);
+                    Ok(())
+                })
+                .await
+            }
+            ("DELETE", ["attacks"]) => {
+                self.change(ip, "delete_attack_detection", "attacks", move |c| {
+                    if let Some(a) = c.alerts.as_mut() {
+                        a.attacks = None;
+                    }
+                    Ok(())
+                })
+                .await
+            }
             ("PUT", ["alerts", "rules", name]) => {
                 let rule: AlertRule = match parse(&req.body) {
                     Ok(r) => r,

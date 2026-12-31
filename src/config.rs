@@ -83,6 +83,125 @@ pub struct AlertsConfig {
     pub email: Option<AlertEmailConfig>,
     #[serde(default, rename = "rule", skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<AlertRule>,
+    /// Attack detection: requests that look like attacks, and clients
+    /// that behave like attackers, reported by email. Off when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attacks: Option<AttacksConfig>,
+}
+
+/// What attack detection looks for and how often it emails. Detection only
+/// watches: every request still goes where it would have gone.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttacksConfig {
+    /// Look inside each request (path, query, `user-agent`, `referer`)
+    /// for SQL injection, cross-site scripting, path traversal, command
+    /// injection, Log4Shell, SSRF, probes for secret files and attack
+    /// tools.
+    #[serde(default = "yes")]
+    pub signatures: bool,
+    /// Report a client that fails auth (401 or 403) this many times in a
+    /// window: password or key guessing. 0 turns it off.
+    #[serde(default = "default_brute_force")]
+    pub brute_force: u64,
+    /// Report a client that gets this many 404s in a window: someone
+    /// mapping the API. 0 turns it off.
+    #[serde(default = "default_scan")]
+    pub scan: u64,
+    /// Report a client that sends this many requests in a window. 0 turns
+    /// it off.
+    #[serde(default = "default_flood")]
+    pub flood: u64,
+    /// The span, in seconds, that the counts above are taken over.
+    #[serde(default = "default_attack_window")]
+    pub window_secs: u64,
+    /// After the first attack email, wait at least this many seconds
+    /// before the next, so a big attack sends a few summaries, not
+    /// thousands of emails.
+    #[serde(default = "default_attack_batch")]
+    pub email_every_secs: u64,
+    /// Report an attack from the same client again every this many
+    /// minutes while it goes on. 0 reports each client and attack once
+    /// until it has been quiet for a day.
+    #[serde(default = "default_attack_repeat")]
+    pub repeat_minutes: u64,
+    /// Addresses or CIDR blocks never reported, such as your own
+    /// security scanner or monitoring.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_ips: Vec<String>,
+}
+
+impl Default for AttacksConfig {
+    fn default() -> Self {
+        AttacksConfig {
+            signatures: true,
+            brute_force: default_brute_force(),
+            scan: default_scan(),
+            flood: default_flood(),
+            window_secs: default_attack_window(),
+            email_every_secs: default_attack_batch(),
+            repeat_minutes: default_attack_repeat(),
+            ignore_ips: Vec::new(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_brute_force() -> u64 {
+    20
+}
+
+fn default_scan() -> u64 {
+    50
+}
+
+fn default_flood() -> u64 {
+    3000
+}
+
+fn default_attack_window() -> u64 {
+    60
+}
+
+fn default_attack_batch() -> u64 {
+    300
+}
+
+fn default_attack_repeat() -> u64 {
+    60
+}
+
+/// Checks the `[alerts.attacks]` settings.
+pub fn validate_attacks(a: &AttacksConfig) -> Result<(), ConfigError> {
+    if !(10..=3600).contains(&a.window_secs) {
+        return err("alerts.attacks.window_secs must be 10 to 3600");
+    }
+    if !(10..=86_400).contains(&a.email_every_secs) {
+        return err("alerts.attacks.email_every_secs must be 10 to 86400");
+    }
+    if a.repeat_minutes > 7 * 24 * 60 {
+        return err("alerts.attacks.repeat_minutes must be at most 10080 (a week)");
+    }
+    for (name, n) in [
+        ("brute_force", a.brute_force),
+        ("scan", a.scan),
+        ("flood", a.flood),
+    ] {
+        if n > 10_000_000 {
+            return err(format!("alerts.attacks.{name} must be at most 10000000"));
+        }
+    }
+    if a.ignore_ips.len() > 1000 {
+        return err("alerts.attacks.ignore_ips may list at most 1000 blocks");
+    }
+    for b in &a.ignore_ips {
+        crate::iplist::Block::parse(b)
+            .map_err(|e| ConfigError(format!("alerts.attacks.ignore_ips: {e}")))?;
+    }
+    Ok(())
 }
 
 impl Default for AlertsConfig {
@@ -91,6 +210,7 @@ impl Default for AlertsConfig {
             check_interval_secs: default_alert_interval(),
             email: None,
             rules: Vec::new(),
+            attacks: None,
         }
     }
 }
@@ -348,6 +468,9 @@ fn validate_alerts(a: &AlertsConfig, cfg: &Config) -> Result<(), ConfigError> {
         if !(1..=120).contains(&e.timeout_secs) {
             return err("alerts.email.timeout_secs must be 1 to 120");
         }
+    }
+    if let Some(at) = &a.attacks {
+        validate_attacks(at)?;
     }
     if a.rules.len() > MAX_ALERT_RULES {
         return err(format!("alerts may have at most {MAX_ALERT_RULES} rules"));
@@ -2274,6 +2397,29 @@ key_sha256 = "{HASH}"
         assert!(e.0.contains("sign_body needs sign_secret_file"), "{e}");
         let e = Config::from_toml(&with("sign_body_max_bytes = 0")).unwrap_err();
         assert!(e.0.contains("sign_body_max_bytes"), "{e}");
+    }
+
+    #[test]
+    fn attack_detection_is_checked() {
+        let parse = |body: &str| {
+            Config::from_toml(&format!(
+                "[server]\nlisten = \"127.0.0.1:1\"\n[alerts.attacks]\n{body}"
+            ))
+        };
+        let ok = parse("ignore_ips = [\"10.0.0.0/8\", \"2001:db8::1\"]").unwrap();
+        let a = ok.alerts.as_ref().unwrap().attacks.as_ref().unwrap();
+        assert_eq!((a.brute_force, a.window_secs, a.signatures), (20, 60, true));
+        assert_eq!(Config::from_toml(&ok.to_toml().unwrap()).unwrap(), ok);
+        for bad in [
+            "window_secs = 5",
+            "email_every_secs = 1",
+            "repeat_minutes = 20000",
+            "ignore_ips = [\"10.0.0.1/8\"]",
+            "ignore_ips = [\"nope\"]",
+            "brute = 3",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
