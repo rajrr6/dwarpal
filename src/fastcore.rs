@@ -988,7 +988,7 @@ impl ReqLog {
                 error: self.error.clone(),
             });
         }
-        if let Some(cfg) = rt.attacks_for(self.route)
+        if rt.attacks_for(self.route).is_some()
             && !matches!(self.outcome, "health" | "acme_challenge")
             && let Ok(peer) = client_ip.parse::<std::net::IpAddr>()
         {
@@ -997,9 +997,12 @@ impl ReqLog {
                 std::iter::once(self.forwarded_for.as_bytes()).filter(|v| !v.is_empty()),
                 &rt.trusted_proxies,
             );
+            let project = self.route.and_then(|i| rt.policy.project_of(i));
             shared.attacks.observe(
-                cfg,
+                &rt.policy.for_project(project).attacks,
+                project,
                 &rt.attack_ignore,
+                &rt.trusted_proxies,
                 &crate::attacks::Seen {
                     ts_ms,
                     ip,
@@ -1352,6 +1355,28 @@ async fn prepare<'r>(
         // domain (ACME HTTP-01).
         return Plan::Answer(Answer::Challenge {
             body,
+            reuse: can_reuse,
+        });
+    }
+    // A client blocked after an attack. Health checks and ACME still pass.
+    if let Some(peer) = c.client_ip.parse::<std::net::IpAddr>().ok()
+        && let Some(secs) = shared.attacks.blocked_for(
+            crate::iplist::client_ip(
+                peer,
+                head.hdrs
+                    .iter()
+                    .filter(|h| eq_ic(slice(b, h.name), "x-forwarded-for"))
+                    .map(|h| slice(b, h.value)),
+                &rt.trusted_proxies,
+            ),
+            access_log::now_ms(),
+        )
+    {
+        return Plan::Answer(Answer::Error {
+            status: 403,
+            error: "blocked",
+            message: "this address is blocked after an attack; try again later",
+            extra: vec![("retry-after", secs.to_string())],
             reuse: can_reuse,
         });
     }

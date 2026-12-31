@@ -56,14 +56,64 @@
     heading.appendChild(field("Show", filter, "kind"));
     const incidents = make("div");
     const kinds = make("div");
+    const blocked = make("div");
+    const blockForm = blockFormBuild();
     const settings = settingsForm();
     body.replaceChildren(
       status, summary,
       heading, incidents,
+      make("h3", "Blocked addresses"), blocked, blockForm,
       make("h3", "What is checked"), kinds,
       make("h3", "Settings"), settings.form,
     );
-    ui = { status, summary, filter, incidents, kinds, settings };
+    ui = { status, summary, filter, incidents, kinds, blocked, settings };
+  }
+
+  // Blocks an address by hand.
+  function blockFormBuild() {
+    const form = make("form", null, "grid");
+    form.append(
+      field("Address", make("input"), "ip", { required: "", placeholder: "203.0.113.7" }),
+      field("Minutes", make("input"), "minutes", { type: "number", min: "1", max: "43200", value: "60", required: "" }),
+      field("Reason", make("input"), "reason", { maxlength: "200", placeholder: "optional" }),
+    );
+    const actions = make("div", null, "actions");
+    const go = make("button", "Block");
+    go.type = "submit";
+    actions.appendChild(go);
+    form.appendChild(actions);
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        const r = await api("POST", "attacks/blocks", { ip: el(form, "ip").value.trim(), minutes: Number(el(form, "minutes").value), reason: el(form, "reason").value });
+        toast(r.ip + " blocked until " + when(r.until));
+        form.reset();
+        await refresh();
+      } catch (e) { toast(e.message, true); }
+    });
+    return form;
+  }
+
+  function drawBlocked(box, d) {
+    const list = d.blocked || [];
+    if (!list.length) { box.replaceChildren(make("p", "No address is blocked.", "muted")); return; }
+    const { wrap, tbody } = table(["Address", "Why", "Since", "Until", "Refused", ""]);
+    fill(tbody, list, (tr, b) => {
+      cell(tr, b.client_ip, "mono");
+      cell(tr, b.attack ? nameOf(d, b.attack) : b.reason);
+      cell(tr, when(b.since));
+      cell(tr, when(b.until));
+      cell(tr, b.refused, "num");
+      const td = cell(tr, "");
+      button(td, "Unblock", "secondary", async () => {
+        try {
+          await api("DELETE", "attacks/blocks/" + b.client_ip);
+          toast(b.client_ip + " unblocked");
+          await refresh();
+        } catch (e) { toast(e.message, true); }
+      });
+    });
+    box.replaceChildren(wrap);
   }
 
   function settingsForm() {
@@ -146,7 +196,7 @@
       nodes.push(make("p", "Last attack email: " + when(e.at) + ", " + e.incidents + (e.incidents === 1 ? " attack, " : " attacks, ") + e.delivery + ".", failed ? "error" : "muted"));
     }
     nodes.push(make("p", "The settings below are the global policy's. Projects can watch their routes with their own settings, and block attackers, on the Policies tab.", "muted"));
-    nodes.push(make("p", "Detection only watches: requests are still handled as usual. It catches the common attacks that show in a request's path, query and headers, not every attack.", "muted"));
+    nodes.push(make("p", "Requests are handled as usual unless a policy blocks the client. Detection catches the common attacks that show in a request's path, query and headers, not every attack.", "muted"));
     box.replaceChildren(...nodes);
   }
 
@@ -197,7 +247,7 @@
         cell(tr, i.routes.join(", "));
         const ex = cell(tr, i.example.method + " " + i.example.target, "mono");
         ex.title = [i.example.matched, i.example.user_agent && "user-agent: " + i.example.user_agent].filter(Boolean).join("\n");
-        cell(tr, i.example.status + (i.passed ? " (got through)" : ""), i.passed ? "bad" : "");
+        cell(tr, i.example.status + (i.passed ? " (got through)" : "") + (i.blocked_until ? ", blocked" : ""), i.passed ? "bad" : "");
       });
       nodes.push(wrap);
     }
@@ -232,6 +282,7 @@
       ["filter", d.kinds.length, drawFilter],
       ["incidents", [kindFilter, d.incidents, d.incident_count], drawIncidents],
       ["kinds", d.kinds, drawKinds],
+      ["blocked", d.blocked, drawBlocked],
     ]) {
       const key = JSON.stringify([picked && [...picked], data]);
       if (ui[part].dataset.key === key) continue;
