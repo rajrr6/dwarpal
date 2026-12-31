@@ -910,6 +910,8 @@ struct ReqLog {
     /// The host header, kept only when tracing is on.
     host: String,
     target: Option<SocketAddr>,
+    /// CORS headers for the gateway's own answers to an allowed origin.
+    cors: Vec<(String, String)>,
 }
 
 impl ReqLog {
@@ -935,6 +937,7 @@ impl ReqLog {
             trace: None,
             host: String::new(),
             target: None,
+            cors: Vec::new(),
         }
     }
 
@@ -951,6 +954,7 @@ impl ReqLog {
         self.route = None;
         self.consumer = None;
         self.consumer_auth = None;
+        self.cors.clear();
         self.status = 0;
         self.outcome = "proxied";
         self.error = None;
@@ -1096,7 +1100,11 @@ async fn respond_error<C: AsyncWrite + Unpin>(
         body.len(),
         log.request_id
     );
-    for (k, v) in extra {
+    for (k, v) in extra
+        .iter()
+        .map(|(k, v)| (*k, v))
+        .chain(log.cors.iter().map(|(k, v)| (k.as_str(), v)))
+    {
         let _ = write!(out, "{k}: {v}\r\n");
     }
     if !keepalive {
@@ -1380,8 +1388,24 @@ async fn prepare<'r>(
             reuse: can_reuse,
         });
     }
+    let find_header = |n: &str| {
+        head.hdrs
+            .iter()
+            .find(|h| eq_ic(slice(b, h.name), n))
+            .and_then(|h| std::str::from_utf8(slice(b, h.value)).ok())
+    };
     let route_idx = match rt.router.find(host_str, method_str, path) {
         RouteMatch::Found(i) => i,
+        // A CORS preflight asks about another method: it belongs to the
+        // route that method would reach.
+        RouteMatch::MethodNotAllowed
+            if let Some(m) = find_header("access-control-request-method")
+                .filter(|_| method_str == "OPTIONS")
+                && let RouteMatch::Found(i) = rt.router.find(host_str, m.trim(), path)
+                && rt.shapes[i].as_ref().is_some_and(|s| s.has_cors()) =>
+        {
+            i
+        }
         RouteMatch::MethodNotAllowed => {
             return Plan::Answer(Answer::Error {
                 status: 405,
@@ -1422,7 +1446,9 @@ async fn prepare<'r>(
     };
     // A client blocked after an attack, on this route's project or on
     // every route. Health checks and ACME still pass.
-    if let Some(ip) = client_addr()
+    // With nothing blocked, skip finding the client address.
+    if shared.attacks.blocked_now() > 0
+        && let Some(ip) = client_addr()
         && let Some(secs) = shared
             .attacks
             .blocked_for(ip, &route.project, access_log::now_ms())
@@ -1461,6 +1487,58 @@ async fn prepare<'r>(
             });
         }
     }
+
+    // Request shaping that needs no sign-in: redirects, CORS preflights
+    // and the body size limit.
+    let shape = rt.shapes[route_idx].as_ref();
+    let origin = shape
+        .filter(|s| s.has_cors())
+        .and_then(|_| find_header("origin"));
+    if let Some(s) = shape {
+        if let Some(a) = s.early(&crate::shaping::Incoming {
+            method: method_str,
+            path,
+            query: target_str.split_once('?').map(|(_, q)| q),
+            host: host_str,
+            https: c.https,
+            origin,
+            preflight_method: find_header("access-control-request-method"),
+            preflight_headers: find_header("access-control-request-headers"),
+        }) {
+            return Plan::Answer(Answer::Plugin {
+                outcome: if a.status == 204 || a.status == 403 {
+                    "cors_preflight"
+                } else {
+                    "redirect"
+                },
+                status: a.status,
+                headers: a.headers,
+                body: a.body,
+                reuse: can_reuse,
+            });
+        }
+        // From here on, the gateway's own answers to an allowed origin
+        // carry CORS headers, so the browser's script can read them.
+        if let Some(o) = origin {
+            log.cors = s.cors_headers(o);
+        }
+        if let (Some(max), Framing::Length(n)) = (s.max_body(), framing)
+            && n > max
+        {
+            return Plan::Answer(Answer::Refused {
+                status: 413,
+                error: "body_too_large",
+                message: format!("the request body is larger than {max} bytes"),
+                extra: Vec::new(),
+                reuse: false,
+            });
+        }
+    }
+    let origin = origin.map(str::to_string);
+    let accept_encoding = shape
+        .filter(|s| s.has_compress())
+        .and_then(|_| find_header("accept-encoding"))
+        .map(str::to_string);
 
     // API key or token, and rate limit, as in the Pingora engine.
     let mut consumer_limit = None;
@@ -1629,14 +1707,36 @@ async fn prepare<'r>(
             .await;
         if let Some(a) = action.respond {
             return Plan::Answer(Answer::Plugin {
+                outcome: "plugin",
                 status: a.status,
                 headers: a.headers,
                 body: a.body,
                 reuse: can_reuse,
-                outcome: "plugin",
             });
         }
         plugin = Some(action);
+    }
+    if let Some(s) = shape.filter(|s| s.has_request_rules()) {
+        let headers = head
+            .hdrs
+            .iter()
+            .filter_map(|h| {
+                Some((
+                    std::str::from_utf8(slice(b, h.name)).ok()?,
+                    std::str::from_utf8(slice(b, h.value)).ok()?,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let a = s.request(
+            &headers,
+            &crate::shaping::Vars {
+                consumer: log.consumer.as_deref(),
+                client_ip: &c.client_ip,
+                request_id: &log.request_id,
+                route: &route.name,
+            },
+        );
+        plugin = Some(crate::shaping::merge_request(a, plugin));
     }
     // A plugin's path replaces the request's, before the route's own
     // prefix is stripped; the query stays.
@@ -1649,6 +1749,37 @@ async fn prepare<'r>(
                 None => p.clone(),
             });
     let target_str = plugin_target.as_deref().unwrap_or(target_str);
+    // The path sent upstream: the prefix stripped, then any rewrite.
+    let mut upstream_target: std::borrow::Cow<'_, str> = if route.strip_prefix {
+        router::strip_path_prefix(&route.path_prefix, target_str).into()
+    } else {
+        target_str.into()
+    };
+    if let Some(s) = shape {
+        let (p, q) = match upstream_target.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (upstream_target.as_ref(), None),
+        };
+        match s.rewrite(p) {
+            None => {}
+            Some(Ok(new)) => {
+                upstream_target = match q {
+                    Some(q) => format!("{new}?{q}"),
+                    None => new,
+                }
+                .into();
+            }
+            Some(Err(message)) => {
+                return Plan::Answer(Answer::Error {
+                    status: 400,
+                    error: "bad_request",
+                    message,
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
+            }
+        }
+    }
 
     // An idempotency key, on a route that takes them.
     let mut idem_key = None;
@@ -1770,11 +1901,7 @@ async fn prepare<'r>(
     out.extend_from_slice(method);
     out.push(b' ');
     let target_at = out.len();
-    if route.strip_prefix {
-        out.extend_from_slice(router::strip_path_prefix(&route.path_prefix, target_str).as_bytes());
-    } else {
-        out.extend_from_slice(target_str.as_bytes());
-    }
+    out.extend_from_slice(upstream_target.as_bytes());
     let target_end = out.len();
     out.extend_from_slice(if head.minor == 1 {
         b" HTTP/1.1\r\n"
@@ -1846,10 +1973,14 @@ async fn prepare<'r>(
         t.write_headers(out);
     }
     // A route whose upstream signs bodies is signed once the body is read.
-    // A request with an idempotency key is read whole too, to tell it
-    // apart from another request with the same key.
-    let whole_body =
-        !llm && upgrade_to.is_none() && (up_cfg.is_some_and(|u| u.sign_body) || idem_key.is_some());
+    // So is a request with an idempotency key, to tell it apart from
+    // another with the same key, and a chunked body on a route with a size
+    // limit, to count it before any of it goes upstream.
+    let whole_body = !llm
+        && upgrade_to.is_none()
+        && (up_cfg.is_some_and(|u| u.sign_body)
+            || idem_key.is_some()
+            || (framing == Framing::Chunked && shape.is_some_and(|s| s.max_body().is_some())));
     if let Some(secret) = rt.signers.get(up_name)
         && !whole_body
     {
@@ -1892,6 +2023,9 @@ async fn prepare<'r>(
         llm,
         whole_body,
         plugins,
+        shape,
+        origin,
+        accept_encoding,
         idem_key,
         idem_client,
     })
@@ -1978,6 +2112,190 @@ async fn plugin_response(
     (!a.fail).then_some(a)
 }
 
+/// The route's response header changes and CORS headers, with the
+/// plugins' (which win where both set one).
+///
+/// With `accept` (the request's `accept-encoding`, `None` when the answer
+/// can't be compressed here), also the coding to compress the body with;
+/// the header changes that needs are in the action then.
+fn shape_response(
+    shape: Option<&crate::shaping::Shape>,
+    origin: Option<&str>,
+    accept: Option<&str>,
+    status: u16,
+    buf: &[u8],
+    hdrs: &[Hdr],
+    plugin: Option<crate::plugins::ResponseAction>,
+) -> (
+    Option<crate::plugins::ResponseAction>,
+    Option<crate::shaping::Encoding>,
+) {
+    let Some(s) = shape.filter(|s| s.has_response_rules() || s.has_compress()) else {
+        return (plugin, None);
+    };
+    let headers = hdrs
+        .iter()
+        .filter_map(|h| {
+            Some((
+                std::str::from_utf8(slice(buf, h.name)).ok()?,
+                std::str::from_utf8(slice(buf, h.value)).ok()?,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let mut action = if s.has_response_rules() {
+        Some(crate::shaping::merge_response(
+            s.response(origin, &headers),
+            plugin,
+        ))
+    } else {
+        plugin
+    };
+    let enc = accept.and_then(|_| s.compression(accept, status, &headers));
+    if let Some(e) = enc {
+        crate::shaping::compressed_headers(e, &headers, action.get_or_insert_default());
+    }
+    (action, enc)
+}
+
+/// Reads a body piece by piece, framing taken off.
+struct Pieces {
+    framing: Framing,
+    chunked: Chunked,
+    done: bool,
+}
+
+impl Pieces {
+    fn new(framing: Framing) -> Pieces {
+        Pieces {
+            framing,
+            chunked: Chunked::default(),
+            done: matches!(framing, Framing::None | Framing::Length(0)),
+        }
+    }
+
+    /// The next piece of the body, or `None` at its end. Bytes past the
+    /// body stay in `buf`.
+    async fn next<R: AsyncRead + Unpin>(
+        &mut self,
+        src: &mut R,
+        buf: &mut BytesMut,
+        read_in: Duration,
+    ) -> io::Result<Option<Bytes>> {
+        loop {
+            if self.done {
+                return Ok(None);
+            }
+            match &mut self.framing {
+                Framing::None => self.done = true,
+                Framing::Length(left) => {
+                    if !buf.is_empty() {
+                        let take = (*left).min(buf.len() as u64) as usize;
+                        *left -= take as u64;
+                        self.done = *left == 0;
+                        return Ok(Some(buf.split_to(take).freeze()));
+                    }
+                    read_more(src, buf, read_in).await?;
+                }
+                Framing::Chunked => {
+                    if !buf.is_empty() {
+                        let mut data = BytesMut::new();
+                        let n = self
+                            .chunked
+                            .decode(buf, &mut |d| data.extend_from_slice(d))
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        buf.advance(n);
+                        self.done = self.chunked.done();
+                        if !data.is_empty() {
+                            return Ok(Some(data.freeze()));
+                        }
+                        if self.done {
+                            return Ok(None);
+                        }
+                    }
+                    read_more(src, buf, read_in).await?;
+                }
+                Framing::UntilClose => {
+                    if !buf.is_empty() {
+                        return Ok(Some(buf.split().freeze()));
+                    }
+                    buf.reserve(16 * 1024);
+                    let n = timeout(read_in, src.read_buf(buf))
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read timed out"))??;
+                    if n == 0 {
+                        self.done = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sends an upstream body to an HTTP/1.1 client compressed, chunked.
+async fn compressed_h1<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    enc: crate::shaping::Encoding,
+    framing: Framing,
+    src: &mut R,
+    buf: &mut BytesMut,
+    dst: &mut W,
+    read_in: Duration,
+    mut tap: Tap<'_>,
+) -> io::Result<()> {
+    let mut e = crate::shaping::Encoder::new(enc);
+    let mut pieces = Pieces::new(framing);
+    let mut out = Vec::new();
+    while let Some(p) = pieces.next(src, buf, read_in).await? {
+        if let Some(t) = tap.as_mut() {
+            t(&p);
+        }
+        let z = e.feed(&p)?;
+        if !z.is_empty() {
+            out.clear();
+            let _ = write!(out, "{:x}\r\n", z.len());
+            out.extend_from_slice(&z);
+            out.extend_from_slice(b"\r\n");
+            dst.write_all(&out).await?;
+        }
+    }
+    let z = e.finish()?;
+    out.clear();
+    if !z.is_empty() {
+        let _ = write!(out, "{:x}\r\n", z.len());
+        out.extend_from_slice(&z);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    dst.write_all(&out).await
+}
+
+/// Sends an upstream body to an HTTP/2 or HTTP/3 stream compressed.
+async fn compressed_mux<R: Responder>(
+    enc: crate::shaping::Encoding,
+    framing: Framing,
+    upstream: &mut Up,
+    ubuf: &mut BytesMut,
+    out: &mut R,
+    mut tap: Tap<'_>,
+    read_in: Duration,
+) -> io::Result<()> {
+    let mut e = crate::shaping::Encoder::new(enc);
+    let mut pieces = Pieces::new(framing);
+    while let Some(p) = pieces.next(upstream, ubuf, read_in).await? {
+        if let Some(t) = tap.as_mut() {
+            t(&p);
+        }
+        let z = e.feed(&p)?;
+        if !z.is_empty() {
+            out.data(Bytes::from(z)).await?;
+        }
+    }
+    let z = e.finish()?;
+    if !z.is_empty() {
+        out.data(Bytes::from(z)).await?;
+    }
+    out.finish().await
+}
+
 fn plugin_failed() -> Answer {
     Answer::Error {
         status: 500,
@@ -2010,14 +2328,14 @@ enum Answer {
         extra: Vec<(&'static str, String)>,
         reuse: bool,
     },
-    /// A plugin's own answer, or a kept idempotent answer, as `outcome`
-    /// says.
+    /// A plugin's own answer, request shaping's (a redirect, a CORS
+    /// preflight) or a kept idempotent answer, as `outcome` says.
     Plugin {
+        outcome: &'static str,
         status: u16,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
         reuse: bool,
-        outcome: &'static str,
     },
     /// An error whose message is made for this request, such as an LLM
     /// token limit's.
@@ -2093,6 +2411,12 @@ struct Forward<'r> {
     whole_body: bool,
     /// Plugins run on this route's responses.
     plugins: bool,
+    /// The route's request shaping, and the request's `origin` header when
+    /// its CORS settings need it.
+    shape: Option<&'r crate::shaping::Shape>,
+    origin: Option<String>,
+    /// The request's `accept-encoding`, when the route compresses.
+    accept_encoding: Option<String>,
     /// The request's idempotency key, on a route that takes them.
     idem_key: Option<String>,
     /// The client's address past trusted proxies, which keys are kept
@@ -2150,11 +2474,11 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
             reuse,
         } => respond_error(client, log, *status, error, message, extra, *reuse).await,
         Answer::Plugin {
+            outcome,
             status,
             headers,
             body,
             reuse,
-            outcome,
         } => {
             log.status = *status;
             log.outcome = outcome;
@@ -2167,7 +2491,7 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
                     .and_then(|c| c.canonical_reason())
                     .unwrap_or("")
             );
-            for (k, v) in headers {
+            for (k, v) in headers.iter().chain(&log.cors) {
                 if k != "x-request-id" {
                     let _ = write!(out, "{k}: {v}\r\n");
                 }
@@ -2415,6 +2739,16 @@ async fn body_gate<R: AsyncRead + Unpin>(
         (Some(u), None) => u.sign_body_max_bytes,
         (None, Some(i)) => i.max_body_bytes,
         (None, None) => f.up.map_or(0, |u| u.sign_body_max_bytes),
+    };
+    // The route's own body limit, when it has one.
+    let route_max = f
+        .shape
+        .and_then(|s| s.max_body())
+        .map(|m| usize::try_from(m).unwrap_or(usize::MAX));
+    let max = match route_max {
+        Some(r) if f.up.is_some_and(|u| u.sign_body) || idem.is_some() => max.min(r),
+        Some(r) => r,
+        None => max,
     };
     let room = match f.framing {
         Framing::None => 0,
@@ -2758,16 +3092,21 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
             reuse: false,
         });
     };
-    let body = match read_whole(f.framing, src, &mut c.buf, llm.max_body_bytes()).await {
+    let max = f
+        .shape
+        .and_then(|s| s.max_body())
+        .map_or(llm.max_body_bytes(), |m| {
+            usize::try_from(m)
+                .unwrap_or(usize::MAX)
+                .min(llm.max_body_bytes())
+        });
+    let body = match read_whole(f.framing, src, &mut c.buf, max).await {
         Ok(Some(b)) => b,
         Ok(None) => {
             return Err(Answer::Refused {
                 status: 413,
                 error: "body_too_large",
-                message: format!(
-                    "the request body is larger than {} bytes",
-                    llm.max_body_bytes()
-                ),
+                message: format!("the request body is larger than {max} bytes"),
                 extra: Vec::new(),
                 reuse: false,
             });
@@ -2945,6 +3284,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         is_head,
         llm: f_llm,
         plugins,
+        shape,
+        origin,
+        accept_encoding,
         ..
     } = f;
     // A request body already read in full goes out with the head.
@@ -3063,6 +3405,21 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
+    let mut compress = None;
+    if resp.status != 101 {
+        // Compressed bodies go chunked, which HTTP/1.0 lacks.
+        let can_compress = client_minor == 1 && rframing != Framing::None && upgrade_to.is_none();
+        (plugin, compress) = shape_response(
+            shape,
+            origin.as_deref(),
+            accept_encoding.as_deref().filter(|_| can_compress),
+            resp.status,
+            ub,
+            &resp.hdrs,
+            plugin,
+        );
+    }
+    let rechunk = rechunk && compress.is_none();
 
     if resp.status == 101 && upgrade_to.is_some() {
         // Switched: send the 101 on, then pass bytes both ways until one
@@ -3130,7 +3487,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
-    if rechunk {
+    if rechunk || compress.is_some() {
         out.extend_from_slice(b"transfer-encoding: chunked\r\n");
     }
     let _ = write!(out, "x-request-id: {}\r\n", log.request_id);
@@ -3153,6 +3510,39 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     }
     out.extend_from_slice(b"\r\n");
     c.ubuf.advance(resp.len);
+    if let Some(enc) = compress {
+        client.write_all(&c.out).await?;
+        let tap = f_llm || idem.is_some();
+        let mut feed = |d: &[u8]| {
+            if let Some(g) = &mut llm_guard {
+                g.feed(d);
+            }
+            if let Some(r) = &mut idem {
+                r.feed(d);
+            }
+        };
+        compressed_h1(
+            enc,
+            rframing,
+            &mut upstream,
+            &mut c.ubuf,
+            client,
+            up_times(up).1,
+            if tap { Some(&mut feed) } else { None },
+        )
+        .await?;
+        if let Some(r) = idem {
+            r.finish();
+        }
+        if up_keepalive && c.ubuf.is_empty() {
+            worker.give_back(target_addr, sni, upstream);
+        }
+        return Ok(if keepalive {
+            Next::KeepAlive
+        } else {
+            Next::Close
+        });
+    }
     // A body already read in full goes out in the same write as the head.
     let rframing = match rframing {
         Framing::Length(n) if n <= COALESCE && n as usize <= c.ubuf.len() => {
@@ -3462,17 +3852,17 @@ impl Responder for H2Responder {
 /// Sends a response the gateway makes itself.
 async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> io::Result<()> {
     if let Answer::Plugin {
+        outcome,
         status,
         headers,
         body,
-        outcome,
         ..
     } = a
     {
         log.status = *status;
         log.outcome = outcome;
         let mut resp = http::Response::builder().status(*status);
-        for (k, v) in headers {
+        for (k, v) in headers.iter().chain(&log.cors) {
             if k != "x-request-id" {
                 resp = resp.header(k.as_str(), v.as_str());
             }
@@ -3535,6 +3925,9 @@ async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> 
         .header("x-request-id", log.request_id.as_str());
     for (k, v) in extra {
         resp = resp.header(*k, v.as_str());
+    }
+    for (k, v) in &log.cors {
+        resp = resp.header(k.as_str(), v.as_str());
     }
     let resp = resp.body(()).map_err(io::Error::other)?;
     out.head(resp, false).await?;
@@ -3882,6 +4275,18 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             None => return answer_mux(&mut respond, log, &plugin_failed()).await,
         }
     }
+    let compress;
+    (plugin, compress) = shape_response(
+        f.shape,
+        f.origin.as_deref(),
+        f.accept_encoding
+            .as_deref()
+            .filter(|_| rframing != Framing::None),
+        resp.status,
+        ub,
+        &resp.hdrs,
+        plugin,
+    );
 
     let mut out = http::Response::builder().status(resp.status);
     if let Some(headers) = out.headers_mut() {
@@ -3941,7 +4346,22 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             r.feed(d);
         }
     };
-    if !end
+    if let Some(enc) = compress.filter(|_| !end) {
+        if let Err(e) = compressed_mux(
+            enc,
+            rframing,
+            &mut upstream,
+            &mut c.ubuf,
+            &mut respond,
+            if tap { Some(&mut feed) } else { None },
+            up_times(f.up).1,
+        )
+        .await
+        {
+            respond.abort();
+            return Err(e);
+        }
+    } else if !end
         && let Err(e) = mux_body(
             rframing,
             &mut upstream,

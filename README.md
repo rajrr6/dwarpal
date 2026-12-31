@@ -24,6 +24,10 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   differently (`..`, `//`, `;`, `%2F`, needless `%` escapes) is refused with
   400, so a route's key check can't be stepped around. Two routes whose
   prefixes differ only by case (`/Api` and `/api`) are refused in config.
+- **Request shaping per route:** CORS with preflights answered before
+  sign-in, headers set, removed or renamed both ways, regex path rewrites,
+  redirects (including HTTP to HTTPS), a request body size limit and
+  brotli or gzip compression of answers.
 - **Headers the gateway sets can't be forged.** A client's copy of the key,
   consumer, request id and forwarding headers is dropped, under the
   underscore spelling too (`x_consumer_name`), which many upstreams read as
@@ -218,7 +222,11 @@ token_sha256 = "..."   # a personal token for scripts, from `dwarpal new-key`
 Routes in no project, attack detection, blocked addresses, the global policy
 and templates are gateway-wide: only a role on all projects reaches them.
 Someone with roles on single projects sees only those projects' routes,
-upstreams, keys, traffic, errors and history. A project Admin can give and
+upstreams, keys, traffic, errors and history. An upstream belongs to every
+project whose routes send to it, as their upstream, canary or mirror: changing
+it, or pointing another route at it, needs a role on all of them. Upstreams of
+LLM providers get the provider's API key, so only an Owner may change them.
+A project Admin can give and
 take away roles on their own projects, never a role on all projects; only an
 Owner can make Owners, and the last Owner can't be removed. The admin token
 always acts as an Owner, so there is a way in when sign-in is down.
@@ -471,12 +479,23 @@ block = "high"                    # off (default), high, medium, all, or ["sql_i
 block_minutes = 60
 ```
 
-- A blocked client gets `403` with `{"error":"blocked"}` and `retry-after`
-  on every route, on both engines, until the block runs out. The health
-  check and ACME challenges still answer.
-- A project's policy decides whether attacks on its routes block; the block
-  itself covers the client everywhere. Brute force, scanning and flood are
-  counted per client and project, against that project's thresholds.
+- A blocked client gets `403` with `{"error":"blocked"}` and `retry-after`,
+  on both engines, until the block runs out. The health check and ACME
+  challenges still answer.
+- Attack patterns (SQL injection and the like) block a client once it has
+  sent 3 in a window, so one odd search or a mistyped link does not.
+  Brute force, scanning and flood block when their thresholds are passed.
+- A request a browser marks `sec-fetch-site: cross-site` was made by
+  another site's page (an `<img>` or form), not by its user, so it is
+  reported but never counted toward a block: otherwise any page could get
+  its visitors blocked by linking to an attack. A tool can send that
+  header too, so such a client is still reported, rate limited and can be
+  blocked by hand.
+- A project with its own policy blocks only on its own routes, so its
+  thresholds never lock a client out of other projects. Attacks on a
+  project that follows the global policy, on routes in no project, and
+  blocks set by hand cover every route. Counts are per client and project,
+  against that project's thresholds.
 - Loopback, `server.trusted_proxies` and `ignore_ips` are never blocked, so
   a load balancer is never cut off. An IPv6 client is blocked by its /64.
 - The Security tab lists blocked addresses, how many requests each had
@@ -713,7 +732,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `strip_prefix` | remove `path_prefix` before forwarding |
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
-| | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. Keys live in each gateway's memory (at most 100,000 keys and 256 MiB of answers). Not on LLM routes |
+| | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory. Not on LLM routes |
 | | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. The fast core copies requests whose body it holds whole (up to 64 KiB, or a signed body); the Pingora engine copies GET, HEAD and OPTIONS without a body. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
@@ -721,6 +740,13 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `total_rate_limit` | one limit for the whole route, shared by every caller, on top of each caller's own; a caller it refuses keeps its own token |
 | | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer, or read past `server.trusted_proxies` |
 | | `project` | the project (module) the route belongs to, one of the `[[project]]` names; empty means none |
+| | `cors` | browser cross-origin access: `allow_origins` (exact, `https://*.example.com`, or `"*"` without credentials), `allow_methods`, `allow_headers`, `expose_headers`, `allow_credentials`, `max_age_secs` (default `600`). Preflights are answered by the gateway before any sign-in, and the gateway's own errors (401, 429) carry the CORS headers so a browser's script can read them. The upstream's own `access-control-*` headers are replaced |
+| | `request_headers`, `response_headers` | `set = { name = "value" }`, `remove = [..]`, `rename = { old = "new" }`. Request values may use `$consumer`, `$client_ip`, `$request_id` and `$route`. Headers the gateway writes itself (the key, consumer, request id, forwarding, framing and `host`) can't be changed. A plugin on the same route runs after and wins |
+| | `rewrite` | `{ from = "regex", to = "/path/$1" }`: rewrites the path sent upstream (after `strip_prefix`); the query stays. A path that doesn't match goes as it is, and a result the router would refuse (such as `//`) gets 400 |
+| | `redirect` | `{ to = "https://new.example.com$rest", status = 308 }`: answer every request with a redirect. `$host`, `$path` and `$rest` (the path after `path_prefix`) are filled in and the query is kept. Status 301, 302, 303, 307 or 308 (default) |
+| | `https_only` | redirect plain HTTP requests to the same URL over HTTPS with 308, which keeps the method and body |
+| | `compress` | `{ min_bytes = 1024, types = [] }`: compress answers for clients that accept it, brotli or gzip on the core engine (gzip on Pingora). Only uncompressed bodies of the listed types (default text, JSON, JavaScript, XML, SVG, `+json`, `+xml`) at least `min_bytes` long, never a `206`, a `no-transform` answer or an HTTP/1.0 client. The body goes chunked, `vary: accept-encoding` is added and a strong ETag turns weak. Each piece is flushed, so streamed answers still stream |
+| | `max_body_bytes` | largest request body the route takes; past it, 413. A chunked body is counted before any of it goes upstream (the core engine reads it whole, up to the limit) |
 | `[[project]]` | `name`, `description` | a project, such as one module of a product: a group of routes the dashboard tracks and configures on its own or together with the others. A project that still has routes can't be deleted from the dashboard API |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
 | | `routes` | routes this key may call (empty = all) |
