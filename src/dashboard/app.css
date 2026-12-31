@@ -182,6 +182,18 @@ dd { margin: 0; font-weight: 500; overflow-wrap: anywhere; }
 .login-card h2 { margin-bottom: 6px; }
 #login form { display: flex; gap: 8px; margin-top: 18px; }
 #login-error:empty { display: none; }
+a.button { display: block; text-align: center; text-decoration: none; padding: 9px 16px; border-radius: var(--radius-sm); background: var(--accent); color: var(--on-accent); font-weight: 550; margin-top: 18px; }
+a.button:hover { background: var(--accent-hover); }
+#login .or { text-align: center; margin: 14px 0 0; }
+
+/* ---- who is signed in, and what they may change ---------------------------- */
+.me { flex: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; margin-left: auto; }
+.readonly-note { margin: -8px 0 18px; padding: 8px 12px; border-radius: var(--radius-sm); background: var(--sunken); border: 1px solid var(--line); color: var(--muted); }
+.roles-help { margin-top: 28px; }
+.roles-help summary { cursor: pointer; font-weight: 600; }
+.roles-help th { text-align: left; white-space: nowrap; width: 1%; }
+.filters { margin-bottom: 10px; }
+td.right { text-align: right; }
 
 /* ---- observability -------------------------------------------------------- */
 .chart { margin: 8px 0 26px; }
@@ -264,3 +276,20 @@ details.shaping[open] > summary { margin-bottom: 8px; }
   border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--card); color: var(--fg); width: 100%;
 }
 .grid textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+/* Policies tab */
+.policy-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; margin-top: 8px; align-items: start; }
+.policy-card .grid { grid-template-columns: 1fr 1fr; border: none; padding: 0; box-shadow: none; background: none; }
+.policy-card .grid > label:first-child { grid-column: 1 / -1; }
+td strong + .small { white-space: nowrap; }
+.policy-card h3 { margin: 0 0 2px; }
+.policy-head { margin-bottom: 10px; }
+.policy-head p { margin: 0; }
+.policy-effective { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 6px 0 10px; font-size: 13px; background: none; border: none; box-shadow: none; padding: 0; }
+.policy-card details summary { cursor: pointer; color: var(--accent); font-weight: 550; margin-top: 4px; }
+.policy-card details[open] summary { margin-bottom: 12px; }
+fieldset.kinds { grid-column: 1 / -1; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 12px; }
+fieldset.kinds[hidden] { display: none; }
+fieldset.kinds legend { font-size: 12px; font-weight: 550; color: var(--muted); padding: 0 4px; }
+fieldset.kinds label.check { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--fg); }
+td button + button { margin-left: 6px; }
+@media (max-width: 600px) { .policy-grid { grid-template-columns: 1fr; } .policy-card .grid { grid-template-columns: 1fr; } }

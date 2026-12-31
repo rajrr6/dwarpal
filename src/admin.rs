@@ -3,19 +3,22 @@
 
 //! Admin API and web dashboard, served on their own listener.
 //!
-//! Every `/api` call needs `Authorization: Bearer <admin token>`; the token
-//! is stored only as a SHA-256 hash in the config. The dashboard's static
-//! files are public, but they hold no data: the browser fetches everything
-//! through the API with the token the operator types in.
+//! Every `/api` call needs `Authorization: Bearer <token>`: the admin
+//! token (an Owner), a user's personal token, or a session token from
+//! signing in through `[admin.sso]`. Tokens are stored only as SHA-256
+//! hashes. What each caller may do comes from their role; see `access`.
+//! The dashboard's static files are public, but they hold no data: the
+//! browser fetches everything through the API.
 //!
 //! Each change to routes, upstreams or keys is validated, applied without a
 //! restart, saved to the config file and written to the audit log.
 
+use crate::access::{self, Identity, Need};
 use crate::access_log;
 use crate::auth;
 use crate::config::{
-    AlertRule, AlertsConfig, ApiKeyConfig, Config, RateLimitConfig, RouteConfig, UpstreamConfig,
-    valid_name,
+    AdminRole, AdminUserConfig, AlertRule, AlertsConfig, ApiKeyConfig, Config, RateLimitConfig,
+    RouteConfig, UpstreamConfig, valid_name,
 };
 use crate::runtime::{ApplyError, Runtime, Shared};
 use async_trait::async_trait;
@@ -24,8 +27,9 @@ use pingora::apps::http_app::ServeHttp;
 use pingora::protocols::http::ServerSession;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
 
 const INDEX_HTML: &str = include_str!("dashboard/index.html");
@@ -35,6 +39,8 @@ const PAGES_JS: &str = include_str!("dashboard/pages.js");
 const ALERTS_JS: &str = include_str!("dashboard/alerts.js");
 const SECURITY_JS: &str = include_str!("dashboard/security.js");
 const SHAPING_JS: &str = include_str!("dashboard/shaping.js");
+const POLICIES_JS: &str = include_str!("dashboard/policies.js");
+const ACCESS_JS: &str = include_str!("dashboard/access.js");
 
 /// Largest request body the admin API reads.
 const MAX_BODY: usize = 1024 * 1024;
@@ -49,14 +55,38 @@ const LOGIN_LIMIT: crate::config::RateLimitConfig = crate::config::RateLimitConf
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
                    img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
+/// Changes kept for the audit history on the dashboard.
+const AUDIT_KEEP: usize = 2000;
+
 pub struct AdminApp {
     shared: Arc<Shared>,
+    sso: crate::sso::Sso,
 }
 
 impl AdminApp {
     pub fn new(shared: Arc<Shared>) -> AdminApp {
-        AdminApp { shared }
+        AdminApp {
+            shared,
+            sso: crate::sso::Sso::default(),
+        }
     }
+}
+
+/// Who is making the current API call, and the projects it touches, for
+/// `audit` to record without every handler passing them along.
+#[derive(Clone)]
+struct Actor {
+    who: String,
+    projects: Vec<String>,
+}
+
+tokio::task_local! {
+    static ACTOR: Actor;
+}
+
+fn audit_log() -> &'static Mutex<VecDeque<Value>> {
+    static LOG: std::sync::OnceLock<Mutex<VecDeque<Value>>> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
 /// A plain request, so routing can be unit tested without a socket.
@@ -72,6 +102,8 @@ pub struct AdminResponse {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    /// For a redirect.
+    pub location: Option<String>,
 }
 
 fn json_response(status: u16, v: Value) -> AdminResponse {
@@ -79,6 +111,16 @@ fn json_response(status: u16, v: Value) -> AdminResponse {
         status,
         content_type: "application/json",
         body: v.to_string().into_bytes(),
+        location: None,
+    }
+}
+
+fn redirect(to: String) -> AdminResponse {
+    AdminResponse {
+        status: 302,
+        content_type: "text/plain; charset=utf-8",
+        body: Vec::new(),
+        location: Some(to),
     }
 }
 
@@ -113,6 +155,43 @@ struct KeyUpdate {
     routes: Vec<String>,
     #[serde(default)]
     rate_limit: Option<RateLimitConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserUpdate {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    role: Option<AdminRole>,
+    #[serde(default)]
+    projects: BTreeMap<String, AdminRole>,
+}
+
+/// Dashboard users, without their token hashes.
+fn users_view(cfg: &Config) -> Value {
+    let users = cfg.admin.as_ref().map_or(&[][..], |a| &a.users[..]);
+    json!(
+        users
+            .iter()
+            .map(|u| json!({
+                "email": u.email,
+                "name": u.name,
+                "role": u.role.map(AdminRole::as_str),
+                "projects": u.projects.iter().map(|(k, v)| (k.clone(), json!(v.as_str()))).collect::<serde_json::Map<_, _>>(),
+                "has_token": u.token_sha256.is_some(),
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn owners(cfg: &Config) -> usize {
+    cfg.admin.as_ref().map_or(0, |a| {
+        a.users
+            .iter()
+            .filter(|u| u.role == Some(AdminRole::Owner))
+            .count()
+    })
 }
 
 /// A config view for the dashboard. Key hashes are left out: they are not
@@ -200,33 +279,78 @@ fn generate_key() -> Result<String, AdminResponse> {
     auth::generate_key().map_err(|_| error_response(500, "rng_error", "no random source"))
 }
 
+/// Writes one admin action to the log and the dashboard's history, with
+/// the signed-in user making the call.
 fn audit(client_ip: &str, action: &str, target: &str, ok: bool, detail: &str) {
+    let actor = ACTOR.try_with(Actor::clone).ok();
+    audit_as(actor.as_ref(), client_ip, action, target, ok, detail);
+}
+
+fn audit_as(
+    actor: Option<&Actor>,
+    client_ip: &str,
+    action: &str,
+    target: &str,
+    ok: bool,
+    detail: &str,
+) {
     let line = json!({
         "ts": access_log::now_rfc3339(),
         "kind": "admin_audit",
+        "user": actor.map(|a| a.who.as_str()),
         "client_ip": client_ip,
         "action": action,
         "target": target,
         "ok": ok,
         "detail": detail,
     });
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}");
+    {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+    }
+    let mut entry = line;
+    entry["projects"] = json!(actor.map(|a| a.projects.clone()).unwrap_or_default());
+    if let Value::Object(m) = &mut entry {
+        m.remove("kind");
+    }
+    let mut log = audit_log().lock().unwrap();
+    if log.len() >= AUDIT_KEEP {
+        log.pop_front();
+    }
+    log.push_back(entry);
 }
 
 impl AdminApp {
-    fn authorized(&self, rt: &Runtime, header: Option<&str>) -> bool {
-        let Some(admin) = &rt.cfg.admin else {
-            return false;
+    /// Who a bearer token belongs to: the admin token (an Owner), a live
+    /// sign-in session, or a user's personal token. Roles are read from
+    /// the running config each time, so a change applies at once.
+    fn identify(&self, rt: &Runtime, header: Option<&str>) -> Option<Identity> {
+        let admin = rt.cfg.admin.as_ref()?;
+        let token = header.and_then(|h| h.strip_prefix("Bearer "))?.trim();
+        if token.is_empty() {
+            return None;
+        }
+        let got = auth::hash_key(token);
+        let matches = |hex_hash: &str| {
+            hex::decode(hex_hash.to_ascii_lowercase())
+                .is_ok_and(|want| want.len() == 32 && bool::from(got.ct_eq(want.as_slice())))
         };
-        let Some(token) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
-            return false;
-        };
-        let Ok(want) = hex::decode(admin.token_sha256.to_ascii_lowercase()) else {
-            return false;
-        };
-        let got = auth::hash_key(token.trim());
-        want.len() == 32 && bool::from(got.ct_eq(want.as_slice()))
+        if matches(&admin.token_sha256) {
+            return Some(Identity::admin_token());
+        }
+        if token.starts_with(crate::sso::SESSION_PREFIX) {
+            let email = self.sso.session(token)?;
+            return admin
+                .users
+                .iter()
+                .find(|u| u.email.eq_ignore_ascii_case(&email))
+                .map(|u| Identity::from_user(u, "sso"));
+        }
+        admin
+            .users
+            .iter()
+            .find(|u| u.token_sha256.as_deref().is_some_and(matches))
+            .map(|u| Identity::from_user(u, "user_token"))
     }
 
     /// Routes one admin request. Public so tests can call it directly.
@@ -234,11 +358,97 @@ impl AdminApp {
         if let Some(page) = static_file(&req.method, &req.path) {
             return page;
         }
-        if let Some(refused) = self.gate(&req.path, req.authorization.as_deref(), &req.client_ip) {
-            return refused;
+        if req.path.starts_with("/auth/") {
+            return self.auth_page(&req.method, &req.path, &req.client_ip).await;
         }
-        self.api(req).await
+        let id = match self.gate(&req.path, req.authorization.as_deref(), &req.client_ip) {
+            Ok(id) => id,
+            Err(refused) => return refused,
+        };
+        self.api(req, id).await
     }
+
+    /// The sign-in pages, which need no token: `/auth/info` (what the
+    /// sign-in screen offers), `/auth/login` and `/auth/callback`.
+    /// `path` holds the query string.
+    async fn auth_page(&self, method: &str, path: &str, ip: &str) -> AdminResponse {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let rt = self.shared.current();
+        let sso = rt.cfg.admin.as_ref().and_then(|a| a.sso.clone());
+        match (method, path) {
+            ("GET", "/auth/info") => json_response(
+                200,
+                json!({ "sso": sso.as_ref().map(|s| json!({ "label": s.label })) }),
+            ),
+            ("GET", "/auth/login") => {
+                let Some(sso) = sso else {
+                    return error_response(404, "no_sso", "single sign-on is not set up");
+                };
+                let key = format!("admin-sso|{ip}");
+                if !self.shared.limiter.check(&key, &LOGIN_LIMIT).allowed {
+                    return signin_error("too many sign-in attempts; wait and try again");
+                }
+                match self.sso.start(&sso).await {
+                    Ok(url) => redirect(url),
+                    Err(m) => {
+                        log::warn!("admin sign-in could not start: {m}");
+                        signin_error(&m)
+                    }
+                }
+            }
+            ("GET", "/auth/callback") => {
+                let Some(sso) = sso else {
+                    return error_response(404, "no_sso", "single sign-on is not set up");
+                };
+                if let Some(e) = crate::sso::query_param(query, "error") {
+                    return signin_error(&format!("the provider said: {e}"));
+                }
+                let (Some(code), Some(state)) = (
+                    crate::sso::query_param(query, "code"),
+                    crate::sso::query_param(query, "state"),
+                ) else {
+                    return signin_error("the provider's answer had no code");
+                };
+                let done = match self.sso.finish(&sso, &code, &state).await {
+                    Ok(d) => d,
+                    Err(m) => {
+                        audit(ip, "login", "", false, &m);
+                        return signin_error(&m);
+                    }
+                };
+                let admin = rt.cfg.admin.as_ref();
+                let Some(user) = admin.and_then(|a| {
+                    a.users
+                        .iter()
+                        .find(|u| u.email.eq_ignore_ascii_case(&done.email))
+                }) else {
+                    audit(ip, "login", &done.email, false, "not a dashboard user");
+                    return signin_error(&format!(
+                        "{} has no access to this dashboard; ask an Owner to add you",
+                        done.email
+                    ));
+                };
+                let hours = admin.map_or(8, |a| a.session_hours);
+                match self.sso.open(&user.email, hours) {
+                    Ok(token) => {
+                        let actor = Actor {
+                            who: user.email.clone(),
+                            projects: user.projects.keys().cloned().collect(),
+                        };
+                        audit_as(Some(&actor), ip, "login", &user.email, true, "sso");
+                        redirect(format!("/#session={token}"))
+                    }
+                    Err(m) => signin_error(&m),
+                }
+            }
+            _ => error_response(404, "not_found", "no such page"),
+        }
+    }
+}
+
+/// Back to the sign-in screen with a reason to show.
+fn signin_error(msg: &str) -> AdminResponse {
+    redirect(format!("/#signin-error={}", crate::sso::enc(msg)))
 }
 
 /// The dashboard's own files, which need no token and hold no data.
@@ -250,6 +460,8 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         ("GET", "/alerts.js") => ("text/javascript; charset=utf-8", ALERTS_JS),
         ("GET", "/security.js") => ("text/javascript; charset=utf-8", SECURITY_JS),
         ("GET", "/shaping.js") => ("text/javascript; charset=utf-8", SHAPING_JS),
+        ("GET", "/policies.js") => ("text/javascript; charset=utf-8", POLICIES_JS),
+        ("GET", "/access.js") => ("text/javascript; charset=utf-8", ACCESS_JS),
         ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),
         _ => return None,
     };
@@ -257,6 +469,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         status: 200,
         content_type,
         body: body.into(),
+        location: None,
     })
 }
 
@@ -269,37 +482,181 @@ impl AdminApp {
         path: &str,
         authorization: Option<&str>,
         client_ip: &str,
-    ) -> Option<AdminResponse> {
+    ) -> Result<Identity, AdminResponse> {
         if !path.starts_with("/api/") {
-            return Some(error_response(404, "not_found", "no such page"));
+            return Err(error_response(404, "not_found", "no such page"));
         }
         let throttle_key = format!("admin-login|{client_ip}");
         if !self.shared.limiter.has_token(&throttle_key, &LOGIN_LIMIT) {
-            return Some(error_response(
+            return Err(error_response(
                 429,
                 "too_many_attempts",
                 "too many failed logins; wait and try again",
             ));
         }
-        if !self.authorized(&self.shared.current(), authorization) {
-            self.shared.limiter.check(&throttle_key, &LOGIN_LIMIT);
-            audit(client_ip, "login", "", false, "bad or missing admin token");
-            return Some(error_response(
-                401,
-                "unauthorized",
-                "missing or invalid admin token",
-            ));
+        match self.identify(&self.shared.current(), authorization) {
+            Some(id) => Ok(id),
+            None => {
+                self.shared.limiter.check(&throttle_key, &LOGIN_LIMIT);
+                audit(
+                    client_ip,
+                    "login",
+                    "",
+                    false,
+                    "bad, expired or missing token",
+                );
+                Err(error_response(
+                    401,
+                    "unauthorized",
+                    "missing, expired or invalid token; sign in again",
+                ))
+            }
         }
-        None
     }
 
-    /// Serves an API call that already passed `gate`.
-    async fn api(&self, req: AdminRequest) -> AdminResponse {
+    /// Serves an API call that already passed `gate`: checks the caller's
+    /// role, runs the call as them, and trims the answer to what they may
+    /// see.
+    async fn api(&self, req: AdminRequest, id: Identity) -> AdminResponse {
+        let rt = self.shared.current();
+        let path = req.path.trim_start_matches("/api/").to_string();
+        let segments: Vec<&str> = path.split('/').collect();
+        let need = access::need(&rt.cfg, &req.method, &segments, &req.body);
+        let projects = match &need {
+            Need::Projects(_, ps) => ps.clone(),
+            _ => Vec::new(),
+        };
+        let actor = Actor {
+            who: id.who.clone(),
+            projects,
+        };
+        if !access::allowed(&id, &need) {
+            let why = access::refusal(&need);
+            if req.method != "GET" {
+                audit_as(Some(&actor), &req.client_ip, "denied", &path, false, &why);
+            }
+            return error_response(403, "forbidden", why);
+        }
+        let is_get = req.method == "GET";
+        let mut resp = ACTOR.scope(actor, self.api_call(req, &id)).await;
+        if is_get
+            && resp.status == 200
+            && !id.sees_all()
+            && let Ok(mut v) = serde_json::from_slice::<Value>(&resp.body)
+        {
+            access::filter(&id, &rt.cfg, &segments, &mut v);
+            resp.body = v.to_string().into_bytes();
+        }
+        resp
+    }
+
+    async fn api_call(&self, req: AdminRequest, id: &Identity) -> AdminResponse {
         let rt = self.shared.current();
         let segments: Vec<&str> = req.path.trim_start_matches("/api/").split('/').collect();
         let method = req.method.as_str();
         let ip = req.client_ip.as_str();
         match (method, segments.as_slice()) {
+            ("GET", ["me"]) => json_response(200, id.view(&rt.cfg)),
+            ("POST", ["logout"]) => {
+                if let Some(t) = req
+                    .authorization
+                    .as_deref()
+                    .and_then(|h| h.strip_prefix("Bearer "))
+                {
+                    self.sso.close(t.trim());
+                }
+                json_response(200, json!({ "ok": true }))
+            }
+            ("GET", ["audit"]) => {
+                let log = audit_log().lock().unwrap();
+                json_response(200, json!(log.iter().rev().cloned().collect::<Vec<_>>()))
+            }
+            ("GET", ["users"]) => json_response(200, users_view(&rt.cfg)),
+            ("PUT", ["users", email]) => {
+                let email = crate::sso::dec(email);
+                let new: UserUpdate = match parse(&req.body) {
+                    Ok(u) => u,
+                    Err(e) => return e,
+                };
+                let old = rt.cfg.admin.as_ref().and_then(|a| {
+                    a.users
+                        .iter()
+                        .find(|u| u.email.eq_ignore_ascii_case(&email))
+                        .cloned()
+                });
+                let user = AdminUserConfig {
+                    email: old.as_ref().map_or(email.clone(), |o| o.email.clone()),
+                    name: new.name,
+                    role: new.role,
+                    projects: new.projects,
+                    // The API never sets personal tokens: that stays in
+                    // the config file, by an Owner.
+                    token_sha256: old.as_ref().and_then(|o| o.token_sha256.clone()),
+                };
+                if let Err(m) = access::may_change_user(id, old.as_ref(), Some(&user)) {
+                    return error_response(403, "forbidden", m);
+                }
+                if user.role != Some(AdminRole::Owner)
+                    && old.as_ref().and_then(|o| o.role) == Some(AdminRole::Owner)
+                    && owners(&rt.cfg) <= 1
+                {
+                    return error_response(
+                        409,
+                        "last_owner",
+                        "keep at least one Owner user, or the admin token alone can manage access",
+                    );
+                }
+                self.change(ip, "put_user", &user.email.clone(), move |c| {
+                    let admin = c.admin.as_mut().ok_or_else(|| {
+                        ApplyError::Invalid("the config has no [admin] section".into())
+                    })?;
+                    match admin
+                        .users
+                        .iter_mut()
+                        .find(|u| u.email.eq_ignore_ascii_case(&user.email))
+                    {
+                        Some(u) => *u = user,
+                        None => admin.users.push(user),
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("DELETE", ["users", email]) => {
+                let email = crate::sso::dec(email);
+                let old = rt.cfg.admin.as_ref().and_then(|a| {
+                    a.users
+                        .iter()
+                        .find(|u| u.email.eq_ignore_ascii_case(&email))
+                        .cloned()
+                });
+                let Some(old) = old else {
+                    return error_response(404, "not_found", format!("no user '{email}'"));
+                };
+                if let Err(m) = access::may_change_user(id, Some(&old), None) {
+                    return error_response(403, "forbidden", m);
+                }
+                if old.role == Some(AdminRole::Owner) && owners(&rt.cfg) <= 1 {
+                    return error_response(
+                        409,
+                        "last_owner",
+                        "keep at least one Owner user, or the admin token alone can manage access",
+                    );
+                }
+                let resp = self
+                    .change(ip, "delete_user", &old.email.clone(), move |c| {
+                        if let Some(a) = c.admin.as_mut() {
+                            a.users
+                                .retain(|u| !u.email.eq_ignore_ascii_case(&old.email));
+                        }
+                        Ok(())
+                    })
+                    .await;
+                if resp.status == 200 {
+                    self.sso.close_user(&email);
+                }
+                resp
+            }
             ("GET", ["status"]) => json_response(
                 200,
                 json!({
@@ -445,7 +802,13 @@ impl AdminApp {
                 let name = name.to_string();
                 self.change(ip, "put_project", &name, move |c| {
                     match c.projects.iter_mut().find(|p| p.name == project.name) {
-                        Some(p) => *p = project,
+                        Some(p) => {
+                            // The Projects tab sends no policy: keep the one set
+                            // on the Policies tab.
+                            let policy = project.policy.clone().or(p.policy.take());
+                            *p = project;
+                            p.policy = policy;
+                        }
                         None => c.projects.push(project),
                     }
                     Ok(())
@@ -469,8 +832,97 @@ impl AdminApp {
                     }
                     let before = c.projects.len();
                     c.projects.retain(|p| p.name != name);
+                    // Roles on the project go with it.
+                    if let Some(a) = c.admin.as_mut() {
+                        for u in &mut a.users {
+                            u.projects.remove(&name);
+                        }
+                        a.users
+                            .retain(|u| u.role.is_some() || !u.projects.is_empty());
+                    }
                     if c.projects.len() == before {
                         return Err(ApplyError::Invalid(format!("no project named '{name}'")));
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("GET", ["policies"]) => json_response(200, policies_view(&rt)),
+            ("PUT", ["policies", "global"]) => {
+                let policy: crate::policy::PolicyConfig = match parse(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                };
+                self.change(ip, "put_global_policy", "global", move |c| {
+                    c.policy = (policy != Default::default()).then_some(policy);
+                    Ok(())
+                })
+                .await
+            }
+            ("PUT", ["policies", "projects", name]) => {
+                let policy: crate::policy::PolicyConfig = match parse(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                };
+                let name = name.to_string();
+                self.change(ip, "put_project_policy", &name.clone(), move |c| {
+                    let Some(p) = c.projects.iter_mut().find(|p| p.name == name) else {
+                        return Err(ApplyError::Invalid(format!("no project named '{name}'")));
+                    };
+                    p.policy = (policy != Default::default()).then_some(policy);
+                    Ok(())
+                })
+                .await
+            }
+            ("PUT", ["policies", "templates", name]) => {
+                let t: crate::policy::PolicyTemplate = match parse(&req.body) {
+                    Ok(t) => t,
+                    Err(e) => return e,
+                };
+                if t.name != *name {
+                    return error_response(
+                        400,
+                        "name_mismatch",
+                        "name in the body must match the URL",
+                    );
+                }
+                let name = name.to_string();
+                self.change(ip, "put_policy_template", &name, move |c| {
+                    match c.policy_templates.iter_mut().find(|x| x.name == t.name) {
+                        Some(x) => *x = t,
+                        None => c.policy_templates.push(t),
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("DELETE", ["policies", "templates", name]) => {
+                let name = name.to_string();
+                self.change(ip, "delete_policy_template", &name.clone(), move |c| {
+                    let uses = |p: &Option<crate::policy::PolicyConfig>| {
+                        p.as_ref().and_then(|p| p.template.as_deref()) == Some(name.as_str())
+                    };
+                    let mut users: Vec<String> = c
+                        .projects
+                        .iter()
+                        .filter(|p| uses(&p.policy))
+                        .map(|p| format!("project '{}'", p.name))
+                        .collect();
+                    if uses(&c.policy) {
+                        users.insert(0, "the global policy".into());
+                    }
+                    if !users.is_empty() {
+                        return Err(ApplyError::Invalid(format!(
+                            "template '{name}' is used by {}",
+                            users.join(", ")
+                        )));
+                    }
+                    let before = c.policy_templates.len();
+                    c.policy_templates.retain(|t| t.name != name);
+                    if c.policy_templates.len() == before {
+                        return Err(ApplyError::Invalid(format!(
+                            "no policy template named '{name}'"
+                        )));
                     }
                     Ok(())
                 })
@@ -501,10 +953,12 @@ impl AdminApp {
             ("POST", ["alerts", "test"]) => self.test_alert(ip, &rt).await,
             ("GET", ["attacks"]) => {
                 let alerts = rt.cfg.alerts.as_ref();
+                let settings = rt.policy.global.detector_config(&rt.cfg);
                 json_response(
                     200,
                     self.shared.attacks.view(
-                        alerts.and_then(|a| a.attacks.as_ref()),
+                        Some(&settings),
+                        rt.attacks_anywhere(),
                         alerts.is_some_and(|a| a.email.is_some()),
                     ),
                 )
@@ -514,16 +968,88 @@ impl AdminApp {
                     Ok(r) => r,
                     Err(e) => return e,
                 };
+                if let Err(e) = crate::config::validate_attacks(&settings) {
+                    return error_response(400, "invalid", &e.0);
+                }
                 self.change(ip, "put_attack_detection", "attacks", move |c| {
-                    c.alerts.get_or_insert_with(AlertsConfig::default).attacks = Some(settings);
+                    c.alerts.get_or_insert_with(AlertsConfig::default).attacks =
+                        Some(crate::config::AttackEmailConfig::pacing_of(&settings));
+                    let a = &mut c.policy.get_or_insert_with(Default::default).attacks;
+                    a.enabled = Some(true);
+                    a.signatures = Some(settings.signatures);
+                    a.brute_force = Some(settings.brute_force);
+                    a.scan = Some(settings.scan);
+                    a.flood = Some(settings.flood);
+                    a.window_secs = Some(settings.window_secs);
+                    a.ignore_ips = settings.ignore_ips;
                     Ok(())
                 })
                 .await
             }
+            ("POST", ["attacks", "blocks"]) => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct NewBlock {
+                    ip: String,
+                    #[serde(default = "an_hour")]
+                    minutes: u64,
+                    #[serde(default)]
+                    reason: String,
+                }
+                fn an_hour() -> u64 {
+                    60
+                }
+                let b: NewBlock = match parse(&req.body) {
+                    Ok(b) => b,
+                    Err(e) => return e,
+                };
+                let Ok(addr) = b.ip.trim().parse::<std::net::IpAddr>() else {
+                    return error_response(400, "invalid_ip", "ip must be an IPv4 or IPv6 address");
+                };
+                if !(1..=30 * 24 * 60).contains(&b.minutes) {
+                    return error_response(400, "invalid_minutes", "minutes must be 1 to 43200");
+                }
+                let reason = if b.reason.trim().is_empty() {
+                    "blocked from the dashboard".to_string()
+                } else {
+                    b.reason
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(200)
+                        .collect()
+                };
+                let until =
+                    self.shared
+                        .attacks
+                        .block(addr, access_log::now_ms(), b.minutes, None, reason);
+                audit(ip, "block_ip", &addr.to_string(), true, "");
+                json_response(
+                    200,
+                    json!({ "ip": addr, "until": access_log::format_unix_millis(until as i64) }),
+                )
+            }
+            ("DELETE", ["attacks", "blocks", addr]) => {
+                let Ok(addr) = addr.parse::<std::net::IpAddr>() else {
+                    return error_response(400, "invalid_ip", "not an IPv4 or IPv6 address");
+                };
+                let ok = self.shared.attacks.unblock(addr);
+                audit(ip, "unblock_ip", &addr.to_string(), ok, "");
+                if ok {
+                    json_response(200, json!({ "ip": addr, "unblocked": true }))
+                } else {
+                    error_response(404, "not_blocked", "this address is not blocked")
+                }
+            }
             ("DELETE", ["attacks"]) => {
                 self.change(ip, "delete_attack_detection", "attacks", move |c| {
-                    if let Some(a) = c.alerts.as_mut() {
-                        a.attacks = None;
+                    c.policy
+                        .get_or_insert_with(Default::default)
+                        .attacks
+                        .enabled = Some(false);
+                    for p in &mut c.projects {
+                        if let Some(pp) = p.policy.as_mut() {
+                            pp.attacks.enabled = None;
+                        }
                     }
                     Ok(())
                 })
@@ -770,6 +1296,54 @@ impl AdminApp {
     }
 }
 
+/// Everything the Policies tab shows: each policy as written and with its
+/// layers applied, the templates, and the kinds of attack a block can name.
+fn policies_view(rt: &Runtime) -> serde_json::Value {
+    let cfg = &rt.cfg;
+    let routes_of = |name: &str| -> Vec<&str> {
+        cfg.routes
+            .iter()
+            .filter(|r| r.project == name)
+            .map(|r| r.name.as_str())
+            .collect()
+    };
+    let projects: Vec<serde_json::Value> = cfg
+        .projects
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "name": p.name,
+                "description": p.description,
+                "policy": p.policy.clone().unwrap_or_default(),
+                "effective": rt.policy.for_project(Some(i)),
+                "routes": routes_of(&p.name),
+            })
+        })
+        .collect();
+    let mut templates: Vec<serde_json::Value> = crate::policy::builtin_templates()
+        .into_iter()
+        .map(|t| json!({ "name": t.name, "description": t.description, "builtin": true, "policy": t.policy }))
+        .collect();
+    templates.extend(cfg.policy_templates.iter().map(
+        |t| json!({ "name": t.name, "description": t.description, "builtin": false, "policy": t.policy }),
+    ));
+    let kinds: Vec<serde_json::Value> = crate::attacks::ALL
+        .iter()
+        .map(|a| json!({ "attack": a, "name": a.name(), "severity": a.severity() }))
+        .collect();
+    json!({
+        "global": {
+            "policy": cfg.policy.clone().unwrap_or_default(),
+            "effective": rt.policy.global,
+            "routes": routes_of(""),
+        },
+        "projects": projects,
+        "templates": templates,
+        "kinds": kinds,
+    })
+}
+
 /// Reads the whole request body, or `None` if it is over `MAX_BODY` or
 /// cannot be read.
 async fn read_body(session: &mut ServerSession) -> Option<Vec<u8>> {
@@ -793,7 +1367,15 @@ impl ServeHttp for AdminApp {
     async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
         let header = session.req_header();
         let method = header.method.as_str().to_string();
-        let path = header.uri.path().to_string();
+        let path = if header.uri.path().starts_with("/auth/") {
+            header
+                .uri
+                .path_and_query()
+                .map_or("/", |p| p.as_str())
+                .to_string()
+        } else {
+            header.uri.path().to_string()
+        };
         let authorization = header
             .headers
             .get("authorization")
@@ -807,31 +1389,39 @@ impl ServeHttp for AdminApp {
 
         let resp = if let Some(page) = static_file(&method, &path) {
             page
-        } else if let Some(refused) = self.gate(&path, authorization.as_deref(), &client_ip) {
-            // Refused before the body is read; drop the connection rather
-            // than leave an unread body on it.
-            session.set_keepalive(None);
-            refused
+        } else if path.starts_with("/auth/") {
+            self.auth_page(&method, &path, &client_ip).await
         } else {
-            match read_body(session).await {
-                Some(body) => {
-                    self.api(AdminRequest {
-                        method,
-                        path,
-                        authorization,
-                        client_ip,
-                        body,
-                    })
-                    .await
-                }
-                None => {
+            match self.gate(&path, authorization.as_deref(), &client_ip) {
+                // Refused before the body is read; drop the connection rather
+                // than leave an unread body on it.
+                Err(refused) => {
                     session.set_keepalive(None);
-                    error_response(
-                        413,
-                        "body_too_large",
-                        "request body is over 1 MiB or unreadable",
-                    )
+                    refused
                 }
+                Ok(id) => match read_body(session).await {
+                    Some(body) => {
+                        self.api(
+                            AdminRequest {
+                                method,
+                                path,
+                                authorization,
+                                client_ip,
+                                body,
+                            },
+                            id,
+                        )
+                        .await
+                    }
+                    None => {
+                        session.set_keepalive(None);
+                        error_response(
+                            413,
+                            "body_too_large",
+                            "request body is over 1 MiB or unreadable",
+                        )
+                    }
+                },
             }
         };
 
@@ -845,6 +1435,9 @@ impl ServeHttp for AdminApp {
             .header("referrer-policy", "no-referrer");
         if resp.content_type.starts_with("text/html") {
             b = b.header("content-security-policy", CSP);
+        }
+        if let Some(to) = &resp.location {
+            b = b.header("location", to.as_str());
         }
         b.body(resp.body)
             .unwrap_or_else(|_| Response::new(Vec::new()))
@@ -1131,6 +1724,100 @@ key_env = "SURELY_NOT_SET_KEY"
         // The name in the body must match the URL.
         let r = a.handle(put("/api/projects/a", r#"{"name":"b"}"#)).await;
         assert_eq!(r.status, 400);
+    }
+
+    #[tokio::test]
+    async fn policies_and_templates() {
+        let a = app();
+        let call = |m: &str, path: &str, body: &str| req(m, path, body, Some(TOKEN), "1.1.1.1");
+        let ok = |r: &AdminResponse| assert_eq!(r.status, 200, "{:?}", body(r));
+        ok(&a
+            .handle(call(
+                "PUT",
+                "/api/projects/billing",
+                r#"{"name":"billing"}"#,
+            ))
+            .await);
+        let route = r#"{"name":"inv","path_prefix":"/inv","upstream":"u","project":"billing"}"#;
+        ok(&a.handle(call("PUT", "/api/routes/inv", route)).await);
+
+        // Global from a built-in template, the project from one of ours.
+        ok(&a
+            .handle(call(
+                "PUT",
+                "/api/policies/global",
+                r#"{"template":"standard","deny_ips":["192.0.2.1"]}"#,
+            ))
+            .await);
+        let t = r#"{"name":"tight","description":"d","policy":{"rate_limit":{"requests_per_second":2,"burst":4},"attacks":{"block":["sql_injection"]}}}"#;
+        ok(&a
+            .handle(call("PUT", "/api/policies/templates/tight", t))
+            .await);
+        ok(&a
+            .handle(call(
+                "PUT",
+                "/api/policies/projects/billing",
+                r#"{"template":"tight","deny_ips":["192.0.2.2"]}"#,
+            ))
+            .await);
+        let v = body(&a.handle(call("GET", "/api/policies", "")).await);
+        assert_eq!(v["global"]["effective"]["attacks"]["block"], "high");
+        let e = &v["projects"][0]["effective"];
+        assert_eq!(e["rate_limit"]["burst"], 4);
+        assert_eq!(e["attacks"]["block"][0], "sql_injection");
+        assert_eq!(e["deny_ips"], json!(["192.0.2.1", "192.0.2.2"]));
+        assert_eq!(e["sources"]["rate_limit"]["from"], "project_template");
+        assert_eq!(v["templates"].as_array().unwrap().len(), 5);
+        assert_eq!(v["projects"][0]["routes"][0], "inv");
+        // The route runs with it.
+        let rt = a.shared.current();
+        assert_eq!(rt.route_limits.last().unwrap().unwrap().burst, 4);
+
+        // Saving the project's description keeps its policy.
+        ok(&a
+            .handle(call(
+                "PUT",
+                "/api/projects/billing",
+                r#"{"name":"billing","description":"x"}"#,
+            ))
+            .await);
+        assert!(a.shared.current().cfg.projects[0].policy.is_some());
+
+        // A template in use can't go; a bad policy is refused.
+        let r = a
+            .handle(call("DELETE", "/api/policies/templates/tight", ""))
+            .await;
+        assert_eq!(r.status, 400);
+        assert!(
+            body(&r)["message"]
+                .as_str()
+                .unwrap()
+                .contains("project 'billing'")
+        );
+        let r = a
+            .handle(call(
+                "PUT",
+                "/api/policies/projects/billing",
+                r#"{"template":"nope"}"#,
+            ))
+            .await;
+        assert_eq!(r.status, 400);
+        let r = a
+            .handle(call(
+                "PUT",
+                "/api/policies/projects/billing",
+                r#"{"attacks":{"ignore_ips":["10.0.0.1"]}}"#,
+            ))
+            .await;
+        assert_eq!(r.status, 400);
+        // Clearing the project's policy frees the template.
+        ok(&a
+            .handle(call("PUT", "/api/policies/projects/billing", "{}"))
+            .await);
+        ok(&a
+            .handle(call("DELETE", "/api/policies/templates/tight", ""))
+            .await);
+        assert!(a.shared.current().cfg.projects[0].policy.is_none());
     }
 
     #[tokio::test]

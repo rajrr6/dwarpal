@@ -56,6 +56,14 @@ pub struct Runtime {
     pub shapes: Vec<Option<crate::shaping::Shape>>,
     /// Clients that attack detection never reports.
     pub attack_ignore: Vec<crate::iplist::Block>,
+    /// The global and project policies, with templates applied.
+    pub policy: crate::policy::Resolved,
+    /// Each route's rate limit, its own or its policy's, by route index.
+    pub route_limits: Vec<Option<crate::config::RateLimitConfig>>,
+    /// Attack detection settings outside any project; `None` when off.
+    attacks_global: Option<crate::config::AttacksConfig>,
+    /// Attack detection settings by project index; `None` when off.
+    attacks_projects: Vec<Option<crate::config::AttacksConfig>>,
     /// `server.trusted_proxies`, parsed. Empty: the peer is the client.
     pub trusted_proxies: Vec<crate::iplist::Block>,
 }
@@ -69,6 +77,20 @@ impl fmt::Debug for Runtime {
 }
 
 impl Runtime {
+    /// The attack detection settings for a request on this route, or on
+    /// no route; `None` when detection is off there.
+    pub fn attacks_for(&self, route: Option<usize>) -> Option<&crate::config::AttacksConfig> {
+        match route.and_then(|r| self.policy.project_of(r)) {
+            Some(p) => self.attacks_projects.get(p).and_then(|a| a.as_ref()),
+            None => self.attacks_global.as_ref(),
+        }
+    }
+
+    /// Whether attack detection is on for any route.
+    pub fn attacks_anywhere(&self) -> bool {
+        self.policy.attacks_anywhere()
+    }
+
     /// Builds a runtime from a validated config. Resolves upstream host
     /// names, so it can fail on DNS.
     pub fn build(cfg: Config) -> std::io::Result<Runtime> {
@@ -131,10 +153,12 @@ impl Runtime {
             }
         }
         let plugins = Arc::new(Plugins::load(&cfg.plugins).map_err(std::io::Error::other)?);
-        let ip_rules = cfg
-            .routes
-            .iter()
-            .map(|r| crate::iplist::IpRules::new(&r.allow_ips, &r.deny_ips))
+        let policy = crate::policy::Resolved::new(&cfg);
+        let ip_rules = (0..cfg.routes.len())
+            .map(|i| {
+                let p = policy.for_route(i);
+                crate::iplist::IpRules::new(&p.allow_ips, &p.deny_ips)
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
         let shapes = cfg
@@ -143,12 +167,19 @@ impl Runtime {
             .map(crate::shaping::Shape::build)
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
+        let route_limits = (0..cfg.routes.len())
+            .map(|i| policy.for_route(i).rate_limit)
+            .collect();
+        let detector =
+            |e: &crate::policy::Effective| e.attacks.enabled.then(|| e.detector_config(&cfg));
+        let attacks_global = detector(&policy.global);
+        let attacks_projects = policy.projects.iter().map(detector).collect();
         let attack_ignore = cfg
-            .alerts
+            .policy
             .as_ref()
-            .and_then(|a| a.attacks.as_ref())
-            .map(|a| {
-                a.ignore_ips
+            .map(|p| {
+                p.attacks
+                    .ignore_ips
                     .iter()
                     .map(|b| crate::iplist::Block::parse(b))
                     .collect()
@@ -166,6 +197,10 @@ impl Runtime {
             ip_rules,
             shapes,
             attack_ignore,
+            policy,
+            route_limits,
+            attacks_global,
+            attacks_projects,
             trusted_proxies,
             llm,
             plugins,

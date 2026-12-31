@@ -5,8 +5,22 @@
 // code. All data is written with textContent, never as HTML.
 "use strict";
 
-const state = { token: sessionStorage.getItem("dwarpal-token") || "", config: null, last: null, timer: null };
+const state = { token: sessionStorage.getItem("dwarpal-token") || "", config: null, last: null, timer: null, me: null };
 const $ = (sel) => document.querySelector(sel);
+
+// Signing in through the provider comes back with the session token, or the
+// reason it failed, in the URL fragment, which never reaches a server.
+(() => {
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.has("session")) {
+    state.token = h.get("session");
+    sessionStorage.setItem("dwarpal-token", state.token);
+  }
+  if (h.has("session") || h.has("signin-error")) {
+    state.signinError = h.get("signin-error") || "";
+    history.replaceState(null, "", location.pathname);
+  }
+})();
 // Form fields by name. (form.name would clash with the form's own name property.)
 const el = (form, name) => form.elements.namedItem(name);
 
@@ -132,7 +146,9 @@ function limitFrom(form) {
 
 function signOut(msg) {
   state.token = "";
+  state.me = null;
   sessionStorage.removeItem("dwarpal-token");
+  document.body.classList.remove("signed-in");
   clearInterval(state.timer);
   $("#tabs").hidden = true;
   $("#project-pick").hidden = true;
@@ -149,8 +165,11 @@ async function signIn() {
     return;
   }
   sessionStorage.setItem("dwarpal-token", state.token);
+  try { state.me = await api("GET", "me"); } catch (_) { return; }
   $("#login").hidden = true;
   $("#tabs").hidden = false;
+  document.body.classList.add("signed-in");
+  if (window.dwarpalAccess) window.dwarpalAccess.signedIn();
   show("overview");
   await loadConfig();
   await refresh();
@@ -163,7 +182,11 @@ $("#login-form").addEventListener("submit", (e) => {
   $("#token").value = "";
   signIn();
 });
-$("#logout").addEventListener("click", () => signOut());
+$("#logout").addEventListener("click", async () => {
+  // Ends a provider sign-in on the gateway too; a token stays valid.
+  if (state.token) { try { await api("POST", "logout"); } catch (_) { /* signed out anyway */ } }
+  signOut();
+});
 
 // ---- tabs ------------------------------------------------------------------
 
@@ -171,6 +194,7 @@ function show(tab) {
   document.querySelectorAll(".tab").forEach((s) => (s.hidden = s.id !== tab));
   document.querySelectorAll("#tabs button[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   if (tab === "settings") loadStatus();
+  if (window.dwarpalAccess) window.dwarpalAccess.apply();
   // Pages in pages.js load their own data when shown.
   if (window.dwarpalPages && window.dwarpalPages[tab]) window.dwarpalPages[tab]();
 }
@@ -233,6 +257,7 @@ async function loadConfig() {
   const c = state.config;
   c.projects = c.projects || [];
   fillProjectPicker();
+  if (window.dwarpalAccess) window.dwarpalAccess.apply();
   const showProjects = c.projects.length > 0;
   document.querySelectorAll(".project-col").forEach((n) => (n.hidden = !showProjects));
 
@@ -450,4 +475,5 @@ $("#reload").addEventListener("click", async () => {
   } catch (err) { toast(err.message, true); }
 });
 
+if (state.signinError) $("#login-error").textContent = state.signinError;
 if (state.token) signIn();

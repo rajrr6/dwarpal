@@ -174,11 +174,80 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Observability | live charts of failed requests by cause (click a bar or a cause to list its requests), error rate, requests per second and latency (p50, p95, p99), for all routes or one, over the last 1, 5 or 15 minutes; failing endpoints grouped by path with ids folded, and a searchable list of failed requests with their request ids |
 | Alerts | email settings with a test button, add, edit and delete alert rules, each rule's value and state now, and the last 100 alerts with how their email went |
 | Settings | version, config file path, reload from file, metrics, tracing, the rate-limit store and every certificate with its names and dates |
+| Users | who may use the dashboard, with a role on all projects or per project; add, change and remove people |
+| History | who changed what, including sign-ins and refused changes, filterable by person |
+
+### Users, roles and sign-in
+
+List the people who may use the dashboard and admin API under `[admin]`.
+Each gets a role on all projects (`role`), roles on single projects
+(`projects`), or both; a project role adds to the role on all projects.
+
+| Role | Can |
+|---|---|
+| `owner` | everything, including users, sign-in and gateway-wide settings (reload, create or delete projects). Only on all projects |
+| `admin` | everything in their projects: routes, upstreams, alerts, policies, API keys, invites and who has access |
+| `security` | policies, attack detection and blocked addresses, and the history; not routes or upstreams |
+| `editor` | routes, upstreams and alerts; not policies, keys or users |
+| `auditor` | sees what a viewer sees plus the history of who changed what; changes nothing |
+| `viewer` | sees dashboards, errors and alerts; changes nothing |
+
+```toml
+[[admin.user]]
+email = "olga@example.com"
+role = "owner"
+
+[[admin.user]]
+email = "priya@example.com"
+role = "viewer"
+projects = { payments = "admin" }   # Admin on payments, Viewer elsewhere
+
+[[admin.user]]
+email = "ci@example.com"
+projects = { payments = "editor" }
+token_sha256 = "..."   # a personal token for scripts, from `dwarpal new-key`
+```
+
+Routes in no project, attack detection, blocked addresses, the global policy
+and templates are gateway-wide: only a role on all projects reaches them.
+Someone with roles on single projects sees only those projects' routes,
+upstreams, keys, traffic, errors and history. A project Admin can give and
+take away roles on their own projects, never a role on all projects; only an
+Owner can make Owners, and the last Owner can't be removed. The admin token
+always acts as an Owner, so there is a way in when sign-in is down.
+
+To sign in with Google (or Microsoft Entra ID, Okta, Auth0, Keycloak or any
+other OpenID Connect provider), add `[admin.sso]`:
+
+```toml
+[admin.sso]
+label = "Google"
+issuer = "https://accounts.google.com"
+client_id = "1234-abc.apps.googleusercontent.com"
+client_secret_file = "/etc/dwarpal/google-client-secret"
+redirect_url = "https://admin.example.com/auth/callback"
+allowed_domains = ["example.com"]   # optional
+```
+
+The ID token must say the email is verified (`email_verified`). Some
+providers, such as Microsoft Entra ID, leave that claim out and let people
+set their own email; for those, set `allowed_domains` and
+`trust_unverified_email = true` only if you trust every account there.
+
+For Google: in Google Cloud console, APIs & Services, Credentials, create an
+OAuth client ID of type "Web application", add the `redirect_url` above as an
+authorized redirect URI, and put the client secret in the file. The dashboard
+then shows "Sign in with Google". Sign-in uses the authorization code flow
+with PKCE; the ID token's signature, issuer, audience, expiry and nonce are
+checked, and only an email listed in `[[admin.user]]` gets a session (8 hours
+by default, `session_hours` to change). The provider proves who someone is;
+their role always comes from the config, and a change to it applies at once.
 
 Security notes:
 
-- Every `/api` call needs `Authorization: Bearer <admin token>`. The token is
-  stored only as a SHA-256 hash. After 10 failed logins from one IP, further
+- Every `/api` call needs `Authorization: Bearer <token>`: the admin token,
+  a user's personal token or a sign-in session. Tokens are stored only as
+  SHA-256 hashes, and each call is checked against the caller's role. After 10 failed logins from one IP, further
   attempts wait (one every 6 seconds).
 - The dashboard is plain JavaScript with no third-party code, served with a
   strict Content-Security-Policy, and never renders data as HTML.
@@ -212,6 +281,10 @@ Security notes:
 | `GET /api/llm/usage` | tokens, requests and refusals per LLM route and consumer |
 | `GET /api/plugins` | each plugin with its calls and failures, and the total of plugin timeouts |
 | `PUT /api/projects/{name}` / `DELETE` | create or replace a project: `{"name", "description"?}` / remove one that has no routes left |
+| `GET /api/policies` | the global and project policies, as written and in effect (with where each setting comes from), and every template |
+| `PUT /api/policies/global` | replace the global policy, with the fields of `[policy]` |
+| `PUT /api/policies/projects/{name}` | replace a project's policy; `{}` clears it |
+| `PUT /api/policies/templates/{name}` / `DELETE` | create or replace a template: `{"name", "description"?, "policy"}` / remove one no policy uses |
 | `GET /api/errors` / `GET /api/errors/{since_ms}` | the last 2000 failed requests (status 400 or above, at most 200 a second), newest first; with a time in Unix milliseconds, only those after it |
 | `GET /api/certificates` | every certificate in use: listener, names, `not_before`, `not_after` (Unix seconds) and whether it renews soon |
 | `PUT /api/routes/{name}` / `DELETE` | create or replace / remove a route |
@@ -224,6 +297,13 @@ Security notes:
 | `PUT /api/alerts/rules/{name}` / `DELETE` | create or replace / remove an alert rule, with the fields of `[[alerts.rule]]` |
 | `POST /api/alerts/test` | send a test email and wait for the SMTP server's answer |
 | `POST /api/reload` | re-read the config file |
+| `GET /api/me` | who you are, your roles and what you may do, overall and per project |
+| `GET /api/users` / `PUT /api/users/{email}` / `DELETE` | list / add or change (`{"name"?, "role"?, "projects"?}`) / remove dashboard users |
+| `GET /api/audit` | who changed what, newest first (Auditor, Security, Admin and Owner) |
+| `POST /api/logout` | end a sign-in session |
+
+A call the caller's role doesn't allow gets `403` with the permission it
+needs, and is written to the history.
 
 ```sh
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9901/api/stats
@@ -277,21 +357,77 @@ repeat_minutes = 60                # send again every hour while it lasts
 - Each gateway instance checks and sends for its own traffic. State is in
   memory: after a restart, a problem that is still there alerts again.
 
-## Attack detection
+## Policies
 
-With `[alerts.attacks]`, the gateway looks at every request for signs of an
-attack and emails what it finds through `[alerts.email]`.
+Settings that apply to many routes at once. The global policy, `[policy]`,
+applies to every route; each project can have its own, `[project.policy]`,
+for its routes. Either can start from a template and change a few fields.
 
 ```toml
-[alerts.attacks]                  # every setting below is optional
+[policy]                          # every route
+template = "standard"
+deny_ips = ["198.51.100.0/24"]
+[policy.attacks]
+block_minutes = 45
+ignore_ips = ["192.0.2.10"]       # your own scanner; global policy only
+
+[[project]]
+name = "billing"
+[project.policy]                  # this project's routes
+template = "strict"
+[project.policy.attacks]
+block = ["sql_injection", "brute_force"]
+
+[[policy_template]]               # templates of your own
+name = "partner"
+description = "Partner integrations"
+[policy_template.policy]
+allow_ips = ["203.0.113.0/24"]
+rate_limit = { requests_per_second = 50, burst = 100 }
+```
+
+A policy can set `rate_limit` (for routes without their own), `allow_ips`
+(for routes without their own; `[]` allows any client), `deny_ips`, and under
+`attacks`: `enabled`, `signatures`, `brute_force`, `scan`, `flood`,
+`window_secs`, `block` (`off`, `high`, `medium` for medium and high, `all`,
+or a list of kinds) and `block_minutes`.
+
+| Built-in template | Sets |
+|---|---|
+| `open` | detection on, blocks nothing |
+| `standard` | detection on, blocks high-severity attacks for 30 min, 100 requests a second per client |
+| `strict` | blocks medium and high for 2 h, lower brute force, scan and flood thresholds, 20 requests a second |
+| `internal` | allows only private and loopback addresses, detection on |
+
+Each setting comes from the most specific place that sets it: the route,
+then its project's policy and that policy's template, then the global policy
+and its template, then the built-in default. Denied addresses add up, so a
+project can refuse more clients but never fewer. The dashboard's Policies
+tab shows every setting in effect and where it came from, edits each policy
+and applies or manages templates.
+
+## Attack detection
+
+When a policy turns `attacks` on, the gateway looks at every request on its
+routes for signs of an attack and emails what it finds through
+`[alerts.email]`. What is detected is set in the policies above;
+`[alerts.attacks]` sets how often it emails.
+
+```toml
+[policy.attacks]                  # every setting below is optional
+enabled = true
 brute_force = 20                  # auth failures (401/403) from one client per window
 scan = 50                         # 404s from one client per window
 flood = 3000                      # requests from one client per window
 window_secs = 60
+
+[alerts.attacks]
 email_every_secs = 300            # the first email goes at once, later ones are batched
 repeat_minutes = 60               # report an attack that goes on again after an hour
-ignore_ips = ["192.0.2.10"]       # your own scanner or monitoring
 ```
+
+An older config that put the detection settings in `[alerts.attacks]` still
+loads: they move to the global policy, and detection stays on.
 
 | Attack | Spotted by |
 |---|---|
@@ -305,17 +441,43 @@ ignore_ips = ["192.0.2.10"]       # your own scanner or monitoring
 - One email covers every new attack since the last: kind, client, routes, an
   example request, what the upstream answered and what to do. A request
   carrying an attack that the upstream answered with 2xx is flagged.
-- Detection only watches: requests are handled as they would be without it.
-  Each new client and attack is also a JSON line on stdout
+- Without `block`, detection only watches: requests are handled as they
+  would be without it. Each new client and attack is also a JSON line on stdout
   (`"kind":"attack"`) and, with `[metrics]`, counted in
   `dwarpal_attack_requests_total`.
 - The dashboard's Security tab lists the attacks of the last day and turns
-  detection on, off or changes its settings.
+  detection on, off or changes the global policy's settings.
 - It catches the common attacks that show in a request's line and headers.
   It does not read bodies, and an attack that looks like normal traffic
   passes. Clients are told apart by the address that connects to the
   gateway, or the one read past `server.trusted_proxies`: list your load
   balancers there, or every client counts as the balancer.
+
+### Blocking attackers
+
+A policy can also block the client that made an attack, for a while:
+
+```toml
+[policy.attacks]
+enabled = true
+block = "high"                    # off (default), high, medium, all, or ["sql_injection", "brute_force"]
+block_minutes = 60
+```
+
+- A blocked client gets `403` with `{"error":"blocked"}` and `retry-after`
+  on every route, on both engines, until the block runs out. The health
+  check and ACME challenges still answer.
+- A project's policy decides whether attacks on its routes block; the block
+  itself covers the client everywhere. Brute force, scanning and flood are
+  counted per client and project, against that project's thresholds.
+- Loopback, `server.trusted_proxies` and `ignore_ips` are never blocked, so
+  a load balancer is never cut off. An IPv6 client is blocked by its /64.
+- The Security tab lists blocked addresses, how many requests each had
+  refused, and lifts a block or adds one by hand (`POST /api/attacks/blocks`
+  with `{"ip", "minutes", "reason"}`, `DELETE /api/attacks/blocks/{ip}`).
+  Each block is a `"kind":"attack_block"` line on stdout, the email says so,
+  and `dwarpal_attack_blocked_clients` counts them.
+- Blocks are kept in memory by each instance and end on restart.
 
 ## Developer portal
 
@@ -493,6 +655,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
+| `[[admin.user]]` | `email`, `name`, `role`, `projects`, `token_sha256` | people who may use the dashboard, with a role on all projects and/or per project (see Users, roles and sign-in) |
+| `[admin.sso]` | `label`, `issuer`, `client_id`, `client_secret_file`, `redirect_url`, `allowed_domains`, `trust_unverified_email` | sign-in through an OpenID Connect provider such as Google |
 | `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |
 | | `server_certificate` | `true` to use `[server.tls]`'s certificate (files or ACME) instead |
 | `[llm]` | `max_body_bytes` | LLM limits (optional): the largest request body read on an LLM route (default 1 MiB) |
