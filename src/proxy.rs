@@ -622,7 +622,9 @@ impl ProxyHttp for Gateway {
             return Ok(true);
         }
         // A client blocked after an attack. Health checks and ACME still pass.
-        if let Some(peer) = ctx.client_ip {
+        if let Some(peer) = ctx.client_ip
+            && self.shared.attacks.blocked_now() > 0
+        {
             let ip = crate::iplist::client_ip(
                 peer,
                 req.headers
