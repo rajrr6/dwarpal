@@ -476,6 +476,29 @@ impl ProxyHttp for Gateway {
             session.write_response_body(Some(body), true).await?;
             return Ok(true);
         }
+        // A client blocked after an attack. Health checks and ACME still pass.
+        if let Some(peer) = ctx.client_ip {
+            let ip = crate::iplist::client_ip(
+                peer,
+                req.headers
+                    .get_all("x-forwarded-for")
+                    .iter()
+                    .map(|v| v.as_bytes()),
+                &rt.trusted_proxies,
+            );
+            if let Some(secs) = self.shared.attacks.blocked_for(ip, access_log::now_ms()) {
+                return self
+                    .respond_json(
+                        session,
+                        ctx,
+                        403,
+                        "blocked",
+                        "this address is blocked after an attack; try again later",
+                        &[("retry-after", secs.to_string())],
+                    )
+                    .await;
+            }
+        }
 
         let index = match found {
             RouteMatch::Found(i) => i,
@@ -689,7 +712,7 @@ impl ProxyHttp for Gateway {
             }
         }
 
-        let caller_limit = consumer_limit.or(route.rate_limit);
+        let caller_limit = consumer_limit.or(rt.route_limits[index]);
         if caller_limit.is_some() || route.total_rate_limit.is_some() {
             let key = caller_limit.map(|_| {
                 let who = match (&rate_who, &ctx.consumer) {
@@ -1293,7 +1316,7 @@ impl ProxyHttp for Gateway {
                 error: e.map(|e| e.to_string()),
             });
         }
-        if let Some(cfg) = ctx.rt.cfg.alerts.as_ref().and_then(|a| a.attacks.as_ref())
+        if ctx.rt.attacks_for(ctx.route).is_some()
             && let Some(peer) = ctx.client_ip
             && !matches!(outcome, "health" | "acme_challenge")
         {
@@ -1311,9 +1334,12 @@ impl ProxyHttp for Gateway {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
             };
+            let project = ctx.route.and_then(|i| ctx.rt.policy.project_of(i));
             self.shared.attacks.observe(
-                cfg,
+                &ctx.rt.policy.for_project(project).attacks,
+                project,
                 &ctx.rt.attack_ignore,
+                &ctx.rt.trusted_proxies,
                 &crate::attacks::Seen {
                     ts_ms,
                     ip,

@@ -22,12 +22,13 @@
 
 use crate::config::AttacksConfig;
 use crate::iplist::Block;
+use crate::policy::AttackPolicy;
 use crate::runtime::Shared;
 use aho_corasick::AhoCorasick;
 use async_trait::async_trait;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,7 +50,7 @@ const EMAIL_LIST: usize = 25;
 const VIEW_LIST: usize = 200;
 
 /// A kind of attack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Attack {
     SqlInjection,
@@ -821,6 +822,9 @@ fn client_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// A client (an IPv6 client by its /64) in a project, or in none.
+type ClientScope = (IpAddr, Option<usize>);
+
 // ---- incidents -------------------------------------------------------------
 
 /// One request that shows what the attack looked like.
@@ -852,6 +856,9 @@ pub struct Incident {
     pub example: Example,
     /// Whether the upstream answered a request carrying it with a 2xx.
     pub passed: bool,
+    /// Until when the client was blocked for it, if it was.
+    #[serde(serialize_with = "ser_opt_ts")]
+    pub blocked_until: Option<u64>,
     #[serde(skip)]
     reported_hits: u64,
     #[serde(skip)]
@@ -908,19 +915,45 @@ fn ser_opt_ts<S: serde::Serializer>(ms: &Option<u64>, s: S) -> Result<S::Ok, S::
 
 /// Attacks seen, for email and the dashboard.
 pub struct Detector {
-    clients: Vec<Mutex<HashMap<IpAddr, Counts>>>,
+    /// Per client and project counts, sharded by client.
+    clients: Vec<Mutex<HashMap<ClientScope, Counts>>>,
     incidents: Mutex<HashMap<(IpAddr, Attack), Incident>>,
     totals: [AtomicU64; ALL.len()],
     last_email: Mutex<LastEmail>,
+    blocked: Mutex<HashMap<IpAddr, Blocked>>,
+    /// How many addresses are blocked, so the request path skips the lock
+    /// when none is.
+    blocked_count: std::sync::atomic::AtomicUsize,
+}
+
+/// A client address the gateway refuses for a while.
+#[derive(Debug, Clone, Serialize)]
+pub struct Blocked {
+    /// The address, or for IPv6 its /64.
+    pub client_ip: IpAddr,
+    #[serde(serialize_with = "ser_ts")]
+    pub since: u64,
+    #[serde(serialize_with = "ser_ts")]
+    pub until: u64,
+    /// The attack that blocked it, or none for a block from the dashboard.
+    pub attack: Option<Attack>,
+    pub reason: String,
+    /// Requests refused since.
+    pub refused: u64,
 }
 
 impl Default for Detector {
     fn default() -> Self {
+        // Build the pattern automata now, not on the first request after
+        // start, which would wait for them.
+        matchers();
         Detector {
             clients: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             incidents: Mutex::new(HashMap::new()),
             totals: Default::default(),
             last_email: Mutex::new(LastEmail::default()),
+            blocked: Mutex::new(HashMap::new()),
+            blocked_count: Default::default(),
         }
     }
 }
@@ -931,27 +964,131 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Detector {
     /// Checks one finished request. Cheap when it is plain.
-    pub fn observe(&self, cfg: &AttacksConfig, ignore: &[Block], r: &Seen) {
-        if ignore.iter().any(|b| b.contains(r.ip)) {
+    /// `trusted` are the proxies in front of the gateway: never blocked,
+    /// like loopback and `ignore`.
+    /// `cfg` is the policy of the request's route (or the global one), and
+    /// `project` its project: clients are counted per project, against
+    /// that project's thresholds.
+    pub fn observe(
+        &self,
+        cfg: &AttackPolicy,
+        project: Option<usize>,
+        ignore: &[Block],
+        trusted: &[Block],
+        r: &Seen,
+    ) {
+        // A refused request is the block working, not news.
+        if r.outcome == "blocked" || ignore.iter().any(|b| b.contains(r.ip)) {
             return;
         }
+        let mut found = Vec::new();
         if cfg.signatures
             && let Some((attack, pattern)) = inspect(r)
         {
-            self.record(r, attack, 1, format!("matched {pattern}"));
+            found.push((attack, 1, format!("matched {pattern}")));
         }
-        for b in self.count(cfg, r) {
-            self.record(r, b.attack, b.hits, b.detail);
+        for b in self.count(cfg, project, r) {
+            found.push((b.attack, b.hits, b.detail));
+        }
+        for (attack, hits, detail) in found {
+            let block = cfg.block.matches(attack) && may_block(r.ip, trusted);
+            let until = block.then(|| {
+                self.block(
+                    r.ip,
+                    r.ts_ms,
+                    cfg.block_minutes,
+                    Some(attack),
+                    attack.name().to_string(),
+                )
+            });
+            self.record(r, attack, hits, detail, until);
         }
     }
 
-    fn count(&self, cfg: &AttacksConfig, r: &Seen) -> Vec<Breach> {
+    /// Blocks `ip` (its /64 for IPv6) for `minutes` from `now_ms`, or
+    /// longer if it already is. Returns until when.
+    pub fn block(
+        &self,
+        ip: IpAddr,
+        now_ms: u64,
+        minutes: u64,
+        attack: Option<Attack>,
+        reason: String,
+    ) -> u64 {
+        let key = client_key(ip);
+        let until = now_ms + minutes * 60_000;
+        let mut b = lock(&self.blocked);
+        if let Some(cur) = b.get_mut(&key)
+            && cur.until >= now_ms
+        {
+            if until > cur.until {
+                cur.until = until;
+            }
+            return cur.until;
+        }
+        b.insert(
+            key,
+            Blocked {
+                client_ip: key,
+                since: now_ms,
+                until,
+                attack,
+                reason,
+                refused: 0,
+            },
+        );
+        self.blocked_count.store(b.len(), Ordering::Relaxed);
+        log_block(&b[&key]);
+        until
+    }
+
+    /// Lifts a block. False when the address was not blocked.
+    pub fn unblock(&self, ip: IpAddr) -> bool {
+        let mut b = lock(&self.blocked);
+        let gone = b.remove(&client_key(ip)).is_some();
+        self.blocked_count.store(b.len(), Ordering::Relaxed);
+        gone
+    }
+
+    /// For a blocked client, the seconds left on its block, counting the
+    /// request as refused. Costs one atomic load when nothing is blocked.
+    pub fn blocked_for(&self, ip: IpAddr, now_ms: u64) -> Option<u64> {
+        if self.blocked_count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut b = lock(&self.blocked);
+        let entry = b.get_mut(&client_key(ip))?;
+        if entry.until <= now_ms {
+            return None;
+        }
+        entry.refused += 1;
+        Some((entry.until - now_ms).div_ceil(1000))
+    }
+
+    /// How many addresses are blocked now.
+    pub fn blocked_now(&self) -> usize {
+        self.blocked_count.load(Ordering::Relaxed)
+    }
+
+    /// The blocked addresses, the latest block first.
+    pub fn blocked_list(&self, now_ms: u64) -> Vec<Blocked> {
+        let mut v: Vec<Blocked> = lock(&self.blocked)
+            .values()
+            .filter(|b| b.until > now_ms)
+            .cloned()
+            .collect();
+        v.sort_by_key(|b| std::cmp::Reverse(b.since));
+        v
+    }
+
+    fn count(&self, cfg: &AttackPolicy, project: Option<usize>, r: &Seen) -> Vec<Breach> {
         if cfg.brute_force == 0 && cfg.scan == 0 && cfg.flood == 0 {
             return Vec::new();
         }
-        let key = client_key(r.ip);
+        let client = client_key(r.ip);
+        let key = (client, project);
         let window_ms = cfg.window_secs * 1000;
-        let mut shard = lock(&self.clients[shard_of(&key)]);
+        let mut shard = lock(&self.clients[shard_of(&client)]);
         if shard.len() >= MAX_CLIENTS_PER_SHARD && !shard.contains_key(&key) {
             shard.retain(|_, c| r.ts_ms.saturating_sub(c.window_start_ms) < window_ms);
             if shard.len() >= MAX_CLIENTS_PER_SHARD {
@@ -1020,7 +1157,7 @@ impl Detector {
         out
     }
 
-    fn record(&self, r: &Seen, attack: Attack, hits: u64, detail: String) {
+    fn record(&self, r: &Seen, attack: Attack, hits: u64, detail: String, until: Option<u64>) {
         self.totals[attack as usize].fetch_add(hits, Ordering::Relaxed);
         let key = (client_key(r.ip), attack);
         let route = r.route.unwrap_or("-");
@@ -1039,6 +1176,9 @@ impl Detector {
         let mut incidents = lock(&self.incidents);
         if let Some(i) = incidents.get_mut(&key) {
             i.hits += hits;
+            if until.is_some() {
+                i.blocked_until = until;
+            }
             i.last_seen = r.ts_ms.max(i.last_seen);
             if i.routes.len() < 5 && !i.routes.iter().any(|x| x == route) {
                 i.routes.push(route.to_string());
@@ -1070,6 +1210,7 @@ impl Detector {
             routes: vec![route.to_string()],
             example: example(),
             passed,
+            blocked_until: until,
             reported_hits: 0,
             last_email_ms: 0,
         };
@@ -1079,6 +1220,11 @@ impl Detector {
 
     /// Forgets incidents quiet for a day.
     pub fn prune(&self, now_ms: u64) {
+        {
+            let mut b = lock(&self.blocked);
+            b.retain(|_, x| x.until > now_ms);
+            self.blocked_count.store(b.len(), Ordering::Relaxed);
+        }
         lock(&self.incidents).retain(|_, i| now_ms.saturating_sub(i.last_seen) < FORGET_AFTER_MS);
     }
 
@@ -1126,7 +1272,12 @@ impl Detector {
 
     /// The dashboard's view: settings, totals and incidents, most recent
     /// first.
-    pub fn view(&self, cfg: Option<&AttacksConfig>, email: bool) -> serde_json::Value {
+    pub fn view(
+        &self,
+        cfg: Option<&AttacksConfig>,
+        enabled: bool,
+        email: bool,
+    ) -> serde_json::Value {
         let mut list: Vec<Incident> = lock(&self.incidents).values().cloned().collect();
         let count = list.len();
         list.sort_by_key(|i| std::cmp::Reverse(i.last_seen));
@@ -1144,13 +1295,14 @@ impl Detector {
             })
             .collect();
         serde_json::json!({
-            "enabled": cfg.is_some(),
+            "enabled": enabled,
             "settings": cfg,
             "email": email,
             "kinds": kinds,
             "incident_count": count,
             "incidents": list,
             "last_email": *lock(&self.last_email),
+            "blocked": self.blocked_list(crate::access_log::now_ms()),
         })
     }
 }
@@ -1161,6 +1313,28 @@ fn window_text(secs: u64) -> String {
         s if s % 60 == 0 => format!("{} min", s / 60),
         s => format!("{s} s"),
     }
+}
+
+/// Whether attack detection may block this address: never loopback, an
+/// unspecified address or a trusted proxy, which would cut off everyone
+/// behind it.
+fn may_block(ip: IpAddr, trusted: &[Block]) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_loopback() && !ip.is_unspecified() && !trusted.iter().any(|b| b.contains(ip))
+}
+
+/// One JSON line on stdout when a client is blocked.
+fn log_block(b: &Blocked) {
+    use std::io::Write;
+    let line = serde_json::json!({
+        "ts": crate::access_log::now_rfc3339(),
+        "kind": "attack_block",
+        "client_ip": b.client_ip,
+        "attack": b.attack,
+        "reason": b.reason,
+        "until": crate::access_log::format_unix_millis(b.until as i64),
+    });
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
 }
 
 /// One JSON line on stdout when a client starts an attack of a new kind.
@@ -1278,6 +1452,9 @@ pub fn email_for(prefix: &str, reports: &[Report], gateway: &str) -> crate::smtp
                 "the upstream answered 2xx to a request carrying this attack".to_string(),
             ));
         }
+        if let Some(until) = i.blocked_until {
+            rows.push(("Blocked", format!("refused with 403 until {}", ts(until))));
+        }
         rows.push(("What to do", i.attack.advice().to_string()));
         for (k, v) in rows {
             body.push_str(&format!("   {:<12} {v}\n", format!("{k}:")));
@@ -1324,12 +1501,11 @@ impl BackgroundService for AttackService {
 impl AttackService {
     async fn tick(&self, last_sent_ms: &mut u64) {
         let rt = self.shared.current();
-        let Some(alerts) = rt.cfg.alerts.as_ref() else {
+        if !rt.attacks_anywhere() {
             return;
-        };
-        let Some(cfg) = alerts.attacks.as_ref() else {
-            return;
-        };
+        }
+        let alerts = rt.cfg.alerts.as_ref();
+        let cfg = alerts.and_then(|a| a.attacks.clone()).unwrap_or_default();
         let now = crate::access_log::now_ms();
         let det = &self.shared.attacks;
         det.prune(now);
@@ -1341,7 +1517,7 @@ impl AttackService {
             return;
         }
         *last_sent_ms = now;
-        let Some(email) = alerts.email.clone() else {
+        let Some(email) = alerts.and_then(|a| a.email.clone()) else {
             det.set_last_email(now, reports.len(), "log only");
             return;
         };
@@ -1372,6 +1548,10 @@ impl AttackService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pol() -> AttackPolicy {
+        crate::policy::Effective::default().attacks
+    }
 
     fn seen<'a>(path: &'a str, query: &'a str) -> Seen<'a> {
         Seen {
@@ -1476,20 +1656,20 @@ mod tests {
 
     #[test]
     fn brute_force_from_one_client() {
-        let cfg = AttacksConfig {
+        let cfg = AttackPolicy {
             brute_force: 5,
-            ..AttacksConfig::default()
+            ..pol()
         };
         let d = Detector::default();
         let mut s = seen("/login", "");
         s.status = 401;
         for n in 0..12u64 {
             s.ts_ms = 1_000 + n * 100;
-            d.observe(&cfg, &[], &s);
+            d.observe(&cfg, None, &[], &[], &s);
         }
         // Another client stays under the limit.
         s.ip = "198.51.100.1".parse().unwrap();
-        d.observe(&cfg, &[], &s);
+        d.observe(&cfg, None, &[], &[], &s);
         let due = d.due(10_000, 60);
         assert_eq!(due.len(), 1);
         let i = &due[0].incident;
@@ -1500,7 +1680,7 @@ mod tests {
         s.ip = "203.0.113.7".parse().unwrap();
         for n in 0..5u64 {
             s.ts_ms = 100_000 + n;
-            d.observe(&cfg, &[], &s);
+            d.observe(&cfg, None, &[], &[], &s);
         }
         assert!(d.due(100_000, 60).is_empty(), "too soon to repeat");
         let again = d.due(10_000 + 3_600_000, 60);
@@ -1513,9 +1693,9 @@ mod tests {
     fn ignored_clients_are_skipped() {
         let d = Detector::default();
         let ignore = [Block::parse("203.0.113.0/24").unwrap()];
-        d.observe(&AttacksConfig::default(), &ignore, &seen("/.env", ""));
+        d.observe(&pol(), None, &ignore, &[], &seen("/.env", ""));
         assert!(d.due(2_000, 0).is_empty());
-        d.observe(&AttacksConfig::default(), &[], &seen("/.env", ""));
+        d.observe(&pol(), None, &[], &[], &seen("/.env", ""));
         assert_eq!(d.due(2_000, 0).len(), 1);
     }
 
@@ -1523,14 +1703,14 @@ mod tests {
     fn email_lists_each_attack() {
         let d = Detector::default();
         let mut s = seen("/orders", "id=1'+or+'1'='1");
-        d.observe(&AttacksConfig::default(), &[], &s);
+        d.observe(&pol(), None, &[], &[], &s);
         s.ip = "198.51.100.9".parse().unwrap();
         s.status = 404;
         s.outcome = "no_route";
         s.route = None;
         s.path = "/.git/config";
         s.query = "";
-        d.observe(&AttacksConfig::default(), &[], &s);
+        d.observe(&pol(), None, &[], &[], &s);
         let reports = d.due(5_000, 0);
         let one = email_for("[dwarpal]", &reports[..1], "gw");
         assert_eq!(
@@ -1559,6 +1739,73 @@ mod tests {
     }
 
     #[test]
+    fn attacks_block_their_client() {
+        use crate::policy::BlockRule;
+        let cfg = AttackPolicy {
+            block: BlockRule::High,
+            block_minutes: 10,
+            ..pol()
+        };
+        let d = Detector::default();
+        // Medium severity: reported, not blocked.
+        d.observe(&cfg, None, &[], &[], &seen("/.env", ""));
+        assert_eq!(d.blocked_for("203.0.113.7".parse().unwrap(), 2_000), None);
+        d.observe(&cfg, None, &[], &[], &seen("/orders", "id=1'+or+'1'='1"));
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(d.blocked_for(ip, 2_000), Some(599));
+        assert_eq!(d.blocked_list(2_000)[0].refused, 1);
+        assert_eq!(d.blocked_list(2_000)[0].attack, Some(Attack::SqlInjection));
+        let due = d.due(2_000, 0);
+        let sqli = due
+            .iter()
+            .find(|r| r.incident.attack == Attack::SqlInjection)
+            .unwrap();
+        assert_eq!(sqli.incident.blocked_until, Some(601_000));
+        let m = email_for("[dwarpal]", &due, "gw");
+        assert!(
+            m.body.contains("Blocked:     refused with 403 until"),
+            "{}",
+            m.body
+        );
+        // It runs out, and can be lifted early.
+        assert_eq!(d.blocked_for(ip, 601_000), None);
+        d.block(ip, 700_000, 5, None, "by hand".into());
+        assert!(d.unblock(ip));
+        assert_eq!(d.blocked_for(ip, 700_001), None);
+        assert_eq!(d.blocked_now(), 0);
+    }
+
+    #[test]
+    fn proxies_and_loopback_are_never_blocked() {
+        use crate::policy::BlockRule;
+        let cfg = AttackPolicy {
+            block: BlockRule::All,
+            ..pol()
+        };
+        let d = Detector::default();
+        let trusted = [Block::parse("203.0.113.0/24").unwrap()];
+        d.observe(
+            &cfg,
+            None,
+            &[],
+            &trusted,
+            &seen("/orders", "id=1'+or+'1'='1"),
+        );
+        let mut s = seen("/orders", "id=1'+or+'1'='1");
+        s.ip = "::1".parse().unwrap();
+        d.observe(&cfg, None, &[], &[], &s);
+        assert_eq!(d.blocked_now(), 0);
+        assert_eq!(d.due(2_000, 0).len(), 2, "still reported");
+        // An IPv6 client is blocked by its /64.
+        s.ip = "2001:db8::1".parse().unwrap();
+        d.observe(&cfg, None, &[], &[], &s);
+        assert!(
+            d.blocked_for("2001:db8::ffff".parse().unwrap(), 2_000)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn control_characters_are_shown_escaped() {
         assert_eq!(shown("a\r\nb", 10), "a\\x0d\\x0ab");
         assert_eq!(shown("abcdef", 3), "abc…");
@@ -1570,7 +1817,7 @@ mod timing {
     #[ignore]
     fn cost() {
         let d = super::Detector::default();
-        let cfg = crate::config::AttacksConfig::default();
+        let cfg = crate::policy::Effective::default().attacks;
         let s = super::Seen {
             ts_ms: 1,
             ip: "203.0.113.7".parse().unwrap(),
@@ -1588,7 +1835,7 @@ mod timing {
         for i in 0..n {
             let mut x = s;
             x.ts_ms = i;
-            d.observe(&cfg, &[], &x);
+            d.observe(&cfg, None, &[], &[], &x);
         }
         eprintln!("per request: {:?}", t.elapsed() / n as u32);
         let t = std::time::Instant::now();

@@ -54,6 +54,16 @@ pub struct Config {
     /// manages each one on its own or all of them together.
     #[serde(default, rename = "project", skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<ProjectConfig>,
+    /// The global policy: settings for every route. See [`crate::policy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::policy::PolicyConfig>,
+    /// Policy templates of your own, next to the built-in ones.
+    #[serde(
+        default,
+        rename = "policy_template",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub policy_templates: Vec<crate::policy::PolicyTemplate>,
 }
 
 /// A project: a named group of routes, such as one module of a product.
@@ -64,6 +74,9 @@ pub struct ProjectConfig {
     /// What the project is, for people reading the dashboard.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// Settings for this project's routes, over the global policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::policy::PolicyConfig>,
 }
 
 /// Longest project description accepted.
@@ -83,10 +96,96 @@ pub struct AlertsConfig {
     pub email: Option<AlertEmailConfig>,
     #[serde(default, rename = "rule", skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<AlertRule>,
-    /// Attack detection: requests that look like attacks, and clients
-    /// that behave like attackers, reported by email. Off when missing.
+    /// How often attacks are emailed. What is detected, and where, is set
+    /// in `[policy.attacks]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attacks: Option<AttacksConfig>,
+    pub attacks: Option<AttackEmailConfig>,
+}
+
+/// How often attack detection emails.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttackEmailConfig {
+    /// After the first attack email, wait at least this many seconds
+    /// before the next.
+    #[serde(default = "default_attack_batch")]
+    pub email_every_secs: u64,
+    /// Report an attack from the same client again every this many
+    /// minutes while it goes on.
+    #[serde(default = "default_attack_repeat")]
+    pub repeat_minutes: u64,
+    // Older configs set detection here. They move to `[policy.attacks]`
+    // when the config is read, and are never written back.
+    #[serde(default, skip_serializing)]
+    signatures: Option<bool>,
+    #[serde(default, skip_serializing)]
+    brute_force: Option<u64>,
+    #[serde(default, skip_serializing)]
+    scan: Option<u64>,
+    #[serde(default, skip_serializing)]
+    flood: Option<u64>,
+    #[serde(default, skip_serializing)]
+    window_secs: Option<u64>,
+    #[serde(default, skip_serializing)]
+    ignore_ips: Option<Vec<String>>,
+}
+
+impl Default for AttackEmailConfig {
+    fn default() -> Self {
+        AttackEmailConfig {
+            email_every_secs: default_attack_batch(),
+            repeat_minutes: default_attack_repeat(),
+            signatures: None,
+            brute_force: None,
+            scan: None,
+            flood: None,
+            window_secs: None,
+            ignore_ips: None,
+        }
+    }
+}
+
+impl AttackEmailConfig {
+    /// Email pacing taken from full detection settings.
+    pub fn pacing_of(a: &AttacksConfig) -> AttackEmailConfig {
+        AttackEmailConfig {
+            email_every_secs: a.email_every_secs,
+            repeat_minutes: a.repeat_minutes,
+            ..AttackEmailConfig::default()
+        }
+    }
+}
+
+impl Config {
+    /// Moves detection settings an older `[alerts.attacks]` held into the
+    /// global policy. Such a section turned detection on, so it still does
+    /// unless the global policy says otherwise.
+    fn move_old_attack_settings(&mut self) {
+        let Some(old) = self.alerts.as_mut().and_then(|a| a.attacks.as_mut()) else {
+            return;
+        };
+        let taken = AttackEmailConfig {
+            email_every_secs: old.email_every_secs,
+            repeat_minutes: old.repeat_minutes,
+            ..AttackEmailConfig::default()
+        };
+        let old = std::mem::replace(old, taken);
+        let p = self.policy.get_or_insert_with(Default::default);
+        let a = &mut p.attacks;
+        if a.enabled.is_none() && p.template.is_none() {
+            a.enabled = Some(true);
+        }
+        a.signatures = a.signatures.or(old.signatures);
+        a.brute_force = a.brute_force.or(old.brute_force);
+        a.scan = a.scan.or(old.scan);
+        a.flood = a.flood.or(old.flood);
+        a.window_secs = a.window_secs.or(old.window_secs);
+        if a.ignore_ips.is_empty()
+            && let Some(ips) = old.ignore_ips
+        {
+            a.ignore_ips = ips;
+        }
+    }
 }
 
 /// What attack detection looks for and how often it emails. Detection only
@@ -174,7 +273,18 @@ fn default_attack_repeat() -> u64 {
     60
 }
 
-/// Checks the `[alerts.attacks]` settings.
+/// Checks the `[alerts.attacks]` email pacing.
+pub fn validate_attack_email(a: &AttackEmailConfig) -> Result<(), ConfigError> {
+    if !(10..=86_400).contains(&a.email_every_secs) {
+        return err("alerts.attacks.email_every_secs must be 10 to 86400");
+    }
+    if a.repeat_minutes > 7 * 24 * 60 {
+        return err("alerts.attacks.repeat_minutes must be at most 10080 (a week)");
+    }
+    Ok(())
+}
+
+/// Checks full detection settings, as the dashboard sends them.
 pub fn validate_attacks(a: &AttacksConfig) -> Result<(), ConfigError> {
     if !(10..=3600).contains(&a.window_secs) {
         return err("alerts.attacks.window_secs must be 10 to 3600");
@@ -470,7 +580,7 @@ fn validate_alerts(a: &AlertsConfig, cfg: &Config) -> Result<(), ConfigError> {
         }
     }
     if let Some(at) = &a.attacks {
-        validate_attacks(at)?;
+        validate_attack_email(at)?;
     }
     if a.rules.len() > MAX_ALERT_RULES {
         return err(format!("alerts may have at most {MAX_ALERT_RULES} rules"));
@@ -1662,8 +1772,9 @@ fn err<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
 
 impl Config {
     pub fn from_toml(text: &str) -> Result<Config, ConfigError> {
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(text).map_err(|e| ConfigError(format!("invalid config: {e}")))?;
+        cfg.move_old_attack_settings();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -2362,6 +2473,7 @@ impl Config {
         if let Some(p) = &self.portal {
             self.validate_portal(p, &route_names, &key_names, &hashes)?;
         }
+        crate::policy::validate_all(self)?;
         Ok(())
     }
 
@@ -2681,10 +2793,25 @@ key_sha256 = "{HASH}"
                 "[server]\nlisten = \"127.0.0.1:1\"\n[alerts.attacks]\n{body}"
             ))
         };
-        let ok = parse("ignore_ips = [\"10.0.0.0/8\", \"2001:db8::1\"]").unwrap();
-        let a = ok.alerts.as_ref().unwrap().attacks.as_ref().unwrap();
-        assert_eq!((a.brute_force, a.window_secs, a.signatures), (20, 60, true));
-        assert_eq!(Config::from_toml(&ok.to_toml().unwrap()).unwrap(), ok);
+        // An older section that also held detection settings: they move to
+        // the global policy, and detection stays on.
+        let ok = parse("ignore_ips = [\"10.0.0.0/8\", \"2001:db8::1\"]\nscan = 7").unwrap();
+        let p = ok.policy.as_ref().unwrap();
+        assert_eq!(p.attacks.enabled, Some(true));
+        assert_eq!(p.attacks.scan, Some(7));
+        assert_eq!(p.attacks.ignore_ips.len(), 2);
+        let r = crate::policy::Resolved::new(&ok);
+        let a = r.global.detector_config(&ok);
+        assert_eq!(
+            (a.brute_force, a.scan, a.window_secs, a.signatures),
+            (20, 7, 60, true)
+        );
+        let text = ok.to_toml().unwrap();
+        assert!(
+            text.contains("[policy.attacks]") && !text.contains("scan = 7\nemail"),
+            "{text}"
+        );
+        assert_eq!(Config::from_toml(&text).unwrap(), ok);
         for bad in [
             "window_secs = 5",
             "email_every_secs = 1",

@@ -26,6 +26,7 @@ pub mod llm;
 pub mod metrics;
 pub mod otel;
 pub mod plugins;
+pub mod policy;
 pub mod portal;
 pub mod proxy;
 pub mod ratelimit;
