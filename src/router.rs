@@ -262,6 +262,7 @@ mod tests {
             project: String::new(),
             canary: None,
             mirror: None,
+            idempotency: None,
         }
     }
 

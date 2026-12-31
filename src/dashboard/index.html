@@ -104,6 +104,8 @@
       <label>Keep clients on one side by (empty = per request)<input name="canary_sticky_on" placeholder="client_ip, header:x-user, cookie:sid"></label>
       <label>Mirror upstream (gets copies, answers dropped)<select name="mirror_upstream"></select></label>
       <label>Mirror share, percent<input name="mirror_percent" type="number" min="1" max="100" placeholder="100"></label>
+      <label class="check"><input name="idem" type="checkbox"> Idempotency keys (a retried POST is answered from the first)</label>
+      <label class="check"><input name="idem_required" type="checkbox"> Refuse POST and PATCH without a key</label>
       <label class="check"><input name="strip_prefix" type="checkbox"> Strip prefix before forwarding</label>
       <div class="actions"><button type="submit">Save route</button><button type="reset" class="secondary">Clear</button></div>
     </form>

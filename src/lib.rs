@@ -21,6 +21,7 @@ pub mod config;
 pub mod dns;
 pub mod fastcore;
 pub mod http_client;
+pub mod idempotency;
 pub mod iplist;
 pub mod jwt;
 pub mod llm;
