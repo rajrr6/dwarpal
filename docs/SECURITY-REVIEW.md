@@ -117,4 +117,10 @@ One gap is real wherever more than one way to sign in is used (item 1), and one 
 ## Suggested next steps
 
 1. Done: body digests and a gateway-made nonce under the signature (item 3), plugin calls off the worker thread with a time limit (item 4), and the cap on buffered LLM bytes (item 5).
-2. Re-run this review after each feature that adds a new way to sign in or a new listener.
+2. Done: the findings of the 2026-12-23 review of #32 to #41, fixed together:
+   - The core engine no longer sends a request again after a read timeout on a pooled connection: only a pooled connection the upstream closed or reset is retried on a fresh one. Before, a POST with no body that timed out could reach the upstream twice.
+   - Bodies read whole for `sign_body` take room under a gateway-wide cap (256 MiB, `signing::MAX_BUFFERED_BYTES`) before they are read; past it a request gets 503.
+   - Card redaction finds a card written next to its CVV or expiry ("4111 1111 1111 1111 123", "12/28 4111…").
+   - At most four plugin calls per CPU (16 or more) run at once, those past their time limit included, so slow plugins can't fill the blocking pool; a call past that fails as a timed-out one does.
+   - Response-only plugin routes no longer log a timeout on every request (fixed earlier).
+3. Re-run this review after each feature that adds a new way to sign in or a new listener.
