@@ -32,8 +32,9 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
 - **Load balancing** across targets by weighted round robin, least
   connections, or a consistent hash of the client address, a header, a
   cookie, the path or the consumer (sticky sessions), with **TCP or HTTP
-  health checks**, connect and read timeouts, and retries on another target
-  for safe methods.
+  health checks**, a **circuit breaker** that takes a failing target out
+  at once, connect and read timeouts, and retries on another target for
+  safe methods.
 - **HTTPS, HTTP/2 and HTTP/3 for clients** on a second listener, with your
   certificate and key (`[server.tls]`). HTTP/2 works on both engines,
   HTTP/3 (QUIC, over UDP on the same port) on the core engine. Upstreams
@@ -525,6 +526,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
 | | `weights` | each target's share of the traffic, in the order of `targets`, 1 to 1000 (default: all the same) |
 | | `balance` | how a target is picked: `"round_robin"` (default, by weight), `"least_connections"` (fewest requests in flight for the weight) or `"hash"` (the same key always reaches the same target while it is healthy) |
+| | `circuit_breaker` | `{ failures = 5, open_secs = 30, failure_statuses = [502, 503, 504], max_open_percent = 50 }` (these are the defaults of each field): after `failures` failed requests in a row (connection errors, timeouts, those statuses) a target gets no requests for `open_secs`. Back, one more failure takes it out again, for longer each time (up to 10 × `open_secs`); a success clears it. At most `max_open_percent` of the targets are out at once, and an open target is still used when no other is left. Off when absent |
 | | `hash_on` | for `balance = "hash"`: `"client_ip"` (default, read past `trusted_proxies`), `"path"`, `"consumer"`, `"header:<name>"` or `"cookie:<name>"`; a request without the header or cookie goes round robin |
 | | `sign_secret_file` | sign every request to this upstream with the secret in this file (32 bytes or more) |
 | | `sign_body`, `sign_body_max_bytes` | also sign the body: each request body is read whole (up to `sign_body_max_bytes`, default 1 MiB, 413 past it), sent with `content-digest`, and signed as `v2` alongside `v1` |

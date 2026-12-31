@@ -13,8 +13,11 @@
 //! - `hash` sends requests with the same key (client address, a header, a
 //!   cookie, the path or the consumer) to the same target, on a consistent
 //!   hash ring: adding or losing one target moves only that target's share.
+//!
+//! An upstream with a `circuit_breaker` also takes a target out for a while
+//! after it fails requests in a row, without waiting for a health check.
 
-use crate::config::{Balance, UpstreamConfig};
+use crate::config::{Balance, CircuitBreaker, UpstreamConfig};
 use pingora::lb::discovery::Static;
 use pingora::lb::selection::RoundRobin;
 use pingora::lb::{Backend, Backends, LoadBalancer};
@@ -22,7 +25,9 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Instant;
 
 /// A health check for an upstream's targets.
 pub type HealthCheck = Box<dyn pingora::lb::health_check::HealthCheck + Send + Sync>;
@@ -94,6 +99,19 @@ struct Target {
 #[derive(Debug, Default)]
 pub struct TargetState {
     in_flight: AtomicU32,
+    /// Failed requests in a row, for the circuit breaker.
+    fails: AtomicU32,
+    /// Until when, on `now_ms`'s clock, the circuit is open; 0 when closed.
+    open_until: AtomicU64,
+    /// Times the circuit opened with no success between: the next opening
+    /// lasts longer, and one failure is enough for it.
+    trips: AtomicU32,
+}
+
+/// Milliseconds since the first call, plus one, so 0 never means now.
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 /// One request in flight to a target, for `least_connections`. Dropping it
@@ -117,6 +135,10 @@ pub struct Balancer {
     ring: Box<[(u64, u16)]>,
     /// Where the next least-connections scan starts, so ties spread out.
     next: AtomicUsize,
+    breaker: Option<CircuitBreaker>,
+    /// Most targets the breaker may have open at once.
+    max_open: usize,
+    name: String,
 }
 
 impl Balancer {
@@ -190,9 +212,14 @@ impl Balancer {
             lb,
             balance: u.balance,
             hash_on,
-            targets,
+            max_open: u.circuit_breaker.as_ref().map_or(0, |cb| {
+                targets.len() * usize::from(cb.max_open_percent) / 100
+            }),
             ring,
+            targets,
             next: AtomicUsize::new(0),
+            breaker: u.circuit_breaker.clone(),
+            name: u.name.clone(),
         })
     }
 
@@ -218,14 +245,105 @@ impl Balancer {
         self.pick_except(key, &[])
     }
 
-    /// A healthy target that is not in `tried`.
+    /// A healthy target that is not in `tried`. Targets whose circuit is
+    /// open are passed over, unless no other is left.
     pub fn pick_except(&self, key: &[u8], tried: &[SocketAddr]) -> Option<SocketAddr> {
-        let ok = |t: &Target| !tried.contains(&t.addr) && self.lb.backends().ready(&t.backend);
+        if self.breaker.is_some() {
+            let now = now_ms();
+            let closed = |a: SocketAddr| !self.is_open(a, now);
+            if let Some(a) = self.pick_where(key, tried, closed) {
+                return Some(a);
+            }
+        }
+        self.pick_where(key, tried, |_| true)
+    }
+
+    fn pick_where(
+        &self,
+        key: &[u8],
+        tried: &[SocketAddr],
+        also: impl Fn(SocketAddr) -> bool,
+    ) -> Option<SocketAddr> {
+        let ok = |t: &Target| {
+            !tried.contains(&t.addr) && self.lb.backends().ready(&t.backend) && also(t.addr)
+        };
         match self.balance {
             Balance::LeastConnections => self.least_connections(ok),
             Balance::Hash if !key.is_empty() => self.on_ring(key, ok),
-            _ => self.round_robin(tried),
+            _ => self.round_robin(tried, also),
         }
+    }
+
+    fn is_open(&self, addr: SocketAddr, now: u64) -> bool {
+        self.targets
+            .iter()
+            .find(|t| t.addr == addr)
+            .is_some_and(|t| t.state.open_until.load(Relaxed) > now)
+    }
+
+    /// Whether an answer with this status counts against the target.
+    pub fn failed_status(&self, status: u16) -> bool {
+        self.breaker
+            .as_ref()
+            .is_some_and(|cb| cb.failure_statuses.contains(&status))
+    }
+
+    /// Records how a request to `addr` went, for the circuit breaker: a
+    /// failure is a connection error, a timeout or a `failure_statuses`
+    /// answer. Does nothing without a breaker.
+    pub fn record(&self, addr: SocketAddr, ok: bool) {
+        let Some(cb) = &self.breaker else {
+            return;
+        };
+        let Some(t) = self.targets.iter().find(|t| t.addr == addr) else {
+            return;
+        };
+        let s = &t.state;
+        let now = now_ms();
+        // Requests that were already in flight when it opened don't count.
+        if s.open_until.load(Relaxed) > now {
+            return;
+        }
+        if ok {
+            if s.fails.load(Relaxed) != 0 {
+                s.fails.store(0, Relaxed);
+            }
+            if s.trips.load(Relaxed) != 0 {
+                s.trips.store(0, Relaxed);
+            }
+            return;
+        }
+        let trips = s.trips.load(Relaxed);
+        let need = if trips > 0 { 1 } else { cb.failures };
+        if s.fails.fetch_add(1, Relaxed) + 1 < need {
+            return;
+        }
+        let open = self
+            .targets
+            .iter()
+            .filter(|t| t.state.open_until.load(Relaxed) > now)
+            .count();
+        if open >= self.max_open {
+            return;
+        }
+        let secs = cb.open_secs * u64::from(trips + 1).min(10);
+        s.open_until.store(now + secs * 1000, Relaxed);
+        s.trips.store(trips + 1, Relaxed);
+        s.fails.store(0, Relaxed);
+        log_circuit_open(&self.name, addr, secs);
+    }
+
+    /// Targets whose circuit is open now.
+    pub fn open_targets(&self) -> Vec<SocketAddr> {
+        if self.breaker.is_none() {
+            return Vec::new();
+        }
+        let now = now_ms();
+        self.targets
+            .iter()
+            .filter(|t| t.state.open_until.load(Relaxed) > now)
+            .map(|t| t.addr)
+            .collect()
     }
 
     /// Whether any target is healthy now.
@@ -254,13 +372,17 @@ impl Balancer {
             .collect()
     }
 
-    fn round_robin(&self, tried: &[SocketAddr]) -> Option<SocketAddr> {
+    fn round_robin(
+        &self,
+        tried: &[SocketAddr],
+        also: impl Fn(SocketAddr) -> bool,
+    ) -> Option<SocketAddr> {
         let inet = |b: &Backend| b.addr.as_inet().copied();
-        let b = if tried.is_empty() {
+        let b = if tried.is_empty() && self.breaker.is_none() {
             self.lb.select(b"", MAX_TRIES)
         } else {
             self.lb.select_with(b"", MAX_TRIES, |b, healthy| {
-                healthy && inet(b).is_some_and(|a| !tried.contains(&a))
+                healthy && inet(b).is_some_and(|a| !tried.contains(&a) && also(a))
             })
         };
         b.and_then(|b| inet(&b))
@@ -313,6 +435,20 @@ impl Balancer {
         }
         None
     }
+}
+
+/// One JSON line on stdout when a target's circuit opens, like the health
+/// checker's.
+fn log_circuit_open(upstream: &str, target: SocketAddr, secs: u64) {
+    use std::io::Write;
+    let line = serde_json::json!({
+        "ts": crate::access_log::now_rfc3339(),
+        "kind": "circuit_open",
+        "upstream": upstream,
+        "target": target.to_string(),
+        "open_secs": secs,
+    });
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
 }
 
 fn build_ring(targets: &[Target]) -> Box<[(u64, u16)]> {
@@ -464,6 +600,64 @@ mod tests {
             moved, 0,
             "keys of the targets that stayed keep their target"
         );
+    }
+
+    #[test]
+    fn breaker_opens_after_failures_and_comes_back() {
+        let b = Balancer::new(
+            &upstream("circuit_breaker = { failures = 3, open_secs = 1, max_open_percent = 70 }"),
+            None,
+        )
+        .unwrap();
+        let bad: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+        assert!(b.failed_status(503) && !b.failed_status(500));
+        b.record(bad, false);
+        b.record(bad, false);
+        b.record(bad, true);
+        b.record(bad, false);
+        b.record(bad, false);
+        assert!(
+            b.open_targets().is_empty(),
+            "a success starts the count again"
+        );
+        b.record(bad, false);
+        assert_eq!(b.open_targets(), vec![bad]);
+        for key in [&b""[..], b"k"] {
+            for _ in 0..30 {
+                assert_ne!(b.pick(key), Some(bad));
+            }
+        }
+        // A second target may open too (2 of 3 is under 70%), but not the
+        // third.
+        let other: SocketAddr = "127.0.0.1:9002".parse().unwrap();
+        let last: SocketAddr = "127.0.0.1:9003".parse().unwrap();
+        for _ in 0..3 {
+            b.record(other, false);
+            b.record(last, false);
+        }
+        assert_eq!(b.open_targets(), vec![bad, other]);
+        assert_eq!(b.pick(b""), Some(last));
+        // With every closed target tried, an open one is better than none.
+        assert!(b.pick_except(b"", &[last]).is_some());
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(b.open_targets().is_empty());
+        // Back, but on probation: one failure opens it again, for longer.
+        b.record(bad, false);
+        assert_eq!(b.open_targets(), vec![bad]);
+        let s = &b.targets[0].state;
+        assert!(s.open_until.load(Relaxed) > now_ms() + 1500);
+    }
+
+    #[test]
+    fn breaker_never_opens_the_only_target() {
+        let mut u = upstream("circuit_breaker = { failures = 1 }");
+        u.targets.truncate(1);
+        let b = Balancer::new(&u, None).unwrap();
+        let a = b.pick(b"").unwrap();
+        b.record(a, false);
+        assert!(b.open_targets().is_empty());
+        assert_eq!(b.pick(b""), Some(a));
     }
 
     #[test]

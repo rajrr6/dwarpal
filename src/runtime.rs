@@ -169,12 +169,14 @@ impl Runtime {
                     .balancers
                     .get(&u.name)
                     .map(|lb| {
+                        let open = lb.open_targets();
                         lb.backends()
                             .get_backend()
                             .iter()
                             .map(|b| TargetHealth {
                                 address: b.addr.to_string(),
                                 healthy: lb.backends().ready(b),
+                                circuit_open: b.addr.as_inet().is_some_and(|a| open.contains(a)),
                             })
                             .collect()
                     })
@@ -193,6 +195,9 @@ impl Runtime {
 pub struct TargetHealth {
     pub address: String,
     pub healthy: bool,
+    /// The circuit breaker has the target out for now.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub circuit_open: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -770,10 +775,12 @@ upstream = "u"
                     TargetHealth {
                         address: "a".into(),
                         healthy: a,
+                        circuit_open: false,
                     },
                     TargetHealth {
                         address: "b".into(),
                         healthy: b,
+                        circuit_open: false,
                     },
                 ],
             }]

@@ -3594,7 +3594,7 @@ email_every_secs = 10
 }
 
 /// Answers every request with `name` as the body; a path ending in `/slow`
-/// waits a second first.
+/// waits a second first. A backend named `down` answers 503.
 fn start_tagged_backend(name: &'static str) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -3623,8 +3623,14 @@ fn serve_tagged(mut s: TcpStream, name: &str) {
         if path.ends_with("/slow") {
             thread::sleep(Duration::from_secs(1));
         }
+        // A backend named "down" answers 503, as an overloaded one would.
+        let status = if name == "down" {
+            "503 Service Unavailable"
+        } else {
+            "200 OK"
+        };
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{name}",
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{name}",
             name.len()
         );
         if s.write_all(resp.as_bytes()).is_err() {
@@ -3709,4 +3715,49 @@ fn load_balancing(engine: &str) {
     // With nothing in flight, both take turns again.
     let after: std::collections::HashSet<String> = (0..6).map(|_| who("/least/x", &[])).collect();
     assert_eq!(after.len(), 2, "{engine}");
+}
+
+#[test]
+fn circuit_breaker_core() {
+    circuit_breaker("core");
+}
+
+#[test]
+fn circuit_breaker_pingora() {
+    circuit_breaker("pingora");
+}
+
+fn circuit_breaker(engine: &str) {
+    let (good, down) = (start_tagged_backend("good"), start_tagged_backend("down"));
+    let gw = start_gateway(engine, good, free_port());
+    add_route(
+        &gw,
+        "breaker",
+        &format!(
+            r#"{{"name":"breaker","targets":["127.0.0.1:{good}","127.0.0.1:{down}"],"health_check_interval_secs":0,"circuit_breaker":{{"failures":2,"open_secs":60}}}}"#
+        ),
+    );
+    // Round robin reaches the failing target twice, then the breaker takes
+    // it out and every request after lands on the good one.
+    let mut failed = 0;
+    for _ in 0..4 {
+        if request(gw.port, "GET", "/breaker/x", &[]).unwrap().status == 503 {
+            failed += 1;
+        }
+    }
+    assert_eq!(failed, 2, "{engine}");
+    for _ in 0..10 {
+        let r = request(gw.port, "GET", "/breaker/x", &[]).unwrap();
+        assert_eq!((r.status, r.body.as_str()), (200, "good"), "{engine}");
+    }
+    // The dashboard shows it.
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = request(gw.admin, "GET", "/api/health", &[("authorization", &auth)]).unwrap();
+    assert!(
+        h.body.contains(&format!(
+            r#""address":"127.0.0.1:{down}","circuit_open":true"#
+        )),
+        "{}",
+        h.body
+    );
 }

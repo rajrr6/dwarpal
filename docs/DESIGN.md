@@ -241,6 +241,26 @@ targets, their weights and their health checks. `balance = "round_robin"`
 Retries pick another target the same way, skipping the ones this request
 tried; a retried hash request is not sticky.
 
+### Circuit breaker
+
+Health checks find a dead target every few seconds; the circuit breaker
+reacts to the requests themselves, like Envoy's outlier detection. Each
+target counts failed requests in a row: a connection error, a timeout or
+an answer in `failure_statuses`. At `failures` its circuit opens and it is
+passed over for `open_secs`, and a `circuit_open` line goes to stdout. When
+it comes back it is on probation: one failure opens it again, for
+`open_secs` times the number of openings in a row (at most ten), and one
+success closes it for good. Answers to requests that were already in flight
+when it opened are ignored.
+
+The breaker never opens more than `max_open_percent` of the targets, so an
+upstream with one target is never opened, and when every closed target is
+down or tried, an open one is used rather than answering 503. The fast core
+counts in `exchange` for every try; the Pingora engine counts in
+`fail_to_connect`, `error_while_proxy` (not when Pingora only replaces a
+pooled connection the target had closed) and `upstream_response_filter`.
+An upstream without `circuit_breaker` pays nothing.
+
 ### Upstream timeouts and retries
 
 Each upstream sets `connect_timeout_ms` (TCP and TLS together) and

@@ -77,6 +77,8 @@ pub struct Ctx {
     forwarded_ip: Option<IpAddr>,
     /// This request in flight to its target, for `least_connections`.
     in_flight: Option<crate::balance::InFlight>,
+    /// The target's response head arrived.
+    answered: bool,
 }
 
 impl Ctx {
@@ -86,6 +88,18 @@ impl Ctx {
         self.llm_upstream
             .as_deref()
             .or_else(|| self.route().map(|r| r.upstream.as_str()))
+    }
+
+    /// Tells the circuit breaker how the current target did: `None` for a
+    /// failure before any answer, else the answer's status.
+    fn record_target(&self, status: Option<u16>) {
+        let (Some(addr), Some(lb)) = (
+            self.target,
+            self.upstream_name().and_then(|n| self.rt.balancers.get(n)),
+        ) else {
+            return;
+        };
+        lb.record(addr, status.is_some_and(|s| !lb.failed_status(s)));
     }
 
     /// Marks the current target failed and takes one retry, when the
@@ -382,6 +396,7 @@ impl ProxyHttp for Gateway {
             retries_left: None,
             forwarded_ip: None,
             in_flight: None,
+            answered: false,
         }
     }
 
@@ -792,6 +807,7 @@ impl ProxyHttp for Gateway {
         ctx: &mut Ctx,
         mut e: Box<Error>,
     ) -> Box<Error> {
+        ctx.record_target(None);
         // Nothing reached the target, so any request may go to another.
         if ctx.take_retry() {
             e.set_retry(true);
@@ -813,6 +829,11 @@ impl ProxyHttp for Gateway {
             e.set_retry(false);
         } else {
             e.retry.decide_reuse(client_reused);
+        }
+        // A failure before any answer counts against the target, unless
+        // Pingora is only replacing a pooled connection the target closed.
+        if !e.retry() && !ctx.answered {
+            ctx.record_target(None);
         }
         // A fresh connection that failed before any answer: another target,
         // for requests safe to send twice.
@@ -1016,6 +1037,17 @@ impl ProxyHttp for Gateway {
             );
             upstream_request.insert_header(crate::signing::HEADER, sig)?;
         }
+        Ok(())
+    }
+
+    async fn upstream_response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        ctx.answered = true;
+        ctx.record_target(Some(upstream_response.status.as_u16()));
         Ok(())
     }
 

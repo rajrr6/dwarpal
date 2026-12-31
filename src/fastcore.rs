@@ -2103,13 +2103,18 @@ async fn exchange<R: AsyncRead + Unpin>(
             Some(s) => (s, true),
             None => match connect(target, sni, connect_in).await {
                 Ok(c) => (c, false),
-                Err(e) => match next_target(rt, up, &mut tried, target, &mut retries) {
-                    Some(next) => {
-                        target = next;
-                        continue;
+                Err(e) => {
+                    if let Some(b) = balancer {
+                        b.record(target, false);
                     }
-                    None => return Err(e),
-                },
+                    match next_target(rt, up, &mut tried, target, &mut retries) {
+                        Some(next) => {
+                            target = next;
+                            continue;
+                        }
+                        None => return Err(e),
+                    }
+                }
             },
         };
         ubuf.clear();
@@ -2120,11 +2125,19 @@ async fn exchange<R: AsyncRead + Unpin>(
         }
         .await;
         match sent {
-            Ok(r) => return Ok((conn, r, target, in_flight)),
+            Ok(r) => {
+                if let Some(b) = balancer {
+                    b.record(target, !b.failed_status(r.status));
+                }
+                return Ok((conn, r, target, in_flight));
+            }
             Err(_) if pooled && stale < 2 && body == Framing::None && ubuf.is_empty() => {
                 stale += 1;
             }
             Err(e) => {
+                if let Some(b) = balancer {
+                    b.record(target, false);
+                }
                 if idempotent
                     && body == Framing::None
                     && ubuf.is_empty()

@@ -867,6 +867,10 @@ pub struct UpstreamConfig {
     /// 1000. Empty: all the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weights: Vec<u16>,
+    /// Takes a target out for a while after it fails requests in a row,
+    /// before the health checks would notice. Off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker: Option<CircuitBreaker>,
     /// Connect to the targets over TLS.
     #[serde(default)]
     pub tls: bool,
@@ -973,6 +977,43 @@ impl Balance {
     fn is_default(&self) -> bool {
         *self == Balance::RoundRobin
     }
+}
+
+/// When to take a failing target out of an upstream, and for how long.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreaker {
+    /// Failed requests in a row that open the circuit: connection errors,
+    /// timeouts, and answers with one of `failure_statuses`.
+    #[serde(default = "default_breaker_failures")]
+    pub failures: u32,
+    /// Seconds the target stays out. Each time it fails again straight
+    /// after coming back, the wait grows by this much, up to ten times.
+    #[serde(default = "default_breaker_open")]
+    pub open_secs: u64,
+    /// Answers that count as failures.
+    #[serde(default = "default_breaker_statuses")]
+    pub failure_statuses: Vec<u16>,
+    /// Most of the targets, in percent, the breaker may have out at once.
+    /// Past it, open targets are used rather than none.
+    #[serde(default = "default_breaker_max_open")]
+    pub max_open_percent: u8,
+}
+
+fn default_breaker_failures() -> u32 {
+    5
+}
+
+fn default_breaker_open() -> u64 {
+    30
+}
+
+fn default_breaker_statuses() -> Vec<u16> {
+    vec![502, 503, 504]
+}
+
+fn default_breaker_max_open() -> u8 {
+    50
 }
 
 /// Largest weight a target may have.
@@ -1746,6 +1787,34 @@ impl Config {
                     "upstream '{}' weights must be 1 to {MAX_WEIGHT}",
                     u.name
                 ));
+            }
+            if let Some(cb) = &u.circuit_breaker {
+                if !(1..=1000).contains(&cb.failures) {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.failures must be 1 to 1000",
+                        u.name
+                    ));
+                }
+                if !(1..=3600).contains(&cb.open_secs) {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.open_secs must be 1 to 3600",
+                        u.name
+                    ));
+                }
+                if cb.failure_statuses.len() > 100
+                    || cb.failure_statuses.iter().any(|s| !(100..=599).contains(s))
+                {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.failure_statuses must be HTTP statuses, 100 to 599",
+                        u.name
+                    ));
+                }
+                if !(1..=100).contains(&cb.max_open_percent) {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.max_open_percent must be 1 to 100",
+                        u.name
+                    ));
+                }
             }
             if !u.hash_on.is_empty() && u.balance != Balance::Hash {
                 return err(format!(
@@ -3050,6 +3119,13 @@ listen = "127.0.0.1:8080"
         let again = Config::from_toml(&cfg.to_toml().unwrap()).unwrap();
         assert_eq!(cfg, again);
         assert!(Config::from_toml(&up("balance = \"least_connections\"")).is_ok());
+        let cb = Config::from_toml(&up("circuit_breaker = { failures = 3 }")).unwrap();
+        let cb = cb.upstreams[0].circuit_breaker.clone().unwrap();
+        assert_eq!(
+            (cb.failures, cb.open_secs, cb.max_open_percent),
+            (3, 30, 50)
+        );
+        assert_eq!(cb.failure_statuses, vec![502, 503, 504]);
         for (extra, says) in [
             ("weights = [1]", "one per target"),
             ("weights = [0, 1]", "1 to 1000"),
@@ -3057,6 +3133,17 @@ listen = "127.0.0.1:8080"
             ("hash_on = \"path\"", "only for balance"),
             ("balance = \"hash\"\nhash_on = \"ip\"", "hash_on 'ip'"),
             ("balance = \"random\"", "balance"),
+            ("circuit_breaker = { failures = 0 }", "failures must be"),
+            ("circuit_breaker = { open_secs = 0 }", "open_secs must be"),
+            (
+                "circuit_breaker = { failure_statuses = [99] }",
+                "failure_statuses",
+            ),
+            (
+                "circuit_breaker = { max_open_percent = 0 }",
+                "max_open_percent",
+            ),
+            ("circuit_breaker = { trips = 1 }", "unknown field"),
         ] {
             let e = Config::from_toml(&up(extra)).unwrap_err().0;
             assert!(e.contains(says), "{extra}: {e}");

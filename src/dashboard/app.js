@@ -208,11 +208,12 @@ async function refresh() {
   });
   const targets = [];
   const ups = state.config ? projectUpstreams() : null;
-  for (const u of health) if (!ups || ups.has(u.upstream)) for (const t of u.targets) targets.push({ u: u.upstream, t: t.address, ok: t.healthy, checks: u.checks_enabled });
+  for (const u of health) if (!ups || ups.has(u.upstream)) for (const t of u.targets) targets.push({ u: u.upstream, t: t.address, ok: t.healthy, checks: u.checks_enabled, open: t.circuit_open });
   fill($("#t-health tbody"), targets, (tr, r) => {
     cell(tr, r.u);
     cell(tr, r.t);
-    cell(tr, r.checks ? (r.ok ? "healthy" : "down") : "not checked", r.checks ? (r.ok ? "ok" : "bad") : "muted");
+    if (r.open) cell(tr, "circuit open", "bad");
+    else cell(tr, r.checks ? (r.ok ? "healthy" : "down") : "not checked", r.checks ? (r.ok ? "ok" : "bad") : "muted");
   });
   fill($("#t-recent tbody"), stats.recent.filter((r) => !state.project || (r.route && inProject(r.route))).slice(0, 50), (tr, r) => {
     cell(tr, r.ts.slice(11, 23));
@@ -272,7 +273,8 @@ async function loadConfig() {
   fill($("#t-up-list tbody"), c.upstreams.filter((u) => !ups || ups.has(u.name)), (tr, u) => {
     cell(tr, u.name);
     const how = { least_connections: "least connections", hash: "sticky on " + (u.hash_on || "client_ip") }[u.balance] || "round robin";
-    cell(tr, u.targets.map((t, i) => u.weights && u.weights.length ? t + " ×" + u.weights[i] : t).join(", ") + " · " + how);
+    const cb = u.circuit_breaker ? " · breaker after " + u.circuit_breaker.failures + " failures" : "";
+    cell(tr, u.targets.map((t, i) => u.weights && u.weights.length ? t + " ×" + u.weights[i] : t).join(", ") + " · " + how + cb);
     cell(tr, u.tls ? "on (" + u.sni + ")" : "off");
     cell(tr, u.health_check_interval_secs
       ? (u.health_check_path ? "HTTP " + u.health_check_path : "TCP") + " every " + u.health_check_interval_secs + "s"
@@ -366,6 +368,8 @@ function editUpstream(u) {
   el(f, "weights").value = (u.weights || []).join(", ");
   el(f, "balance").value = u.balance || "round_robin";
   el(f, "hash_on").value = u.hash_on || "";
+  el(f, "cb_failures").value = u.circuit_breaker ? u.circuit_breaker.failures : "";
+  el(f, "cb_open_secs").value = u.circuit_breaker ? u.circuit_breaker.open_secs : "";
   el(f, "sni").value = u.sni;
   el(f, "tls").checked = u.tls;
   for (const k of UP_NUMBERS) el(f, k).value = u[k];
@@ -385,6 +389,8 @@ $("#up-form").addEventListener("submit", async (e) => {
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
   for (const k of ["health_check_path", "health_check_host", "sign_secret_file", "sign_body", "weights", "balance", "hash_on"]) delete orig[k];
+  const origBreaker = orig.circuit_breaker;
+  delete orig.circuit_breaker;
   const up = {
     ...orig,
     name,
@@ -403,6 +409,11 @@ $("#up-form").addEventListener("submit", async (e) => {
   if (weights.length) up.weights = weights;
   if (el(f, "balance").value !== "round_robin") up.balance = el(f, "balance").value;
   if (up.balance === "hash" && el(f, "hash_on").value.trim()) up.hash_on = el(f, "hash_on").value.trim();
+  if (el(f, "cb_failures").value !== "") {
+    // Settings the form has no field for, such as failure_statuses, stay.
+    up.circuit_breaker = { ...(origBreaker || {}), failures: Number(el(f, "cb_failures").value) };
+    if (el(f, "cb_open_secs").value !== "") up.circuit_breaker.open_secs = Number(el(f, "cb_open_secs").value);
+  }
   try {
     await api("PUT", "upstreams/" + encodeURIComponent(up.name), up);
     toast("Saved upstream " + up.name + ".");
