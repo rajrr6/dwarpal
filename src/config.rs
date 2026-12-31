@@ -1231,6 +1231,120 @@ pub struct AdminConfig {
     /// address need not be loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ListenerTls>,
+    /// People who may use the dashboard and admin API, each with a role on
+    /// all projects or per project. The admin token above always acts as
+    /// an Owner, so there is a way in when sign-in is down.
+    #[serde(default, rename = "user", skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<AdminUserConfig>,
+    /// Sign-in through an OpenID Connect provider such as Google, Microsoft
+    /// Entra ID, Okta, Keycloak or Auth0. Off when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sso: Option<SsoConfig>,
+    /// How long a dashboard sign-in lasts, in hours.
+    #[serde(
+        default = "default_session_hours",
+        skip_serializing_if = "is_default_session_hours"
+    )]
+    pub session_hours: u64,
+}
+
+fn default_session_hours() -> u64 {
+    8
+}
+
+fn is_default_session_hours(h: &u64) -> bool {
+    *h == default_session_hours()
+}
+
+/// What a person may do in the dashboard and admin API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminRole {
+    /// Everything, including users, sign-in and gateway-wide settings.
+    /// Only on all projects.
+    Owner,
+    /// Everything in their projects: routes, upstreams, alerts, policies,
+    /// API keys, invites and who has access.
+    Admin,
+    /// Policies, attack detection and blocked addresses; no routes or
+    /// upstreams.
+    Security,
+    /// Routes, upstreams and alerts; not policies, keys or users.
+    Editor,
+    /// Read only, plus the history of who changed what.
+    Auditor,
+    /// Read only.
+    Viewer,
+}
+
+impl AdminRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdminRole::Owner => "owner",
+            AdminRole::Admin => "admin",
+            AdminRole::Security => "security",
+            AdminRole::Editor => "editor",
+            AdminRole::Auditor => "auditor",
+            AdminRole::Viewer => "viewer",
+        }
+    }
+}
+
+/// One person with access to the dashboard.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminUserConfig {
+    /// The email address their sign-in provider vouches for. It names the
+    /// user in the API and the audit history.
+    pub email: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Role on every project, and on routes that belong to none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AdminRole>,
+    /// Roles on single projects, by project name. Where both are set, the
+    /// user gets what either role allows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, AdminRole>,
+    /// Hex SHA-256 of a personal API token, for scripts acting as this
+    /// user. Make one with `dwarpal new-key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_sha256: Option<String>,
+}
+
+/// An OpenID Connect provider for dashboard sign-in. The provider proves
+/// who someone is; their role comes from `[[admin.user]]`, so a person who
+/// is not listed there cannot get in.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SsoConfig {
+    /// Shown on the sign-in button, such as "Google".
+    #[serde(default = "default_sso_label")]
+    pub label: String,
+    /// The provider's issuer URL, such as `https://accounts.google.com`.
+    /// Its `/.well-known/openid-configuration` is read for the endpoints.
+    pub issuer: String,
+    pub client_id: String,
+    /// File holding the client secret.
+    pub client_secret_file: String,
+    /// The dashboard's callback as the browser reaches it, ending in
+    /// `/auth/callback`, such as `https://admin.example.com/auth/callback`.
+    /// Register the same URL with the provider.
+    pub redirect_url: String,
+    /// When set, only email addresses in these domains may sign in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+    /// Accept an ID token that does not say the email is verified. Off:
+    /// some providers let people set their own email, so without the
+    /// claim anyone signed in there could claim an Owner's address. Turn
+    /// on only for a provider whose emails you trust, with
+    /// `allowed_domains` set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trust_unverified_email: bool,
+}
+
+fn default_sso_label() -> String {
+    "single sign-on".to_string()
 }
 
 /// The developer portal: a page where API users see the routes they may
@@ -1410,6 +1524,96 @@ pub struct ListenerTls {
     /// certificate) instead of files of its own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub server_certificate: bool,
+}
+
+/// Most dashboard users accepted, against a config that is slow to check.
+pub const MAX_ADMIN_USERS: usize = 1000;
+
+fn validate_admin_users(a: &AdminConfig, projects: &[ProjectConfig]) -> Result<(), ConfigError> {
+    if a.users.len() > MAX_ADMIN_USERS {
+        return err(format!("at most {MAX_ADMIN_USERS} [[admin.user]] entries"));
+    }
+    let mut emails = HashSet::new();
+    let mut tokens = HashSet::new();
+    tokens.insert(a.token_sha256.to_ascii_lowercase());
+    for u in &a.users {
+        if !valid_email(&u.email) {
+            return err(format!("admin.user '{}' is not an email address", u.email));
+        }
+        if !emails.insert(u.email.to_ascii_lowercase()) {
+            return err(format!("admin.user '{}' is listed twice", u.email));
+        }
+        if u.name.len() > 100 || u.name.chars().any(char::is_control) {
+            return err(format!("admin.user '{}' has a bad name", u.email));
+        }
+        if u.role.is_none() && u.projects.is_empty() {
+            return err(format!(
+                "admin.user '{}' needs a role or at least one project role",
+                u.email
+            ));
+        }
+        for (p, role) in &u.projects {
+            if !projects.iter().any(|x| &x.name == p) {
+                return err(format!(
+                    "admin.user '{}' has a role on project '{p}', which does not exist",
+                    u.email
+                ));
+            }
+            if *role == AdminRole::Owner {
+                return err(format!(
+                    "admin.user '{}': owner is a role on all projects, not on one",
+                    u.email
+                ));
+            }
+        }
+        if let Some(t) = &u.token_sha256 {
+            if !is_sha256_hex(t) {
+                return err(format!(
+                    "admin.user '{}': token_sha256 must be 64 hex characters",
+                    u.email
+                ));
+            }
+            if !tokens.insert(t.to_ascii_lowercase()) {
+                return err(format!(
+                    "admin.user '{}': token_sha256 is already in use",
+                    u.email
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An `https://` URL, or `http://` to a loopback host for local testing.
+fn secure_url(url: &str) -> bool {
+    match crate::http_client::Url::parse(url) {
+        Ok(u) => u.tls || u.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn validate_sso(s: &SsoConfig) -> Result<(), ConfigError> {
+    if !secure_url(&s.issuer) {
+        return err("admin.sso.issuer must be an https:// URL");
+    }
+    if !secure_url(&s.redirect_url) || !s.redirect_url.ends_with("/auth/callback") {
+        return err("admin.sso.redirect_url must be an https:// URL ending in /auth/callback");
+    }
+    if s.client_id.is_empty() || s.client_id.len() > 512 {
+        return err("admin.sso.client_id is missing");
+    }
+    if s.client_secret_file.is_empty() {
+        return err("admin.sso.client_secret_file is missing");
+    }
+    if s.label.is_empty() || s.label.len() > 40 {
+        return err("admin.sso.label must be 1 to 40 characters");
+    }
+    for d in &s.allowed_domains {
+        if d.is_empty() || d.contains('@') || !d.contains('.') {
+            return err(format!("admin.sso.allowed_domains: '{d}' is not a domain"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_listener_tls(
@@ -1706,6 +1910,13 @@ impl Config {
             }
             if !is_sha256_hex(&a.token_sha256) {
                 return err("admin.token_sha256 must be 64 hex characters");
+            }
+            validate_admin_users(a, &self.projects)?;
+            if let Some(sso) = &a.sso {
+                validate_sso(sso)?;
+            }
+            if a.session_hours == 0 || a.session_hours > 24 * 30 {
+                return err("admin.session_hours must be from 1 to 720");
             }
         }
         if let Some(t) = &self.tracing {

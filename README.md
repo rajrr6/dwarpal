@@ -170,11 +170,80 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Observability | live charts of failed requests by cause (click a bar or a cause to list its requests), error rate, requests per second and latency (p50, p95, p99), for all routes or one, over the last 1, 5 or 15 minutes; failing endpoints grouped by path with ids folded, and a searchable list of failed requests with their request ids |
 | Alerts | email settings with a test button, add, edit and delete alert rules, each rule's value and state now, and the last 100 alerts with how their email went |
 | Settings | version, config file path, reload from file, metrics, tracing, the rate-limit store and every certificate with its names and dates |
+| Users | who may use the dashboard, with a role on all projects or per project; add, change and remove people |
+| History | who changed what, including sign-ins and refused changes, filterable by person |
+
+### Users, roles and sign-in
+
+List the people who may use the dashboard and admin API under `[admin]`.
+Each gets a role on all projects (`role`), roles on single projects
+(`projects`), or both; a project role adds to the role on all projects.
+
+| Role | Can |
+|---|---|
+| `owner` | everything, including users, sign-in and gateway-wide settings (reload, create or delete projects). Only on all projects |
+| `admin` | everything in their projects: routes, upstreams, alerts, policies, API keys, invites and who has access |
+| `security` | policies, attack detection and blocked addresses, and the history; not routes or upstreams |
+| `editor` | routes, upstreams and alerts; not policies, keys or users |
+| `auditor` | sees what a viewer sees plus the history of who changed what; changes nothing |
+| `viewer` | sees dashboards, errors and alerts; changes nothing |
+
+```toml
+[[admin.user]]
+email = "olga@example.com"
+role = "owner"
+
+[[admin.user]]
+email = "priya@example.com"
+role = "viewer"
+projects = { payments = "admin" }   # Admin on payments, Viewer elsewhere
+
+[[admin.user]]
+email = "ci@example.com"
+projects = { payments = "editor" }
+token_sha256 = "..."   # a personal token for scripts, from `dwarpal new-key`
+```
+
+Routes in no project, attack detection, blocked addresses, the global policy
+and templates are gateway-wide: only a role on all projects reaches them.
+Someone with roles on single projects sees only those projects' routes,
+upstreams, keys, traffic, errors and history. A project Admin can give and
+take away roles on their own projects, never a role on all projects; only an
+Owner can make Owners, and the last Owner can't be removed. The admin token
+always acts as an Owner, so there is a way in when sign-in is down.
+
+To sign in with Google (or Microsoft Entra ID, Okta, Auth0, Keycloak or any
+other OpenID Connect provider), add `[admin.sso]`:
+
+```toml
+[admin.sso]
+label = "Google"
+issuer = "https://accounts.google.com"
+client_id = "1234-abc.apps.googleusercontent.com"
+client_secret_file = "/etc/dwarpal/google-client-secret"
+redirect_url = "https://admin.example.com/auth/callback"
+allowed_domains = ["example.com"]   # optional
+```
+
+The ID token must say the email is verified (`email_verified`). Some
+providers, such as Microsoft Entra ID, leave that claim out and let people
+set their own email; for those, set `allowed_domains` and
+`trust_unverified_email = true` only if you trust every account there.
+
+For Google: in Google Cloud console, APIs & Services, Credentials, create an
+OAuth client ID of type "Web application", add the `redirect_url` above as an
+authorized redirect URI, and put the client secret in the file. The dashboard
+then shows "Sign in with Google". Sign-in uses the authorization code flow
+with PKCE; the ID token's signature, issuer, audience, expiry and nonce are
+checked, and only an email listed in `[[admin.user]]` gets a session (8 hours
+by default, `session_hours` to change). The provider proves who someone is;
+their role always comes from the config, and a change to it applies at once.
 
 Security notes:
 
-- Every `/api` call needs `Authorization: Bearer <admin token>`. The token is
-  stored only as a SHA-256 hash. After 10 failed logins from one IP, further
+- Every `/api` call needs `Authorization: Bearer <token>`: the admin token,
+  a user's personal token or a sign-in session. Tokens are stored only as
+  SHA-256 hashes, and each call is checked against the caller's role. After 10 failed logins from one IP, further
   attempts wait (one every 6 seconds).
 - The dashboard is plain JavaScript with no third-party code, served with a
   strict Content-Security-Policy, and never renders data as HTML.
@@ -224,6 +293,13 @@ Security notes:
 | `PUT /api/alerts/rules/{name}` / `DELETE` | create or replace / remove an alert rule, with the fields of `[[alerts.rule]]` |
 | `POST /api/alerts/test` | send a test email and wait for the SMTP server's answer |
 | `POST /api/reload` | re-read the config file |
+| `GET /api/me` | who you are, your roles and what you may do, overall and per project |
+| `GET /api/users` / `PUT /api/users/{email}` / `DELETE` | list / add or change (`{"name"?, "role"?, "projects"?}`) / remove dashboard users |
+| `GET /api/audit` | who changed what, newest first (Auditor, Security, Admin and Owner) |
+| `POST /api/logout` | end a sign-in session |
+
+A call the caller's role doesn't allow gets `403` with the permission it
+needs, and is written to the history.
 
 ```sh
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9901/api/stats
@@ -575,6 +651,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
+| `[[admin.user]]` | `email`, `name`, `role`, `projects`, `token_sha256` | people who may use the dashboard, with a role on all projects and/or per project (see Users, roles and sign-in) |
+| `[admin.sso]` | `label`, `issuer`, `client_id`, `client_secret_file`, `redirect_url`, `allowed_domains`, `trust_unverified_email` | sign-in through an OpenID Connect provider such as Google |
 | `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |
 | | `server_certificate` | `true` to use `[server.tls]`'s certificate (files or ACME) instead |
 | `[llm]` | `max_body_bytes` | LLM limits (optional): the largest request body read on an LLM route (default 1 MiB) |
