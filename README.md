@@ -361,8 +361,8 @@ loads: they move to the global policy, and detection stays on.
 - One email covers every new attack since the last: kind, client, routes, an
   example request, what the upstream answered and what to do. A request
   carrying an attack that the upstream answered with 2xx is flagged.
-- Detection only watches: requests are handled as they would be without it.
-  Each new client and attack is also a JSON line on stdout
+- Without `block`, detection only watches: requests are handled as they
+  would be without it. Each new client and attack is also a JSON line on stdout
   (`"kind":"attack"`) and, with `[metrics]`, counted in
   `dwarpal_attack_requests_total`.
 - The dashboard's Security tab lists the attacks of the last day and turns
@@ -372,6 +372,32 @@ loads: they move to the global policy, and detection stays on.
   passes. Clients are told apart by the address that connects to the
   gateway, or the one read past `server.trusted_proxies`: list your load
   balancers there, or every client counts as the balancer.
+
+### Blocking attackers
+
+A policy can also block the client that made an attack, for a while:
+
+```toml
+[policy.attacks]
+enabled = true
+block = "high"                    # off (default), high, medium, all, or ["sql_injection", "brute_force"]
+block_minutes = 60
+```
+
+- A blocked client gets `403` with `{"error":"blocked"}` and `retry-after`
+  on every route, on both engines, until the block runs out. The health
+  check and ACME challenges still answer.
+- A project's policy decides whether attacks on its routes block; the block
+  itself covers the client everywhere. Brute force, scanning and flood are
+  counted per client and project, against that project's thresholds.
+- Loopback, `server.trusted_proxies` and `ignore_ips` are never blocked, so
+  a load balancer is never cut off. An IPv6 client is blocked by its /64.
+- The Security tab lists blocked addresses, how many requests each had
+  refused, and lifts a block or adds one by hand (`POST /api/attacks/blocks`
+  with `{"ip", "minutes", "reason"}`, `DELETE /api/attacks/blocks/{ip}`).
+  Each block is a `"kind":"attack_block"` line on stdout, the email says so,
+  and `dwarpal_attack_blocked_clients` counts them.
+- Blocks are kept in memory by each instance and end on restart.
 
 ## Developer portal
 

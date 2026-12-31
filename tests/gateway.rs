@@ -3601,3 +3601,109 @@ email_every_secs = 10
     let v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
     assert!(v.contains("\"enabled\":false"), "{v}");
 }
+
+#[test]
+fn attackers_are_blocked_core() {
+    attackers_are_blocked("core");
+}
+
+#[test]
+fn attackers_are_blocked_pingora() {
+    attackers_are_blocked("pingora");
+}
+
+fn attackers_are_blocked(engine: &str) {
+    let gw = start_gateway_full(
+        engine,
+        start_echo_backend(),
+        free_port(),
+        r#"trusted_proxies = ["127.0.0.1"]"#,
+        "[policy.attacks]\nenabled = true\nblock = \"high\"\nblock_minutes = 5\n",
+    );
+    let from = |ip: &'static str| [("x-forwarded-for", ip)];
+    // Medium severity is reported, not blocked.
+    assert_eq!(
+        request(gw.port, "GET", "/.env", &from("198.51.100.7"))
+            .unwrap()
+            .status,
+        404
+    );
+    assert_eq!(
+        request(gw.port, "GET", "/public/x", &from("198.51.100.7"))
+            .unwrap()
+            .status,
+        200
+    );
+    // SQL injection is high: that client is refused from then on.
+    let sqli = "/public/items?id=1%27%20OR%20%271%27%3D%271";
+    assert_eq!(
+        request(gw.port, "GET", sqli, &from("198.51.100.8"))
+            .unwrap()
+            .status,
+        200
+    );
+    let r = request(gw.port, "GET", "/public/x", &from("198.51.100.8")).unwrap();
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.body.contains("\"error\":\"blocked\""), "{}", r.body);
+    assert_eq!(
+        r.header("retry-after")
+            .map(|s| s.parse::<u64>().unwrap() > 290),
+        Some(true)
+    );
+    // Others, the proxy itself and health checks are not.
+    assert_eq!(
+        request(gw.port, "GET", "/public/x", &from("198.51.100.9"))
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(
+        request(gw.port, "GET", "/public/x", &[]).unwrap().status,
+        200
+    );
+    assert_eq!(
+        request(gw.port, "GET", "/__dwarpal/health", &from("198.51.100.8"))
+            .unwrap()
+            .status,
+        200
+    );
+
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    let v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
+    assert!(
+        v.contains("\"client_ip\":\"198.51.100.8\",\"reason\""),
+        "{v}"
+    );
+    assert!(v.contains("\"refused\":1"), "{v}");
+    let metrics = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+    assert!(
+        metrics.contains("dwarpal_attack_blocked_clients 1"),
+        "{metrics}"
+    );
+
+    // Lifted from the dashboard, and set by hand.
+    let r = request(gw.admin, "DELETE", "/api/attacks/blocks/198.51.100.8", &h).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        request(gw.port, "GET", "/public/x", &from("198.51.100.8"))
+            .unwrap()
+            .status,
+        200
+    );
+    let r = request_with_body(
+        gw.admin,
+        "POST",
+        "/api/attacks/blocks",
+        &h,
+        r#"{"ip":"198.51.100.20","minutes":1}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        request(gw.port, "GET", "/public/x", &from("198.51.100.20"))
+            .unwrap()
+            .status,
+        403
+    );
+}

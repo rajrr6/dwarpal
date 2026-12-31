@@ -621,6 +621,60 @@ impl AdminApp {
                 })
                 .await
             }
+            ("POST", ["attacks", "blocks"]) => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct NewBlock {
+                    ip: String,
+                    #[serde(default = "an_hour")]
+                    minutes: u64,
+                    #[serde(default)]
+                    reason: String,
+                }
+                fn an_hour() -> u64 {
+                    60
+                }
+                let b: NewBlock = match parse(&req.body) {
+                    Ok(b) => b,
+                    Err(e) => return e,
+                };
+                let Ok(addr) = b.ip.trim().parse::<std::net::IpAddr>() else {
+                    return error_response(400, "invalid_ip", "ip must be an IPv4 or IPv6 address");
+                };
+                if !(1..=30 * 24 * 60).contains(&b.minutes) {
+                    return error_response(400, "invalid_minutes", "minutes must be 1 to 43200");
+                }
+                let reason = if b.reason.trim().is_empty() {
+                    "blocked from the dashboard".to_string()
+                } else {
+                    b.reason
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(200)
+                        .collect()
+                };
+                let until =
+                    self.shared
+                        .attacks
+                        .block(addr, access_log::now_ms(), b.minutes, None, reason);
+                audit(ip, "block_ip", &addr.to_string(), true, "");
+                json_response(
+                    200,
+                    json!({ "ip": addr, "until": access_log::format_unix_millis(until as i64) }),
+                )
+            }
+            ("DELETE", ["attacks", "blocks", addr]) => {
+                let Ok(addr) = addr.parse::<std::net::IpAddr>() else {
+                    return error_response(400, "invalid_ip", "not an IPv4 or IPv6 address");
+                };
+                let ok = self.shared.attacks.unblock(addr);
+                audit(ip, "unblock_ip", &addr.to_string(), ok, "");
+                if ok {
+                    json_response(200, json!({ "ip": addr, "unblocked": true }))
+                } else {
+                    error_response(404, "not_blocked", "this address is not blocked")
+                }
+            }
             ("DELETE", ["attacks"]) => {
                 self.change(ip, "delete_attack_detection", "attacks", move |c| {
                     c.policy

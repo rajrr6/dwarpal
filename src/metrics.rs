@@ -251,6 +251,17 @@ impl ServeHttp for MetricsApp {
                 render_alerts(&mut text, &self.shared.alerts.firing());
                 if rt.attacks_anywhere() {
                     render_attacks(&mut text, &self.shared.attacks.totals());
+                    header(
+                        &mut text,
+                        "dwarpal_attack_blocked_clients",
+                        "gauge",
+                        "Client addresses blocked after an attack, now.",
+                    );
+                    let _ = writeln!(
+                        text,
+                        "dwarpal_attack_blocked_clients {}",
+                        self.shared.attacks.blocked_now()
+                    );
                 }
                 (200, CONTENT_TYPE, text.into_bytes())
             } else {
