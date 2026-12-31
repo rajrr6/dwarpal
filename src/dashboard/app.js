@@ -245,6 +245,8 @@ async function loadConfig() {
     cell(tr, r.upstream);
     cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : ""));
     cell(tr, limitText(r.rate_limit));
+    const shaped = window.dwarpalShaping ? window.dwarpalShaping.summary(r) : "";
+    cell(tr, shaped || "–", shaped ? "" : "muted");
     const td = cell(tr, "");
     button(td, "Edit", "secondary", () => editRoute(r));
     button(td, "Delete", "danger", () => remove("routes", r.name));
@@ -316,6 +318,7 @@ function editRoute(r) {
   el(f, "jwt_issuers").value = (r.jwt_issuers || []).join(", ");
   el(f, "allow_ips").value = (r.allow_ips || []).join(", ");
   el(f, "deny_ips").value = (r.deny_ips || []).join(", ");
+  if (window.dwarpalShaping) window.dwarpalShaping.fill(r);
   // Settings the form has no field for are kept when the same route is
   // saved again.
   f._orig = r;
@@ -345,6 +348,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   }
   const l = limitFrom(f);
   if (l) route.rate_limit = l;
+  if (window.dwarpalShaping) window.dwarpalShaping.read(route);
   try {
     await api("PUT", "routes/" + encodeURIComponent(route.name), route);
     toast("Saved route " + route.name + ". It is live now.");
