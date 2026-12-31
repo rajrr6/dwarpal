@@ -167,6 +167,48 @@ impl Drop for InFlight {
     }
 }
 
+/// Looks up an upstream's targets: each address once, with its weight, in
+/// the order given. Name lookups block, so call this off the async threads.
+pub fn resolve(u: &UpstreamConfig) -> std::io::Result<Vec<(SocketAddr, u32)>> {
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::new();
+    for (i, t) in u.targets.iter().enumerate() {
+        let weight = u.weights.get(i).copied().map_or(1, u32::from).max(1);
+        let addrs = t.to_socket_addrs().map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("cannot resolve upstream '{}' target '{t}': {e}", u.name),
+            )
+        })?;
+        for addr in addrs {
+            // A name that resolves to an address already listed adds
+            // nothing: the first weight given for it stands.
+            if seen.insert(addr) {
+                targets.push((addr, weight));
+            }
+        }
+    }
+    if targets.len() > usize::from(u16::MAX) {
+        return Err(std::io::Error::other(format!(
+            "upstream '{}' resolves to too many targets",
+            u.name
+        )));
+    }
+    Ok(targets)
+}
+
+/// Whether any of an upstream's targets is a host name rather than an IP
+/// address, so that looking it up again could give another answer.
+pub fn has_names(u: &UpstreamConfig) -> bool {
+    u.targets.iter().any(|t| {
+        let host = t.rsplit_once(':').map_or(t.as_str(), |(h, _)| h);
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_err()
+    })
+}
+
 /// An upstream's targets and how one is picked.
 pub struct Balancer {
     lb: LoadBalancer<RoundRobin>,
@@ -188,30 +230,7 @@ impl Balancer {
     /// health check given. Name lookups block, so call this off the async
     /// threads.
     pub fn new(u: &UpstreamConfig, check: Option<HealthCheck>) -> std::io::Result<Balancer> {
-        let mut seen = BTreeSet::new();
-        let mut targets = Vec::new();
-        for (i, t) in u.targets.iter().enumerate() {
-            let weight = u.weights.get(i).copied().map_or(1, u32::from).max(1);
-            let addrs = t.to_socket_addrs().map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!("cannot resolve upstream '{}' target '{t}': {e}", u.name),
-                )
-            })?;
-            for addr in addrs {
-                // A name that resolves to an address already listed adds
-                // nothing: the first weight given for it stands.
-                if seen.insert(addr) {
-                    targets.push((addr, weight));
-                }
-            }
-        }
-        if targets.len() > usize::from(u16::MAX) {
-            return Err(std::io::Error::other(format!(
-                "upstream '{}' resolves to too many targets",
-                u.name
-            )));
-        }
+        let targets = resolve(u)?;
         let backends: BTreeSet<Backend> = targets
             .iter()
             .map(|&(addr, weight)| Backend {
@@ -263,6 +282,11 @@ impl Balancer {
             breaker: u.circuit_breaker.clone(),
             name: u.name.clone(),
         })
+    }
+
+    /// The resolved targets and their weights, in order.
+    pub fn addrs(&self) -> Vec<(SocketAddr, u32)> {
+        self.targets.iter().map(|t| (t.addr, t.weight)).collect()
     }
 
     /// The Pingora balancer: the targets and their health checks.
@@ -736,6 +760,19 @@ mod tests {
             percent: 25,
         };
         assert_eq!((0..400).filter(|_| to_mirror(&m)).count(), 100);
+    }
+
+    #[test]
+    fn names_are_told_from_addresses() {
+        let with = |t: &str| {
+            let mut u = upstream("");
+            u.targets = vec![t.to_string()];
+            has_names(&u)
+        };
+        assert!(!with("127.0.0.1:80"));
+        assert!(!with("[::1]:80"));
+        assert!(with("api.internal:80"));
+        assert!(with("localhost:80"));
     }
 
     #[test]

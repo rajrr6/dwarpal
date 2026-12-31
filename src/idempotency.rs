@@ -21,8 +21,11 @@
 //!
 //! A first request that never reached the upstream (no target, a refused
 //! connection) frees its key, so a retry goes through. Keys live in this
-//! gateway's memory; a fleet should send a consumer's requests to one
-//! gateway, or share keys another way, for now.
+//! gateway's memory, and with `[cluster]` also in the site's store, so a
+//! retry that lands on another gateway of the site is answered the same
+//! way: a new key is claimed there with `SET NX`, and its answer written
+//! there once known. When the store can't be reached the gateway goes on
+//! with its own keys alone, and says so at most once a minute.
 
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -88,11 +91,127 @@ struct Inner {
 }
 
 /// Every route's keys.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Store {
     inner: Mutex<Inner>,
     max_keys: usize,
     max_bytes: usize,
+    /// The site's store, shared with the other gateways, when set.
+    fleet: std::sync::OnceLock<Fleet>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("keys", &self.len())
+            .field("shared", &self.fleet.get().is_some())
+            .finish()
+    }
+}
+
+/// Connections to the site's store, used in turn.
+struct Fleet {
+    stores: Vec<Arc<crate::cluster::Store>>,
+    next: std::sync::atomic::AtomicUsize,
+    /// When the store was last said to be down, in seconds since start.
+    warned: std::sync::atomic::AtomicU64,
+    /// Until when, in seconds since start, the store is not asked after a
+    /// failure, so requests don't each wait for it to time out.
+    skip_until: std::sync::atomic::AtomicU64,
+}
+
+/// Seconds since the first call, plus 60, so 0 is always in the past.
+fn secs() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs() + 60
+}
+
+impl Fleet {
+    fn pick(&self) -> Arc<crate::cluster::Store> {
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Arc::clone(&self.stores[i % self.stores.len()])
+    }
+
+    fn usable(&self) -> bool {
+        self.skip_until.load(std::sync::atomic::Ordering::Relaxed) <= secs()
+    }
+
+    fn warn(&self, e: &std::io::Error) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = secs();
+        self.skip_until.store(now + 5, Relaxed);
+        let last = self.warned.load(Relaxed);
+        if now >= last + 60
+            && self
+                .warned
+                .compare_exchange(last, now, Relaxed, Relaxed)
+                .is_ok()
+        {
+            log::warn!(
+                "idempotency keys: the site's store can't be reached ({e}); this gateway checks only its own keys until it can"
+            );
+        }
+    }
+}
+
+/// A key as the site's store keeps it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Shared {
+    fp: String,
+    /// "in_progress", "unknown" or "done".
+    state: String,
+    #[serde(default)]
+    status: u16,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    /// Base64.
+    #[serde(default)]
+    body: String,
+}
+
+/// Where a ticket's outcome goes in the site's store.
+#[derive(Clone)]
+struct Slot {
+    store: Arc<crate::cluster::Store>,
+    key: String,
+    fp: String,
+    ttl_ms: u64,
+}
+
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Slot").field("key", &self.key).finish()
+    }
+}
+
+impl Slot {
+    fn write(self, state: &str, answer: Option<&Stored>) {
+        use base64::Engine;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let value = Shared {
+            fp: self.fp.clone(),
+            state: state.to_string(),
+            status: answer.map_or(0, |a| a.status),
+            headers: answer.map(|a| a.headers.clone()).unwrap_or_default(),
+            body: answer.map_or(String::new(), |a| {
+                base64::engine::general_purpose::STANDARD.encode(&a.body)
+            }),
+        };
+        let delete = state == "free";
+        handle.spawn(async move {
+            let r = if delete {
+                self.store.del(&self.key).await
+            } else {
+                let json = serde_json::to_vec(&value).unwrap_or_default();
+                self.store.replace(&self.key, &json, self.ttl_ms).await
+            };
+            if let Err(e) = r {
+                log::warn!("idempotency keys: cannot record an outcome in the site's store: {e}");
+            }
+        });
+    }
 }
 
 /// What to do with a request that carries a key.
@@ -136,6 +255,97 @@ impl Store {
             inner: Mutex::default(),
             max_keys,
             max_bytes,
+            fleet: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Shares keys with the other gateways of the site through these
+    /// connections to its store. Only the first call counts.
+    pub(crate) fn share_through(&self, stores: Vec<crate::cluster::Store>) {
+        if stores.is_empty() {
+            return;
+        }
+        let _ = self.fleet.set(Fleet {
+            stores: stores.into_iter().map(Arc::new).collect(),
+            next: Default::default(),
+            warned: Default::default(),
+            skip_until: Default::default(),
+        });
+    }
+
+    /// Like [`Store::begin`], and with keys shared through the site's
+    /// store, the other gateways' keys count too.
+    pub async fn begin_fleet(
+        self: &Arc<Self>,
+        scope: &str,
+        key: &str,
+        fingerprint: [u8; 32],
+        ttl: Duration,
+    ) -> Begin {
+        use base64::Engine;
+        let local = self.begin(scope, key, fingerprint, ttl);
+        let Begin::Go(mut ticket) = local else {
+            return local;
+        };
+        let Some(fleet) = self.fleet.get().filter(|f| f.usable()) else {
+            return Begin::Go(ticket);
+        };
+        let store = fleet.pick();
+        let id = hex::encode(Sha256::digest(format!("{scope}\u{0}{key}").as_bytes()));
+        let fp = hex::encode(fingerprint);
+        let ttl_ms = ttl.as_millis() as u64;
+        let claim = Shared {
+            fp: fp.clone(),
+            state: "in_progress".into(),
+            status: 0,
+            headers: Vec::new(),
+            body: String::new(),
+        };
+        let claim = serde_json::to_vec(&claim).unwrap_or_default();
+        let seen = match store.set_new(&id, &claim, ttl_ms).await {
+            Ok(true) => {
+                ticket.slot = Some(Slot {
+                    store,
+                    key: id,
+                    fp,
+                    ttl_ms,
+                });
+                return Begin::Go(ticket);
+            }
+            Ok(false) => store.get(&id).await,
+            Err(e) => {
+                fleet.warn(&e);
+                return Begin::Go(ticket);
+            }
+        };
+        // Another gateway has the key: answer as it would.
+        ticket.forget();
+        let seen = match seen {
+            Ok(Some(v)) => v,
+            // Gone between the two calls: it just expired or was freed.
+            Ok(None) => return Begin::InProgress,
+            Err(e) => {
+                fleet.warn(&e);
+                return Begin::InProgress;
+            }
+        };
+        let Ok(seen) = serde_json::from_slice::<Shared>(&seen) else {
+            return Begin::Unknown;
+        };
+        if seen.fp != fp {
+            return Begin::Mismatch;
+        }
+        match seen.state.as_str() {
+            "in_progress" => Begin::InProgress,
+            "done" => match base64::engine::general_purpose::STANDARD.decode(&seen.body) {
+                Ok(body) => Begin::Replay(Arc::new(Stored {
+                    status: seen.status,
+                    headers: seen.headers,
+                    body,
+                })),
+                Err(_) => Begin::Unknown,
+            },
+            _ => Begin::Unknown,
         }
     }
 
@@ -188,6 +398,7 @@ impl Store {
             store: Arc::clone(self),
             id,
             done: false,
+            slot: None,
         })
     }
 
@@ -292,18 +503,34 @@ pub struct Ticket {
     store: Arc<Store>,
     id: String,
     done: bool,
+    /// The key's place in the site's store, when this gateway claimed it
+    /// there.
+    slot: Option<Slot>,
 }
 
 impl Ticket {
     /// Keeps the upstream's answer for replays.
     pub fn finish(mut self, answer: Stored) {
         self.done = true;
+        if let Some(s) = self.slot.take() {
+            s.write("done", Some(&answer));
+        }
         self.store
             .set(&self.id, Some(State::Done(Arc::new(answer))));
     }
 
     /// The request never reached the upstream: the key is free again.
     pub fn release(mut self) {
+        self.done = true;
+        if let Some(s) = self.slot.take() {
+            s.write("free", None);
+        }
+        self.store.set(&self.id, None);
+    }
+
+    /// Drops this gateway's own hold on the key, leaving the site's store
+    /// as it is: another gateway owns it.
+    fn forget(mut self) {
         self.done = true;
         self.store.set(&self.id, None);
     }
@@ -312,6 +539,9 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         if !self.done {
+            if let Some(s) = self.slot.take() {
+                s.write("unknown", None);
+            }
             self.store.set(&self.id, Some(State::Unknown));
         }
     }

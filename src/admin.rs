@@ -41,6 +41,7 @@ const SECURITY_JS: &str = include_str!("dashboard/security.js");
 const SHAPING_JS: &str = include_str!("dashboard/shaping.js");
 const POLICIES_JS: &str = include_str!("dashboard/policies.js");
 const ACCESS_JS: &str = include_str!("dashboard/access.js");
+const GATEWAYS_JS: &str = include_str!("dashboard/gateways.js");
 
 /// Largest request body the admin API reads.
 const MAX_BODY: usize = 1024 * 1024;
@@ -134,6 +135,7 @@ fn apply_error(e: ApplyError) -> AdminResponse {
         ApplyError::NeedsRestart(m) => error_response(409, "needs_restart", m),
         ApplyError::Io(m) => error_response(500, "io_error", m),
         ApplyError::FileChanged(m) => error_response(409, "config_file_changed", m),
+        ApplyError::Cluster(status, code, m) => error_response(status, code, m),
     }
 }
 
@@ -461,6 +463,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         ("GET", "/security.js") => ("text/javascript; charset=utf-8", SECURITY_JS),
         ("GET", "/shaping.js") => ("text/javascript; charset=utf-8", SHAPING_JS),
         ("GET", "/policies.js") => ("text/javascript; charset=utf-8", POLICIES_JS),
+        ("GET", "/gateways.js") => ("text/javascript; charset=utf-8", GATEWAYS_JS),
         ("GET", "/access.js") => ("text/javascript; charset=utf-8", ACCESS_JS),
         ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),
         _ => return None,
@@ -667,6 +670,57 @@ impl AdminApp {
                 }),
             ),
             ("GET", ["config"]) => json_response(200, public_config(&rt.cfg)),
+            ("GET", ["cluster"]) => match self.shared.cluster() {
+                Some(c) => {
+                    let mut v = json!(c.view());
+                    v["enabled"] = json!(true);
+                    v["sync_secs"] = json!(c.cfg.sync_secs);
+                    json_response(200, v)
+                }
+                None => json_response(
+                    200,
+                    json!({ "enabled": false, "listen": rt.cfg.server.listen }),
+                ),
+            },
+            ("POST", ["cluster", "promote"]) => {
+                let Some(c) = self.shared.cluster().cloned() else {
+                    return error_response(
+                        409,
+                        "no_cluster",
+                        "this gateway has no [cluster] section",
+                    );
+                };
+                #[derive(Deserialize)]
+                struct Promote {
+                    site: String,
+                }
+                let p: Promote = match parse(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                };
+                if p.site != c.cfg.site {
+                    return error_response(
+                        400,
+                        "wrong_site",
+                        format!("type this site's name, '{}', to promote it", c.cfg.site),
+                    );
+                }
+                let r = c.promote().await;
+                audit(
+                    ip,
+                    "promote_site",
+                    &c.cfg.site,
+                    r.is_ok(),
+                    r.as_ref().err().map_or("", |e| e.as_str()),
+                );
+                if r.is_ok() {
+                    c.sync(&self.shared).await;
+                }
+                match r {
+                    Ok(v) => json_response(200, v),
+                    Err(m) => error_response(409, "cannot_promote", m),
+                }
+            }
             ("GET", ["stats"]) => json_response(200, json!(self.shared.stats.snapshot())),
             ("GET", ["health"]) => json_response(200, json!(rt.health())),
             ("GET", ["errors"]) => json_response(200, json!(self.shared.stats.errors_since(0))),
