@@ -209,6 +209,31 @@ is the TCP peer, so behind a load balancer it is the balancer's; an IPv4
 address mapped into IPv6 counts as IPv4. Lists are parsed once per config,
 and a block with bits past its prefix (`10.0.0.1/8`) is refused as a typo.
 
+### Request shaping
+
+A route's `cors`, `request_headers`, `response_headers`, `rewrite`,
+`redirect`, `https_only` and `max_body_bytes` are compiled once per config
+into a `shaping::Shape` (`src/shaping.rs`), which both engines ask. Right
+after the address checks and before any sign-in, it may answer the request
+itself: a redirect, or a CORS preflight (an `OPTIONS` preflight that the
+route's methods don't allow is matched by the method it asks about). A
+body whose `content-length` is over the limit gets 413 there too; the core
+engine reads a chunked body whole up to the limit, and Pingora counts it as
+it streams. Header changes come out as the same set/remove lists plugins
+produce, merged with a plugin's (the plugin wins), so each engine applies
+them where it already applies a plugin's. Names the gateway writes itself
+are refused in config. A path rewrite runs on the path after
+`strip_prefix`, and its result must pass the same canonical-path check as a
+request's.
+
+With `compress`, `Shape::compression` decides per answer from the
+request's `accept-encoding` and the answer's type, length and coding. The
+core engine then takes the body's own framing off piece by piece, runs
+each piece through a flushed brotli or gzip encoder and sends it chunked
+(or as HTTP/2 and HTTP/3 data). On Pingora the route turns on Pingora's own
+compression module, gzip only (its brotli stream is never finished), and
+the same decision turns it off again for an answer it shouldn't touch.
+
 ### Health checks
 
 Each upstream with `health_check_interval_secs` above 0 is checked in the

@@ -50,6 +50,9 @@ pub struct Runtime {
     /// Each route's client address lists, by route index; `None` for a
     /// route without lists.
     pub ip_rules: Vec<Option<crate::iplist::IpRules>>,
+    /// Each route's request shaping, by route index; `None` for a route
+    /// without any.
+    pub shapes: Vec<Option<crate::shaping::Shape>>,
     /// Clients that attack detection never reports.
     pub attack_ignore: Vec<crate::iplist::Block>,
     /// The global and project policies, with templates applied.
@@ -147,6 +150,12 @@ impl Runtime {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
+        let shapes = cfg
+            .routes
+            .iter()
+            .map(crate::shaping::Shape::build)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)?;
         let route_limits = (0..cfg.routes.len())
             .map(|i| policy.for_route(i).rate_limit)
             .collect();
@@ -175,6 +184,7 @@ impl Runtime {
             .map_err(std::io::Error::other)?;
         let rt = Runtime {
             ip_rules,
+            shapes,
             attack_ignore,
             policy,
             route_limits,

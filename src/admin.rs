@@ -38,6 +38,7 @@ const APP_CSS: &str = include_str!("dashboard/app.css");
 const PAGES_JS: &str = include_str!("dashboard/pages.js");
 const ALERTS_JS: &str = include_str!("dashboard/alerts.js");
 const SECURITY_JS: &str = include_str!("dashboard/security.js");
+const SHAPING_JS: &str = include_str!("dashboard/shaping.js");
 const POLICIES_JS: &str = include_str!("dashboard/policies.js");
 const ACCESS_JS: &str = include_str!("dashboard/access.js");
 
@@ -481,6 +482,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         ("GET", "/pages.js") => ("text/javascript; charset=utf-8", PAGES_JS),
         ("GET", "/alerts.js") => ("text/javascript; charset=utf-8", ALERTS_JS),
         ("GET", "/security.js") => ("text/javascript; charset=utf-8", SECURITY_JS),
+        ("GET", "/shaping.js") => ("text/javascript; charset=utf-8", SHAPING_JS),
         ("GET", "/policies.js") => ("text/javascript; charset=utf-8", POLICIES_JS),
         ("GET", "/access.js") => ("text/javascript; charset=utf-8", ACCESS_JS),
         ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),

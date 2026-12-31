@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>Dwarpal admin</title>
 <link rel="stylesheet" href="/app.css">
+<script src="/shaping.js" defer></script>
 <script src="/app.js" defer></script>
 <script src="/pages.js" defer></script>
 <script src="/alerts.js" defer></script>
@@ -82,7 +83,7 @@
     <h2>Routes</h2>
     <p class="lede">Which requests go where, how they sign in and how fast they may come.</p>
     <div class="table-wrap"><table id="t-route-list"><thead><tr>
-      <th>Name</th><th class="project-col">Project</th><th>Host</th><th>Path prefix</th><th>Methods</th><th>Upstream</th><th>Auth</th><th>Rate limit</th><th></th>
+      <th>Name</th><th class="project-col">Project</th><th>Host</th><th>Path prefix</th><th>Methods</th><th>Upstream</th><th>Auth</th><th>Rate limit</th><th>Shaping</th><th></th>
     </tr></thead><tbody></tbody></table></div>
     <h3 id="route-form-title">Add or edit a route</h3>
     <form id="route-form" class="grid">
