@@ -35,7 +35,9 @@ real Redis servers and gateways; CI runs it on every change.
   every gateway, as part of the image or a shared volume.
 - Idempotency keys are shared by the gateways of a site through its store,
   so a retried payment that lands on another gateway still gets the first
-  answer. Rate limits are shared with `[rate_limit_store]`, which can point
+  answer. A caller's quota of live keys (`max_keys_per_caller`) counts
+  across all of them too: the store checks the count and claims the key in
+  one Lua script. Rate limits are shared with `[rate_limit_store]`, which can point
   at the same Redis.
 
 ## Set up
@@ -85,7 +87,10 @@ real Redis servers and gateways; CI runs it on every change.
    both sites with the config version it runs, whether it is in sync, and
    its requests and 5xx per second.
 
-Turn on Redis persistence (`appendonly yes`) so a restarted store keeps its
+Run Redis with `maxmemory-policy noeviction`, so a key is never dropped
+before its TTL (a dropped idempotency key could let a retried payment
+through twice); when it is full, writes fail and each gateway falls back to
+its own keys. Turn on Redis persistence (`appendonly yes`) so a restarted store keeps its
 config and its role. If a store loses its data anyway, the next gateway of
 a primary site fills it again from its own config, and a standby copies
 the primary's again.

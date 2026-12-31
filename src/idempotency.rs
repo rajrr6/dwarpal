@@ -23,7 +23,8 @@
 //! connection) frees its key, so a retry goes through. Keys live in this
 //! gateway's memory, and with `[cluster]` also in the site's store, so a
 //! retry that lands on another gateway of the site is answered the same
-//! way: a new key is claimed there with `SET NX`, and its answer written
+//! way: a new key is claimed there by a Lua script that also counts it against
+//! the caller's quota, and its answer written
 //! there once known. When the store can't be reached the gateway goes on
 //! with its own keys alone, and says so at most once a minute.
 
@@ -206,6 +207,8 @@ struct Shared {
 struct Slot {
     store: Arc<crate::cluster::Store>,
     key: String,
+    /// The caller's set of live keys, for its quota.
+    scope: String,
     fp: String,
     ttl_ms: u64,
 }
@@ -234,7 +237,7 @@ impl Slot {
         let delete = state == "free";
         handle.spawn(async move {
             let r = if delete {
-                self.store.del(&self.key).await
+                self.store.unclaim(&self.key, &self.scope).await
             } else {
                 let json = serde_json::to_vec(&value).unwrap_or_default();
                 self.store.replace(&self.key, &json, self.ttl_ms).await
@@ -339,17 +342,26 @@ impl Store {
             body: String::new(),
         };
         let claim = serde_json::to_vec(&claim).unwrap_or_default();
-        let seen = match store.set_new(&id, &claim, ttl_ms).await {
-            Ok(true) => {
+        let scope_key = format!("scope:{}", hex::encode(Sha256::digest(scope.as_bytes())));
+        let seen = match store
+            .claim(&id, &scope_key, &claim, ttl_ms, per_scope)
+            .await
+        {
+            Ok(crate::cluster::Claim::Claimed) => {
                 ticket.slot = Some(Slot {
                     store,
                     key: id,
+                    scope: scope_key,
                     fp,
                     ttl_ms,
                 });
                 return Begin::Go(ticket);
             }
-            Ok(false) => store.get(&id).await,
+            Ok(crate::cluster::Claim::Held(v)) => v,
+            Ok(crate::cluster::Claim::CallerFull) => {
+                ticket.forget();
+                return Begin::CallerFull;
+            }
             Err(e) => {
                 fleet.warn(&e);
                 return Begin::Go(ticket);
@@ -357,15 +369,6 @@ impl Store {
         };
         // Another gateway has the key: answer as it would.
         ticket.forget();
-        let seen = match seen {
-            Ok(Some(v)) => v,
-            // Gone between the two calls: it just expired or was freed.
-            Ok(None) => return Begin::InProgress,
-            Err(e) => {
-                fleet.warn(&e);
-                return Begin::InProgress;
-            }
-        };
         let Ok(seen) = serde_json::from_slice::<Shared>(&seen) else {
             return Begin::Unknown;
         };

@@ -60,6 +60,28 @@ redis.call('SET', KEYS[2], ARGV[3]) \
 redis.call('SET', KEYS[1], ARGV[2]) \
 return 1";
 
+/// Claims an idempotency key, counting it against its caller's quota; see
+/// [`Store::claim`]. Values are JSON, so never the string `OK`.
+const CLAIM: &str = "local now = tonumber(ARGV[3]) \
+local ttl = tonumber(ARGV[2]) \
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now) \
+local v = redis.call('GET', KEYS[1]) \
+if v then return v end \
+if redis.call('ZCARD', KEYS[2]) >= tonumber(ARGV[4]) then return -1 end \
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl) \
+redis.call('ZADD', KEYS[2], now + ttl, ARGV[5]) \
+redis.call('PEXPIRE', KEYS[2], ttl) \
+return 'OK'";
+
+/// What [`Store::claim`] found.
+pub(crate) enum Claim {
+    Claimed,
+    /// Held already, with this value.
+    Held(Vec<u8>),
+    /// The caller holds its quota of live keys.
+    CallerFull,
+}
+
 // ---------------------------------------------------------------------------
 // A small client for the store's protocol (RESP).
 
@@ -336,16 +358,6 @@ impl Store {
         r
     }
 
-    /// Sets `key` to `value` for `ttl_ms` if it is not set. Returns whether
-    /// it was set.
-    pub(crate) async fn set_new(&self, key: &str, value: &[u8], ttl_ms: u64) -> io::Result<bool> {
-        let ttl = ttl_ms.max(1).to_string();
-        let r = self
-            .call(&[b"SET", &self.key(key), value, b"PX", ttl.as_bytes(), b"NX"])
-            .await?;
-        Ok(r != Value::Nil)
-    }
-
     /// Replaces `key`'s value if it is still set.
     pub(crate) async fn replace(&self, key: &str, value: &[u8], ttl_ms: u64) -> io::Result<()> {
         let ttl = ttl_ms.max(1).to_string();
@@ -354,15 +366,57 @@ impl Store {
             .map(|_| ())
     }
 
-    pub(crate) async fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        match self.call(&[b"GET", &self.key(key)]).await? {
-            Value::Bytes(b) => Ok(Some(b)),
-            _ => Ok(None),
-        }
+    /// Claims an idempotency key in one atomic step: drops the caller's
+    /// expired keys from `scope`'s set, answers with the key's value if it
+    /// is already held, refuses when the caller holds `quota` live keys,
+    /// and otherwise sets the key for `ttl_ms` and counts it.
+    pub(crate) async fn claim(
+        &self,
+        key: &str,
+        scope: &str,
+        value: &[u8],
+        ttl_ms: u64,
+        quota: usize,
+    ) -> io::Result<Claim> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+            .to_string();
+        let ttl = ttl_ms.max(1).to_string();
+        let quota = quota.to_string();
+        let r = self
+            .call(&[
+                b"EVAL",
+                CLAIM.as_bytes(),
+                b"2",
+                &self.key(key),
+                &self.key(scope),
+                value,
+                ttl.as_bytes(),
+                now.as_bytes(),
+                quota.as_bytes(),
+                key.as_bytes(),
+            ])
+            .await?;
+        Ok(match r {
+            Value::Bytes(b) if b == b"OK" => Claim::Claimed,
+            Value::Bytes(b) => Claim::Held(b),
+            Value::Int(-1) => Claim::CallerFull,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected claim reply",
+                ));
+            }
+        })
     }
 
-    pub(crate) async fn del(&self, key: &str) -> io::Result<()> {
-        self.call(&[b"DEL", &self.key(key)]).await.map(|_| ())
+    /// Frees a claimed key and its place in the caller's count.
+    pub(crate) async fn unclaim(&self, key: &str, scope: &str) -> io::Result<()> {
+        self.call(&[b"DEL", &self.key(key)]).await?;
+        self.call(&[b"ZREM", &self.key(scope), key.as_bytes()])
+            .await
+            .map(|_| ())
     }
 
     async fn tag(&self) -> io::Result<Option<String>> {
@@ -1202,6 +1256,30 @@ pub mod tests {
                                 data.lock().unwrap().remove(&args[1]);
                                 b":1\r\n".to_vec()
                             }
+                            b"EVAL" if args[1].windows(5).any(|w| w == b"ZCARD") => {
+                                // The claim script; scores are ignored,
+                                // as tests run well within the TTL.
+                                let mut d = data.lock().unwrap();
+                                let mut h = hashes.lock().unwrap();
+                                let set = h.entry(args[4].clone()).or_default();
+                                let quota: usize =
+                                    String::from_utf8_lossy(&args[8]).parse().unwrap();
+                                if let Some(v) = d.get(&args[3]) {
+                                    bulk(Some(v))
+                                } else if set.len() >= quota {
+                                    b":-1\r\n".to_vec()
+                                } else {
+                                    d.insert(args[3].clone(), args[5].clone());
+                                    set.push((args[9].clone(), Vec::new()));
+                                    b"$2\r\nOK\r\n".to_vec()
+                                }
+                            }
+                            b"ZREM" => {
+                                if let Some(e) = hashes.lock().unwrap().get_mut(&args[1]) {
+                                    e.retain(|(k, _)| *k != args[2]);
+                                }
+                                b":1\r\n".to_vec()
+                            }
                             b"EVAL" => {
                                 let mut d = data.lock().unwrap();
                                 let cur = d.get(&args[3]).cloned().unwrap_or_default();
@@ -1534,6 +1612,27 @@ pub mod tests {
                 .begin_fleet("r|bob", "k", fp, ttl, 1000)
                 .await,
             Begin::Go(_)
+        ));
+        // A caller's quota of live keys counts on every gateway.
+        let Begin::Go(_held) = one
+            .idempotency
+            .begin_fleet("r|dave", "k1", fp, ttl, 2)
+            .await
+        else {
+            panic!()
+        };
+        let Begin::Go(_held2) = two
+            .idempotency
+            .begin_fleet("r|dave", "k2", fp, ttl, 2)
+            .await
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            one.idempotency
+                .begin_fleet("r|dave", "k3", fp, ttl, 2)
+                .await,
+            Begin::CallerFull
         ));
         // With the store down each gateway keeps its own keys.
         down.store(true, std::sync::atomic::Ordering::SeqCst);
