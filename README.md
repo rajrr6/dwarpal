@@ -136,7 +136,7 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Portal | invite API users (the link is shown once), list open invites, revoke them |
 | LLM | each LLM route's token limits, providers (and whether each key variable is set) and redaction, plus tokens used per route and key |
 | Plugins | each plugin's routes, hooks, fuel and timeout, with calls, failures and timeouts |
-| Observability | live charts of requests per second by status class, latency (p50, p95, p99) and refused or failed requests, for all routes or one, over the last 1, 5 or 15 minutes, with a per-route table of the same window |
+| Observability | live charts of failed requests by cause (click a bar or a cause to list its requests), error rate, requests per second and latency (p50, p95, p99), for all routes or one, over the last 1, 5 or 15 minutes; failing endpoints grouped by path with ids folded, and a searchable list of failed requests with their request ids |
 | Settings | version, config file path, reload from file, metrics, tracing, the rate-limit store and every certificate with its names and dates |
 
 Security notes:
@@ -175,6 +175,7 @@ Security notes:
 | `GET /api/health` | health of every upstream target |
 | `GET /api/llm/usage` | tokens, requests and refusals per LLM route and consumer |
 | `GET /api/plugins` | each plugin with its calls and failures, and the total of plugin timeouts |
+| `GET /api/errors` / `GET /api/errors/{since_ms}` | the last 2000 failed requests (status 400 or above, at most 200 a second), newest first; with a time in Unix milliseconds, only those after it |
 | `GET /api/certificates` | every certificate in use: listener, names, `not_before`, `not_after` (Unix seconds) and whether it renews soon |
 | `PUT /api/routes/{name}` / `DELETE` | create or replace / remove a route |
 | `PUT /api/upstreams/{name}` / `DELETE` | create or replace / remove an upstream |

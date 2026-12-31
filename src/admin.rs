@@ -304,6 +304,11 @@ impl AdminApp {
             ("GET", ["config"]) => json_response(200, public_config(&rt.cfg)),
             ("GET", ["stats"]) => json_response(200, json!(self.shared.stats.snapshot())),
             ("GET", ["health"]) => json_response(200, json!(rt.health())),
+            ("GET", ["errors"]) => json_response(200, json!(self.shared.stats.errors_since(0))),
+            ("GET", ["errors", since]) => match since.parse::<u64>() {
+                Ok(ms) => json_response(200, json!(self.shared.stats.errors_since(ms))),
+                Err(_) => error_response(400, "bad_since", "give the time as Unix milliseconds"),
+            },
             ("GET", ["certificates"]) => json_response(200, json!(crate::certs::summary())),
             ("GET", ["plugins"]) => {
                 let (plugins, timeouts) = rt.plugins.summary();
@@ -791,12 +796,22 @@ key_env = "SURELY_NOT_SET_KEY"
         assert!(!text.contains("SOME_REDIS_PASSWORD"), "{text}");
         assert!(!text.contains(&auth::hash_key_hex(TOKEN)), "{text}");
 
-        for path in ["/api/plugins", "/api/llm/usage", "/api/certificates"] {
+        for path in [
+            "/api/plugins",
+            "/api/llm/usage",
+            "/api/certificates",
+            "/api/errors",
+            "/api/errors/0",
+        ] {
             let r = a.handle(req("GET", path, "", Some(TOKEN), "1.1.1.1")).await;
             assert_eq!(r.status, 200, "{path}");
             let r = a.handle(req("GET", path, "", None, "9.9.9.9")).await;
             assert_eq!(r.status, 401, "{path} without a token");
         }
+        let bad = a
+            .handle(req("GET", "/api/errors/soon", "", Some(TOKEN), "1.1.1.1"))
+            .await;
+        assert_eq!(bad.status, 400);
         let p = body(
             &a.handle(req("GET", "/api/plugins", "", Some(TOKEN), "1.1.1.1"))
                 .await,
