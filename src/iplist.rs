@@ -5,8 +5,9 @@
 //! addresses or CIDR blocks, IPv4 and IPv6.
 //!
 //! A client in `deny_ips` is refused. When `allow_ips` is not empty, a
-//! client must be in it too. The address checked is the connection's peer:
-//! behind a load balancer that is the balancer, not the end client. An
+//! client must be in it too. The address checked is the connection's peer,
+//! or, when that peer is in `server.trusted_proxies`, the client it names in
+//! `X-Forwarded-For` (see [`client_ip`]). An
 //! IPv4 address mapped into IPv6 (`::ffff:10.0.0.1`) counts as the IPv4
 //! address.
 
@@ -111,6 +112,54 @@ impl IpRules {
     }
 }
 
+/// The client's address as the gateway should see it. `peer` is the
+/// connection's other end. When it is one of `trusted` (a load balancer or
+/// proxy the operator named in `server.trusted_proxies`), the address comes
+/// from `X-Forwarded-For` instead: the rightmost entry that is not itself a
+/// trusted proxy, since every entry left of the first untrusted one could
+/// have been written by the client. `xff` holds each `X-Forwarded-For`
+/// header's value, in the order they came. An entry that is not an address
+/// stops the walk at the trusted hop to its right.
+pub fn client_ip<'a, I>(peer: IpAddr, xff: I, trusted: &[Block]) -> IpAddr
+where
+    I: DoubleEndedIterator<Item = &'a [u8]>,
+{
+    let peer = peer.to_canonical();
+    if trusted.is_empty() || !trusted.iter().any(|b| b.contains(peer)) {
+        return peer;
+    }
+    let mut ip = peer;
+    for value in xff.rev() {
+        for part in value.rsplit(|&c| c == b',') {
+            let Some(next) = std::str::from_utf8(part)
+                .ok()
+                .and_then(|p| p.trim().parse::<IpAddr>().ok())
+            else {
+                return ip;
+            };
+            ip = next.to_canonical();
+            if !trusted.iter().any(|b| b.contains(ip)) {
+                return ip;
+            }
+        }
+    }
+    ip
+}
+
+/// The part of an address that rate limits count by: the whole IPv4
+/// address, or the /64 network of an IPv6 address, as one subscriber or
+/// host is commonly given a whole /64 and could otherwise take a fresh
+/// address for every request.
+pub fn limit_ip(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => a.to_string(),
+        IpAddr::V6(a) => {
+            let net = std::net::Ipv6Addr::from(u128::from(a) & !(u128::from(u64::MAX)));
+            format!("{net}/64")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +171,62 @@ mod tests {
     fn rules(allow: &[&str], deny: &[&str]) -> IpRules {
         let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         IpRules::new(&v(allow), &v(deny)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn the_client_is_read_past_trusted_proxies() {
+        let t = vec![
+            Block::parse("10.0.0.0/8").unwrap(),
+            Block::parse("fd00::/8").unwrap(),
+        ];
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let xff = |v: &[&'static str]| v.iter().map(|s| s.as_bytes()).collect::<Vec<_>>();
+        // No list, or a peer that is not trusted: the peer.
+        assert_eq!(
+            client_ip(ip("10.0.0.1"), xff(&["1.2.3.4"]).into_iter(), &[]),
+            ip("10.0.0.1")
+        );
+        assert_eq!(
+            client_ip(ip("8.8.8.8"), xff(&["1.2.3.4"]).into_iter(), &t),
+            ip("8.8.8.8")
+        );
+        // Behind a trusted balancer: the rightmost untrusted entry, not
+        // the leftmost the client could have written.
+        assert_eq!(
+            client_ip(ip("10.0.0.1"), xff(&["6.6.6.6, 1.2.3.4"]).into_iter(), &t),
+            ip("1.2.3.4")
+        );
+        assert_eq!(
+            client_ip(
+                ip("10.0.0.1"),
+                xff(&["6.6.6.6", "1.2.3.4, 10.1.1.1"]).into_iter(),
+                &t
+            ),
+            ip("1.2.3.4")
+        );
+        // Junk stops the walk at the last trusted hop.
+        assert_eq!(
+            client_ip(ip("10.0.0.1"), xff(&["1.2.3.4, nonsense"]).into_iter(), &t),
+            ip("10.0.0.1")
+        );
+        // No header: the balancer itself.
+        assert_eq!(
+            client_ip(ip("10.0.0.1"), xff(&[]).into_iter(), &t),
+            ip("10.0.0.1")
+        );
+        assert_eq!(
+            client_ip(ip("fd00::1"), xff(&["2001:db8::7"]).into_iter(), &t),
+            ip("2001:db8::7")
+        );
+    }
+
+    #[test]
+    fn ipv6_limits_count_by_64() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(limit_ip(ip("192.0.2.9")), "192.0.2.9");
+        assert_eq!(limit_ip(ip("::ffff:192.0.2.9")), "192.0.2.9");
+        assert_eq!(limit_ip(ip("2001:db8:1:2:aaaa::1")), "2001:db8:1:2::/64");
+        assert_eq!(limit_ip(ip("2001:db8:1:2:ffff::9")), "2001:db8:1:2::/64");
     }
 
     #[test]

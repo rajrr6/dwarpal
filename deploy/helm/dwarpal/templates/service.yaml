@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "dwarpal.fullname" . }}
+  labels:
+    {{- include "dwarpal.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "dwarpal.selectorLabels" . | nindent 4 }}
+  ports:
+    {{- range .Values.service.expose }}
+    {{- $port := index $.Values.ports . }}
+    {{- if not $port }}
+    {{- fail (printf "service.expose names %q, which is not in ports" .) }}
+    {{- end }}
+    - name: {{ . }}
+      port: {{ $port }}
+      targetPort: {{ . }}
+      protocol: TCP
+    {{- end }}

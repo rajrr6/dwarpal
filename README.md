@@ -10,7 +10,10 @@ service it goes to, whether the caller is allowed in, and whether the caller
 is over its limit. The long-term aim is a gateway with AI-aware traffic
 controls and payments-grade security built in rather than bolted on.
 
-> Status: **v0.2, early.** The core request path works and is tested. It is not
+Documentation: <https://rajrr6.github.io/dwarpal/>, with a
+[getting-started guide](https://rajrr6.github.io/dwarpal/getting-started.html).
+
+> Status: **v0.1.0, the first release.** The core request path works and is tested. It is not
 > production-hardened yet. See the [roadmap](#roadmap).
 
 ## What works today
@@ -26,7 +29,9 @@ controls and payments-grade security built in rather than bolted on.
   underscore spelling too (`x_consumer_name`), which many upstreams read as
   the same header. Chunked request trailers are not passed on, and a chunked
   body on HTTP/1.0 is refused.
-- **Load balancing** round robin across targets, with **TCP health checks**.
+- **Load balancing** round robin across targets, with **TCP or HTTP health
+  checks**, connect and read timeouts, and retries on another target for
+  safe methods.
 - **HTTPS, HTTP/2 and HTTP/3 for clients** on a second listener, with your
   certificate and key (`[server.tls]`). HTTP/2 works on both engines,
   HTTP/3 (QUIC, over UDP on the same port) on the core engine. Upstreams
@@ -92,6 +97,28 @@ controls and payments-grade security built in rather than bolted on.
   [Developer portal](#developer-portal).
 - **Hot reload:** edit the config file and reload it from the dashboard or the
   API, with no dropped connections.
+
+## Install
+
+- **Binaries** for Linux x86_64 and arm64 are on the
+  [releases page](https://github.com/rajrr6/dwarpal/releases), each with a
+  SHA-256 file.
+- **Container image** for amd64 and arm64:
+
+  ```sh
+  docker run --rm -p 8080:8080 \
+    -v "$PWD/examples/gateway.toml:/etc/dwarpal/gateway.toml:ro" \
+    ghcr.io/rajrr6/dwarpal:0.1.0
+  ```
+
+- **Kubernetes**, with the Helm chart in [deploy/helm/dwarpal](deploy/helm/dwarpal/README.md):
+
+  ```sh
+  helm install gw oci://ghcr.io/rajrr6/charts/dwarpal --version 0.1.0 -f my-values.yaml
+  ```
+
+  Pods run as a non-root user with a read-only root filesystem. CI installs
+  the chart on a kind cluster and sends requests through it.
 
 ## Quick start
 
@@ -283,7 +310,8 @@ ignore_ips = ["192.0.2.10"]       # your own scanner or monitoring
 - It catches the common attacks that show in a request's line and headers.
   It does not read bodies, and an attack that looks like normal traffic
   passes. Clients are told apart by the address that connects to the
-  gateway, so behind a load balancer the counts are per balancer.
+  gateway, or the one read past `server.trusted_proxies`: list your load
+  balancers there, or every client counts as the balancer.
 
 ## Developer portal
 
@@ -442,6 +470,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `health_path` | path the gateway answers itself (default `/__dwarpal/health`) |
 | | `api_key_header` | header that carries the key (default `x-api-key`) |
 | | `consumer_header` | header set for the upstream (default `x-consumer-name`). Beside it the gateway sets `x-consumer-auth` to `api_key`, `jwt:<issuer>` or `mtls`, because an API key, a token's subject and a client certificate can share a name: an upstream that authorizes by consumer should check both |
+| | `trusted_proxies` | load balancers or proxies in front of the gateway, as addresses or CIDR blocks. For a connection from one of them, the client's address (for rate limits, `ip_rate_limit` and `allow_ips`/`deny_ips`) is the rightmost `X-Forwarded-For` entry that is not itself listed. Empty (default): the connection's peer |
 | | `grace_period_secs` | after SIGTERM, seconds to keep accepting connections while a load balancer drains (default `0`) |
 | | `shutdown_timeout_secs` | then, seconds in-flight requests get to finish (default `5`) |
 | | `access_log` | one JSON log line per request on stdout (default `true`) |
@@ -505,8 +534,10 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `strip_prefix` | remove `path_prefix` before forwarding |
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
-| | `rate_limit` | `{ requests_per_second, burst }` |
-| | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer |
+| | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
+| | `ip_rate_limit` | a limit for each client address, checked before the API key, token or certificate, so failed sign-ins count too |
+| | `total_rate_limit` | one limit for the whole route, shared by every caller, on top of each caller's own; a caller it refuses keeps its own token |
+| | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer, or read past `server.trusted_proxies` |
 | | `project` | the project (module) the route belongs to, one of the `[[project]]` names; empty means none |
 | `[[project]]` | `name`, `description` | a project, such as one module of a product: a group of routes the dashboard tracks and configures on its own or together with the others. A project that still has routes can't be deleted from the dashboard API |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
@@ -579,7 +610,7 @@ a `message` and the `request_id`:
 | 405 | `method_not_allowed` | path matches, method doesn't |
 | 401 | `unauthorized` | key, token or client certificate missing or wrong (for tokens, with `WWW-Authenticate: Bearer error="invalid_token"`) |
 | 403 | `forbidden` | key, token or certificate valid but not allowed on this route |
-| 429 | `rate_limited` | over the limit; see `Retry-After` |
+| 429 | `rate_limited` | over the limit; see `Retry-After` and `RateLimit-Reset` (seconds until the bucket is full) |
 | 502/503 | | upstream unreachable or no healthy target |
 
 ## Benchmarks
@@ -681,6 +712,23 @@ cargo test
 checks routing, auth, header handling and rate limits end to end, and that
 admin API changes and reloads take effect live. The core engine's HTTP
 handling is also fuzzed; see [fuzz/](fuzz/README.md).
+
+The docs site is built from this README and `docs/`, so they stay the one
+source; `site/pages/` holds the pages that exist only on the site. Build it
+with [mdBook](https://rust-lang.github.io/mdBook/) (0.4):
+
+```sh
+python3 site/build.py && mdbook serve site
+```
+
+To release, set the version in `Cargo.toml` and the chart's `appVersion`,
+add `docs/releases/v<version>.md`, merge, and push the tag `v<version>`
+(or publish a release on GitHub's site with a new tag `v<version>` on
+`main`; the workflow fills in its notes and files).
+The release workflow builds the binaries, the multi-arch image and the
+chart, publishes the image and chart to the GitHub container registry, and
+makes the GitHub release. It also runs as a dry run, publishing nothing, on
+pull requests that change it.
 
 ## License
 

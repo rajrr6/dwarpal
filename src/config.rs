@@ -703,6 +703,13 @@ pub struct ServerConfig {
     /// consumer's name. Any copy sent by the client is removed first.
     #[serde(default = "default_consumer_header")]
     pub consumer_header: String,
+    /// Load balancers and proxies in front of the gateway, as addresses or
+    /// CIDR blocks. For a connection from one of them, the client's
+    /// address (for rate limits and `allow_ips`/`deny_ips`) is read from
+    /// `X-Forwarded-For`: its rightmost entry that is not itself listed
+    /// here. Empty (the default): the connection's peer is the client.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<String>,
     /// After SIGTERM, seconds to keep accepting new connections so a load
     /// balancer in front can stop sending traffic. Default 0.
     #[serde(default)]
@@ -1160,6 +1167,15 @@ pub struct RouteConfig {
     pub jwt_issuers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
+    /// A limit for each client address (IPv6 by /64), checked before any
+    /// API key, token or certificate, so failed sign-ins are limited too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_rate_limit: Option<RateLimitConfig>,
+    /// One limit for the whole route, shared by every caller, on top of
+    /// each caller's own (`rate_limit` or the consumer's). Protects the
+    /// upstream when consumers have generous limits of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rate_limit: Option<RateLimitConfig>,
     /// Client addresses or CIDR blocks allowed on this route. Empty means
     /// any client not in `deny_ips`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1865,6 +1881,17 @@ impl Config {
             }
         }
 
+        if self.server.trusted_proxies.len() > MAX_IP_BLOCKS {
+            return err(format!(
+                "server.trusted_proxies lists more than {MAX_IP_BLOCKS} addresses"
+            ));
+        }
+        for p in &self.server.trusted_proxies {
+            if let Err(e) = crate::iplist::Block::parse(p) {
+                return err(format!("server.trusted_proxies: {e}"));
+            }
+        }
+
         if let Some(st) = &self.rate_limit_store {
             if !valid_target(&st.redis) {
                 return err("rate_limit_store.redis must be host:port");
@@ -1988,6 +2015,12 @@ impl Config {
             }
             if let Some(rl) = &r.rate_limit {
                 check_limit(rl, &format!("route '{}'", r.name))?;
+            }
+            if let Some(rl) = &r.ip_rate_limit {
+                check_limit(rl, &format!("route '{}' ip_rate_limit", r.name))?;
+            }
+            if let Some(rl) = &r.total_rate_limit {
+                check_limit(rl, &format!("route '{}' total_rate_limit", r.name))?;
             }
             needs_keys |= r.auth == AuthMode::ApiKey;
             if r.auth == AuthMode::Jwt && self.jwt_issuers.is_empty() {
