@@ -268,7 +268,7 @@ async function loadConfig() {
     cell(tr, r.host || "any");
     cell(tr, r.path_prefix + (r.strip_prefix ? " (stripped)" : ""));
     cell(tr, r.methods.length ? r.methods.join(", ") : "any");
-    cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : ""));
+    cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : "") + (r.idempotency ? " · idempotency keys" + (r.idempotency.required ? " (required)" : "") : ""));
     cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : ""));
     cell(tr, limitText(r.rate_limit));
     const td = cell(tr, "");
@@ -361,6 +361,8 @@ function editRoute(r) {
   el(f, "canary_percent").value = cn.upstream ? cn.percent : "";
   el(f, "canary_header").value = cn.header || "";
   el(f, "canary_sticky_on").value = cn.sticky_on || "";
+  el(f, "idem").checked = !!r.idempotency;
+  el(f, "idem_required").checked = !!(r.idempotency && r.idempotency.required);
   el(f, "mirror_upstream").value = r.mirror ? r.mirror.upstream : "";
   el(f, "mirror_percent").value = r.mirror ? r.mirror.percent : "";
   // Settings the form has no field for are kept when the same route is
@@ -374,7 +376,8 @@ $("#route-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  for (const k of ["host", "rate_limit", "jwt_issuers", "allow_ips", "deny_ips", "project", "canary", "mirror"]) delete orig[k];
+  for (const k of ["host", "rate_limit", "jwt_issuers", "allow_ips", "deny_ips", "project", "canary", "mirror", "idempotency"]) delete orig[k];
+  const origIdem = f._orig && f._orig.name === name ? f._orig.idempotency : null;
   const route = {
     ...orig,
     name,
@@ -396,6 +399,10 @@ $("#route-form").addEventListener("submit", async (e) => {
     route.canary = { upstream: el(f, "canary_upstream").value, percent: Number(el(f, "canary_percent").value || 0) };
     if (el(f, "canary_header").value.trim()) route.canary.header = el(f, "canary_header").value.trim();
     if (el(f, "canary_sticky_on").value.trim()) route.canary.sticky_on = el(f, "canary_sticky_on").value.trim();
+  }
+  if (el(f, "idem").checked || el(f, "idem_required").checked) {
+    // Settings the form has no field for, such as the TTL, stay.
+    route.idempotency = { ...(origIdem || {}), required: el(f, "idem_required").checked };
   }
   if (el(f, "mirror_upstream").value) {
     route.mirror = { upstream: el(f, "mirror_upstream").value };
