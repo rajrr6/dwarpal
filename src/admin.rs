@@ -139,6 +139,7 @@ fn public_config(cfg: &Config) -> Value {
             "rate_limit": c.rate_limit,
         })).collect::<Vec<_>>(),
         "plugins": cfg.plugins,
+        "projects": cfg.projects,
         "llm": cfg.llm.as_ref().map(|l| json!({
             "max_body_bytes": l.max_body_bytes,
             "max_buffered_bytes": l.max_buffered_bytes,
@@ -417,6 +418,52 @@ impl AdminApp {
                     match c.upstreams.iter_mut().find(|u| u.name == up.name) {
                         Some(u) => *u = up,
                         None => c.upstreams.push(up),
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("PUT", ["projects", name]) => {
+                let project: crate::config::ProjectConfig = match parse(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                };
+                if project.name != *name {
+                    return error_response(
+                        400,
+                        "name_mismatch",
+                        "name in the body must match the URL",
+                    );
+                }
+                let name = name.to_string();
+                self.change(ip, "put_project", &name, move |c| {
+                    match c.projects.iter_mut().find(|p| p.name == project.name) {
+                        Some(p) => *p = project,
+                        None => c.projects.push(project),
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("DELETE", ["projects", name]) => {
+                let name = name.to_string();
+                self.change(ip, "delete_project", &name.clone(), move |c| {
+                    let routes: Vec<&str> = c
+                        .routes
+                        .iter()
+                        .filter(|r| r.project == name)
+                        .map(|r| r.name.as_str())
+                        .collect();
+                    if !routes.is_empty() {
+                        return Err(ApplyError::Invalid(format!(
+                            "project '{name}' still has routes: {}. Move or delete them first",
+                            routes.join(", ")
+                        )));
+                    }
+                    let before = c.projects.len();
+                    c.projects.retain(|p| p.name != name);
+                    if c.projects.len() == before {
+                        return Err(ApplyError::Invalid(format!("no project named '{name}'")));
                     }
                     Ok(())
                 })
@@ -914,6 +961,63 @@ key_env = "SURELY_NOT_SET_KEY"
             .await;
         assert_eq!(d.status, 200);
         assert!(a.shared.current().keys.authenticate(&key).is_none());
+    }
+
+    #[tokio::test]
+    async fn projects_crud_and_routes_in_them() {
+        let a = app();
+        let put = |path: &str, body: &str| req("PUT", path, body, Some(TOKEN), "1.1.1.1");
+        let p = r#"{"name":"billing","description":"Invoices and payments"}"#;
+        assert_eq!(a.handle(put("/api/projects/billing", p)).await.status, 200);
+        let c = body(
+            &a.handle(req("GET", "/api/config", "", Some(TOKEN), "1.1.1.1"))
+                .await,
+        );
+        assert_eq!(c["projects"][0]["description"], "Invoices and payments");
+
+        // A route can join a project that exists, and only one that exists.
+        let route = r#"{"name":"inv","path_prefix":"/inv","upstream":"u","project":"billing"}"#;
+        assert_eq!(a.handle(put("/api/routes/inv", route)).await.status, 200);
+        let stray = r#"{"name":"x","path_prefix":"/x","upstream":"u","project":"nope"}"#;
+        assert_eq!(a.handle(put("/api/routes/x", stray)).await.status, 400);
+        let c = body(
+            &a.handle(req("GET", "/api/config", "", Some(TOKEN), "1.1.1.1"))
+                .await,
+        );
+        let inv = c["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "inv")
+            .unwrap();
+        assert_eq!(inv["project"], "billing");
+
+        // A project with routes can't be deleted until they move out.
+        let del = || {
+            req(
+                "DELETE",
+                "/api/projects/billing",
+                "",
+                Some(TOKEN),
+                "1.1.1.1",
+            )
+        };
+        let r = a.handle(del()).await;
+        assert_eq!(r.status, 400);
+        assert!(
+            body(&r)["message"]
+                .as_str()
+                .unwrap()
+                .contains("still has routes: inv")
+        );
+        let moved = r#"{"name":"inv","path_prefix":"/inv","upstream":"u"}"#;
+        assert_eq!(a.handle(put("/api/routes/inv", moved)).await.status, 200);
+        assert_eq!(a.handle(del()).await.status, 200);
+        assert!(a.shared.current().cfg.projects.is_empty());
+
+        // The name in the body must match the URL.
+        let r = a.handle(put("/api/projects/a", r#"{"name":"b"}"#)).await;
+        assert_eq!(r.status, 400);
     }
 
     #[tokio::test]

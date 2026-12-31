@@ -85,7 +85,7 @@
       const c = await config();
       if (!c.portal) return [make("p", "Add a [portal] section to the config to use invites.", "muted")];
 
-      const invites = await api("GET", "invites");
+      const invites = (await api("GET", "invites")).filter((i) => servesProject(i.routes));
       const out = [];
       if (c.portal.public_url) out.push(make("p", "Invite links point to " + c.portal.public_url + ".", "muted"));
       const { table: t, tbody } = table(["Name", "Routes", "Rate limit", "Expires", "Status", ""]);
@@ -164,8 +164,9 @@
       if (!c.llm) return [make("p", "No LLM routes are set up. Add an [llm] section to the config to use them.", "muted")];
 
       const out = [];
-      if (!c.llm.routes.length) out.push(make("p", "The [llm] section has no routes.", "muted"));
-      for (const r of c.llm.routes) {
+      const llmRoutes = c.llm.routes.filter((r) => inProject(r.route));
+      if (!llmRoutes.length) out.push(make("p", state.project ? "This project has no LLM routes." : "The [llm] section has no routes.", "muted"));
+      for (const r of llmRoutes) {
         out.push(make("h3", r.route));
         out.push(details([
           ["Tokens per minute", r.tokens_per_minute || "no limit"],
@@ -184,7 +185,7 @@
       }
 
       out.push(make("h3", "Usage"));
-      const usage = await api("GET", "llm/usage");
+      const usage = (await api("GET", "llm/usage")).filter((u) => inProject(u.route));
       if (!usage.length) {
         out.push(make("p", "No LLM requests yet.", "muted"));
       } else {
@@ -209,12 +210,14 @@
     await draw($("#plugins-body"), async () => {
       const p = await api("GET", "plugins");
       const out = [make("p", "Calls that ran past their time limit: " + p.timeouts, p.timeouts ? "bad" : "muted")];
-      if (!p.plugins.length) {
-        out.push(make("p", "No plugins are loaded.", "muted"));
+      const list = p.plugins.filter((x) => servesProject(x.routes));
+      if (!list.length) {
+        out.push(make("p", state.project ? "No plugin runs on this project's routes." : "No plugins are loaded.", "muted"));
         return out;
       }
+      if (state.project) out.push(make("p", "Plugins that run on every route are listed in every project. The timeout count is for all projects.", "muted small"));
       const { table: t, tbody } = table(["Name", "Routes", "On request", "On response", "Fail open", "Fuel", "Timeout ms", "Calls", "Failures"]);
-      fill(tbody, p.plugins, (tr, x) => {
+      fill(tbody, list, (tr, x) => {
         cell(tr, x.name);
         cell(tr, joinOr(x.routes, "all routes"));
         cell(tr, yesNo(x.on_request));
@@ -236,6 +239,7 @@
     await draw($("#settings-more"), async () => {
       const c = await config();
       const out = [];
+      if (state.project) out.push(make("p", "These settings apply to the whole gateway, all projects together.", "notice"));
       if (c.metrics) {
         out.push(make("h3", "Metrics"));
         out.push(details([["Listens on", c.metrics.listen], ["HTTPS", yesNo(c.metrics.https)]]));
@@ -273,6 +277,183 @@
       }
       return out;
     });
+  }
+
+  // ---- projects --------------------------------------------------------------
+  //
+  // Projects group routes, such as the modules of a product. Each card
+  // shows a project's last minutes of traffic and errors; "Open" makes the
+  // whole dashboard follow it. The form adds or edits a project and moves
+  // routes into or out of it.
+
+  function projectStats(names) {
+    const samples = obs.samples;
+    const out = { rps: null, errRate: null, failed: 0 };
+    if (samples.length >= 2) {
+      const b = samples[samples.length - 1];
+      const a = samples.find((x) => x.t >= b.t - 60000) || samples[0];
+      const sum = (smp) => {
+        const z = { n: 0, e: 0 };
+        for (const [name, r] of Object.entries(smp.routes)) if (names.has(name)) { z.n += r.requests; z.e += r.status_4xx + r.status_5xx; }
+        return z;
+      };
+      const x = sum(a);
+      const y = sum(b);
+      const secs = (b.t - a.t) / 1000;
+      if (secs > 0) {
+        out.rps = Math.max(0, y.n - x.n) / secs;
+        out.errRate = y.n - x.n > 0 ? (100 * Math.max(0, y.e - x.e)) / (y.n - x.n) : null;
+      }
+    }
+    const since = Date.now() - 5 * 60 * 1000;
+    out.failed = obs.errors.filter((e) => e.ts_ms >= since && e.route && names.has(e.route)).length;
+    return out;
+  }
+
+  async function projects() {
+    const body = $("#projects-body");
+    await draw(body, async () => {
+      const c = await config();
+      const out = [];
+      const groups = c.projects.map((p) => ({ ...p, key: p.name, routes: c.routes.filter((r) => r.project === p.name) }));
+      const loose = c.routes.filter((r) => !r.project);
+      if (c.projects.length && loose.length) groups.push({ name: "No project", key: NO_PROJECT, description: "Routes that belong to no project yet.", routes: loose, loose: true });
+
+      if (!c.projects.length) {
+        out.push(make("p", "No projects yet. Add one below, choose the routes that make it up, and then follow it from the picker at the top.", "notice"));
+      } else {
+        const grid = make("div", null, "project-grid");
+        for (const g of groups) {
+          const names = new Set(g.routes.map((r) => r.name));
+          const st = projectStats(names);
+          const card = make("div", null, "project-card" + (state.project === g.key ? " current" : ""));
+          const head = make("div", null, "project-card-head");
+          head.append(make("h3", g.name), make("span", g.routes.length + (g.routes.length === 1 ? " route" : " routes"), "muted small"));
+          card.appendChild(head);
+          if (g.description) card.appendChild(make("p", g.description, "muted small"));
+          const nums = make("div", null, "project-nums");
+          const num = (label, value, cls) => {
+            const d = make("div");
+            d.append(make("div", value, "value" + (cls ? " " + cls : "")), make("div", label, "label"));
+            nums.appendChild(d);
+          };
+          num("req/s, last min", st.rps === null ? "–" : rate(st.rps));
+          num("error rate", st.errRate === null ? "–" : share(st.errRate), st.errRate > 5 ? "bad" : "");
+          num("failed, 5 min", String(st.failed), st.failed ? "bad" : "");
+          card.appendChild(nums);
+          card.appendChild(make("p", g.routes.length ? g.routes.map((r) => r.name).join(", ") : "No routes yet.", "small project-routes"));
+          const actions = make("div", null, "detail-actions");
+          const open = make("button", state.project === g.key ? "Showing" : "Open", state.project === g.key ? "secondary" : "");
+          open.type = "button";
+          open.disabled = state.project === g.key;
+          open.addEventListener("click", () => pickProject(g.key).then(() => show("overview")));
+          actions.appendChild(open);
+          if (!g.loose) {
+            const edit = make("button", "Edit", "secondary");
+            edit.type = "button";
+            edit.addEventListener("click", () => editProject(g));
+            const del = make("button", "Delete", "danger");
+            del.type = "button";
+            del.addEventListener("click", () => deleteProject(g));
+            actions.append(edit, del);
+          }
+          card.appendChild(actions);
+          grid.appendChild(card);
+        }
+        out.push(grid);
+      }
+
+      out.push(make("h3", "Add or edit a project"));
+      out.push(projectForm(c));
+      return out;
+    });
+  }
+
+  function projectForm(c) {
+    const f = make("form", null, "grid");
+    f.id = "project-form";
+    f.append(
+      field("Name", "name", { required: true, pattern: "[A-Za-z0-9._\\-]{1,64}", placeholder: "billing" }),
+      field("Description (optional)", "description", { maxlength: "300", placeholder: "Invoices, payments and refunds" }),
+    );
+    const box = make("fieldset", null, "route-picks");
+    box.appendChild(make("legend", "Routes in this project"));
+    if (!c.routes.length) box.appendChild(make("p", "There are no routes yet.", "muted small"));
+    for (const r of c.routes) {
+      const l = make("label", null, "check");
+      const cb = make("input");
+      cb.type = "checkbox";
+      cb.name = "route";
+      cb.value = r.name;
+      l.append(cb, document.createTextNode(" " + r.name + " "), make("span", r.path_prefix + (r.project ? " · now in " + r.project : ""), "muted small"));
+      box.appendChild(l);
+    }
+    f.appendChild(box);
+    const actions = make("div", null, "actions");
+    const save = make("button", "Save project");
+    save.type = "submit";
+    const clear = make("button", "Clear", "secondary");
+    clear.type = "reset";
+    clear.addEventListener("click", () => { f._orig = null; el(f, "name").readOnly = false; });
+    actions.append(save, clear);
+    f.appendChild(actions);
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = el(f, "name").value.trim();
+      const project = { name };
+      const description = el(f, "description").value.trim();
+      if (description) project.description = description;
+      const want = new Set([...f.querySelectorAll('input[name="route"]:checked')].map((x) => x.value));
+      try {
+        await api("PUT", "projects/" + encodeURIComponent(name), project);
+        // Move routes in and out, one change each. A route already in
+        // another project moves to this one.
+        let moved = 0;
+        for (const r of state.config.routes) {
+          const inIt = r.project === name;
+          if (want.has(r.name) === inIt) continue;
+          const next = { ...r };
+          if (want.has(r.name)) next.project = name; else delete next.project;
+          await api("PUT", "routes/" + encodeURIComponent(r.name), next);
+          moved++;
+        }
+        toast("Saved project " + name + (moved ? ", and moved " + moved + (moved === 1 ? " route." : " routes.") : "."));
+        await loadConfig();
+        await projects();
+      } catch (err) { toast(err.message, true); await loadConfig(); await projects(); }
+    });
+    return f;
+  }
+
+  function editProject(g) {
+    const f = $("#project-form");
+    el(f, "name").value = g.name;
+    el(f, "name").readOnly = true;
+    el(f, "description").value = g.description || "";
+    const names = new Set(g.routes.map((r) => r.name));
+    for (const cb of f.querySelectorAll('input[name="route"]')) cb.checked = names.has(cb.value);
+    f._orig = g;
+    f.scrollIntoView({ behavior: "smooth" });
+  }
+
+  async function deleteProject(g) {
+    const n = g.routes.length;
+    const ask = n
+      ? "Delete project '" + g.name + "'? Its " + n + (n === 1 ? " route stays" : " routes stay") + " and will belong to no project."
+      : "Delete project '" + g.name + "'?";
+    if (!confirm(ask)) return;
+    try {
+      for (const r of g.routes) {
+        const next = { ...r };
+        delete next.project;
+        await api("PUT", "routes/" + encodeURIComponent(r.name), next);
+      }
+      await api("DELETE", "projects/" + encodeURIComponent(g.name));
+      toast("Deleted project " + g.name + ".");
+      if (state.project === g.name) await pickProject("");
+      else await loadConfig();
+      await projects();
+    } catch (err) { toast(err.message, true); }
   }
 
   // ---- observability ---------------------------------------------------------
@@ -383,7 +564,7 @@
   function counters(sample, route) {
     const z = { requests: 0, ok: 0, c4: 0, c5: 0, lat: new Array(BOUNDS_MS.length + 1).fill(0) };
     for (const [name, r] of Object.entries(sample.routes)) {
-      if (route && name !== route) continue;
+      if (route ? name !== route : !inProject(name)) continue;
       z.requests += r.requests;
       z.ok += r.status_2xx + r.status_3xx;
       z.c4 += r.status_4xx;
@@ -686,14 +867,14 @@
 
     const samples = obs.samples;
     const out = [];
-    const names = new Set(samples.length ? Object.keys(samples[samples.length - 1].routes) : []);
-    for (const e of obs.errors) names.add(e.route || "(no route)");
+    const names = new Set(samples.length ? Object.keys(samples[samples.length - 1].routes).filter(inProject) : []);
+    for (const e of obs.errors) if (inProject(e.route || "(no route)")) names.add(e.route || "(no route)");
     const routeList = [...names].sort();
     if (obs.route && !routeList.includes(obs.route)) obs.route = "";
 
     const controls = make("div", null, "controls");
     controls.append(
-      picker("Route", [["", "All routes"], ...routeList.map((n) => [n, n])], obs.route, (v) => { obs.route = v; }),
+      picker("Route", [["", state.project ? "All routes in " + projectLabel(state.project) : "All routes"], ...routeList.map((n) => [n, n])], obs.route, (v) => { obs.route = v; }),
       picker("Time window", [[60000, "Last minute"], [300000, "Last 5 minutes"], [900000, "Last 15 minutes"]], obs.windowMs, (v) => { obs.windowMs = Number(v); obs.pick.range = null; }),
       make("span", "Updates every " + SAMPLE_MS / 1000 + " s.", "muted small"),
     );
@@ -713,7 +894,7 @@
     const points = [];
     for (let i = 1; i < inWin.length; i++) points.push(between(inWin[i - 1], inWin[i], obs.route));
     const routeOf = (e) => e.route || "(no route)";
-    const errors = obs.errors.filter((e) => e.ts_ms >= t0 && e.ts_ms <= t1 + SAMPLE_MS && (!obs.route || routeOf(e) === obs.route));
+    const errors = obs.errors.filter((e) => e.ts_ms >= t0 && e.ts_ms <= t1 + SAMPLE_MS && (obs.route ? routeOf(e) === obs.route : inProject(routeOf(e))));
 
     // Headline numbers for the window.
     const whole = inWin.length >= 2 ? between(inWin[0], inWin[inWin.length - 1], obs.route) : null;
@@ -889,5 +1070,5 @@
     resizeTimer = setTimeout(() => { if (!$("#observability").hidden) observability(); }, 200);
   });
 
-  window.dwarpalPages = { portal, llm, plugins, settings, observability };
+  window.dwarpalPages = { projects, portal, llm, plugins, settings, observability };
 })();
