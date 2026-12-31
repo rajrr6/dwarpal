@@ -875,6 +875,8 @@ struct ReqLog {
     query: String,
     user_agent: String,
     referer: String,
+    /// `X-Forwarded-For`, kept for attack detection behind trusted proxies.
+    forwarded_for: String,
     request_id: String,
     route: Option<usize>,
     consumer: Option<String>,
@@ -903,6 +905,7 @@ impl ReqLog {
             query: String::new(),
             user_agent: String::new(),
             referer: String::new(),
+            forwarded_for: String::new(),
             request_id: String::with_capacity(32),
             route: None,
             consumer: None,
@@ -925,6 +928,7 @@ impl ReqLog {
         self.query.clear();
         self.user_agent.clear();
         self.referer.clear();
+        self.forwarded_for.clear();
         self.request_id.clear();
         self.route = None;
         self.consumer = None;
@@ -986,8 +990,13 @@ impl ReqLog {
         }
         if let Some(cfg) = rt.cfg.alerts.as_ref().and_then(|a| a.attacks.as_ref())
             && !matches!(self.outcome, "health" | "acme_challenge")
-            && let Ok(ip) = client_ip.parse::<std::net::IpAddr>()
+            && let Ok(peer) = client_ip.parse::<std::net::IpAddr>()
         {
+            let ip = crate::iplist::client_ip(
+                peer,
+                std::iter::once(self.forwarded_for.as_bytes()).filter(|v| !v.is_empty()),
+                &rt.trusted_proxies,
+            );
             shared.attacks.observe(
                 cfg,
                 &rt.attack_ignore,
@@ -1249,6 +1258,13 @@ async fn prepare<'r>(
                 .push_str(std::str::from_utf8(value).unwrap_or(""));
         } else if attacks && eq_ic(name, "referer") {
             log.referer
+                .push_str(std::str::from_utf8(value).unwrap_or(""));
+        } else if attacks && !rt.trusted_proxies.is_empty() && eq_ic(name, "x-forwarded-for") {
+            // Several headers read as one list, in order.
+            if !log.forwarded_for.is_empty() {
+                log.forwarded_for.push(',');
+            }
+            log.forwarded_for
                 .push_str(std::str::from_utf8(value).unwrap_or(""));
         } else if eq_ic(name, "x-request-id")
             && log.request_id.is_empty()

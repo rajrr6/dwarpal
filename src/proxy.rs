@@ -1190,9 +1190,17 @@ impl ProxyHttp for Gateway {
             });
         }
         if let Some(cfg) = ctx.rt.cfg.alerts.as_ref().and_then(|a| a.attacks.as_ref())
-            && let Some(ip) = ctx.client_ip
+            && let Some(peer) = ctx.client_ip
             && !matches!(outcome, "health" | "acme_challenge")
         {
+            let ip = crate::iplist::client_ip(
+                peer,
+                req.headers
+                    .get_all("x-forwarded-for")
+                    .iter()
+                    .map(|v| v.as_bytes()),
+                &ctx.rt.trusted_proxies,
+            );
             let header = |n: &str| {
                 req.headers
                     .get(n)

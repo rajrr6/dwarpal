@@ -310,7 +310,8 @@ ignore_ips = ["192.0.2.10"]       # your own scanner or monitoring
 - It catches the common attacks that show in a request's line and headers.
   It does not read bodies, and an attack that looks like normal traffic
   passes. Clients are told apart by the address that connects to the
-  gateway, so behind a load balancer the counts are per balancer.
+  gateway, or the one read past `server.trusted_proxies`: list your load
+  balancers there, or every client counts as the balancer.
 
 ## Developer portal
 
