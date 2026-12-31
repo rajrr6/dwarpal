@@ -40,12 +40,16 @@
 //! cannot reach files, the network or the clock. A call that traps, runs
 //! out, or returns an action that is not valid fails closed (500) unless the
 //! plugin's config says `fail_open`.
+//!
+//! A call that outlives its time limit is not stopped: it runs on until its
+//! fuel is spent. So the gateway runs at most [`max_running`] calls at once,
+//! counting those, and a call past that fails as a timed-out one does.
 
 use crate::config::PluginConfig;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use wasmi::{Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
@@ -275,6 +279,49 @@ fn check_removals(h: Vec<String>) -> Result<Vec<String>, String> {
 }
 
 /// The 500 a failed request plugin answers with.
+/// Plugin calls running now, the ones past their time limit included.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Most plugin calls that may run at once: four for each CPU, and at
+/// least 16.
+pub fn max_running() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .saturating_mul(4)
+            .max(16)
+    })
+}
+
+/// One running call, counted until the plugin code ends.
+struct Slot(&'static AtomicUsize);
+
+impl Slot {
+    fn take() -> Option<Slot> {
+        Slot::take_in(&RUNNING, max_running())
+    }
+
+    fn take_in(count: &'static AtomicUsize, max: usize) -> Option<Slot> {
+        let mut n = count.load(Ordering::Acquire);
+        loop {
+            if n >= max {
+                return None;
+            }
+            match count.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Slot(count)),
+                Err(seen) => n = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn failure() -> Answer {
     Answer {
         status: 500,
@@ -470,15 +517,23 @@ impl Plugins {
         }
         let route = req.route.clone();
         let me = Arc::clone(&self);
-        let job = tokio::task::spawn_blocking(move || req.run(&me));
-        match tokio::time::timeout(within, job).await {
-            Ok(Ok(action)) => action,
-            outcome => {
-                let why = if outcome.is_err() {
-                    "took too long"
-                } else {
-                    "stopped"
-                };
+        let outcome = match Slot::take() {
+            Some(slot) => {
+                let job = tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    req.run(&me)
+                });
+                match tokio::time::timeout(within, job).await {
+                    Ok(Ok(action)) => Ok(action),
+                    Ok(Err(_)) => Err("stopped"),
+                    Err(_) => Err("took too long"),
+                }
+            }
+            None => Err("could not start, as too many plugin calls are running,"),
+        };
+        match outcome {
+            Ok(action) => action,
+            Err(why) => {
                 eprintln!("dwarpal: plugins on route '{route}' {why} on a request");
                 self.timeouts.fetch_add(1, Ordering::Relaxed);
                 if open {
@@ -502,15 +557,23 @@ impl Plugins {
         }
         let route = resp.route.clone();
         let me = Arc::clone(&self);
-        let job = tokio::task::spawn_blocking(move || resp.run(&me));
-        match tokio::time::timeout(within, job).await {
-            Ok(Ok(action)) => action,
-            outcome => {
-                let why = if outcome.is_err() {
-                    "took too long"
-                } else {
-                    "stopped"
-                };
+        let outcome = match Slot::take() {
+            Some(slot) => {
+                let job = tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    resp.run(&me)
+                });
+                match tokio::time::timeout(within, job).await {
+                    Ok(Ok(action)) => Ok(action),
+                    Ok(Err(_)) => Err("stopped"),
+                    Err(_) => Err("took too long"),
+                }
+            }
+            None => Err("could not start, as too many plugin calls are running,"),
+        };
+        match outcome {
+            Ok(action) => action,
+            Err(why) => {
                 eprintln!("dwarpal: plugins on route '{route}' {why} on a response");
                 self.timeouts.fetch_add(1, Ordering::Relaxed);
                 ResponseAction {
@@ -1034,6 +1097,16 @@ mod tests {
             assert!(a.respond.is_none());
         }
         assert_eq!(p.summary().1, 0);
+    }
+
+    #[test]
+    fn running_calls_are_capped() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let held: Vec<Slot> = (0..3).map(|_| Slot::take_in(&COUNT, 3).unwrap()).collect();
+        assert!(Slot::take_in(&COUNT, 3).is_none());
+        drop(held);
+        assert_eq!(COUNT.load(Ordering::Relaxed), 0);
+        assert!(max_running() >= 16);
     }
 
     #[test]

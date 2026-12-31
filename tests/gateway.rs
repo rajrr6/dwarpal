@@ -3413,3 +3413,67 @@ timeout_ms = 200
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A keep-alive backend that answers its first request at once and then
+/// never answers, counting the request heads it reads.
+fn start_answers_once_backend() -> (u16, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&seen);
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let count = Arc::clone(&count);
+            thread::spawn(move || {
+                let mut s = s;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        buf.drain(..end + 4);
+                        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                        } else {
+                            // Takes the request and is slow to answer.
+                            thread::sleep(Duration::from_secs(5));
+                            return;
+                        }
+                    }
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// A POST that timed out on a pooled connection reached the upstream, which
+/// may act on it; it must not be sent again on a fresh connection.
+#[test]
+fn core_does_not_resend_a_post_after_a_timeout() {
+    let gw = start_gateway("core", start_echo_backend(), free_port());
+    let (backend, seen) = start_answers_once_backend();
+    add_route(
+        &gw,
+        "once",
+        &format!(
+            r#"{{"name":"once","targets":["127.0.0.1:{backend}"],"health_check_interval_secs":0,"read_timeout_secs":1}}"#
+        ),
+    );
+    // The first request leaves the connection in the pool.
+    let r = raw(
+        gw.port,
+        b"GET /once/a HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    );
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    let r = raw(
+        gw.port,
+        b"POST /once/pay HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    );
+    assert!(r.starts_with("HTTP/1.1 504"), "{r}");
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(seen.load(Ordering::SeqCst), 2, "the POST was sent again");
+}

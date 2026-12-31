@@ -34,6 +34,7 @@
 //! compare the tag in constant time.
 
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const HEADER: &str = "x-dwarpal-signature";
@@ -65,6 +66,41 @@ pub fn sign_at(
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
     let tag = ring::hmac::sign(&key, msg.as_bytes());
     format!("t={t},v1={}", hex::encode(tag.as_ref()))
+}
+
+/// Most bytes the request bodies read whole for `sign_body` may hold
+/// together. Each request takes room for its body before reading it (its
+/// length, or `sign_body_max_bytes` when it is chunked); past this, a
+/// request gets 503 rather than letting many large bodies use up memory.
+pub const MAX_BUFFERED_BYTES: usize = 256 * 1024 * 1024;
+
+static BUFFERED: AtomicUsize = AtomicUsize::new(0);
+
+/// Room for one signed request body, given back when dropped.
+#[derive(Debug)]
+pub struct BodyPermit(usize);
+
+impl Drop for BodyPermit {
+    fn drop(&mut self) {
+        BUFFERED.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Room for a body of `bytes`, or `None` while the bodies in progress
+/// already hold [`MAX_BUFFERED_BYTES`].
+pub fn reserve_body(bytes: usize) -> Option<BodyPermit> {
+    reserve_in(&BUFFERED, bytes, MAX_BUFFERED_BYTES).map(|()| BodyPermit(bytes))
+}
+
+fn reserve_in(held: &AtomicUsize, bytes: usize, cap: usize) -> Option<()> {
+    let mut now = held.load(Ordering::Relaxed);
+    loop {
+        let next = now.checked_add(bytes).filter(|&n| n <= cap)?;
+        match held.compare_exchange_weak(now, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(()),
+            Err(seen) => now = seen,
+        }
+    }
 }
 
 /// The `content-digest` value of a body: its SHA-256, base64, as RFC 9530
@@ -161,6 +197,19 @@ pub fn sign(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_room_is_capped_and_given_back() {
+        let held = AtomicUsize::new(0);
+        assert!(reserve_in(&held, 60, 100).is_some());
+        assert!(reserve_in(&held, 40, 100).is_some());
+        assert!(reserve_in(&held, 1, 100).is_none());
+        held.fetch_sub(40, Ordering::Relaxed);
+        assert!(reserve_in(&held, 30, 100).is_some());
+        assert!(reserve_in(&held, usize::MAX, 100).is_none());
+        let p = reserve_body(10).unwrap();
+        drop(p);
+    }
 
     #[test]
     fn signs_a_known_vector() {
