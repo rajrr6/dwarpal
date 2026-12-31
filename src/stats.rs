@@ -101,8 +101,8 @@ pub struct RouteSnapshot {
     #[serde(skip)]
     pub total_micros: u64,
     /// Requests per latency bucket of `LATENCY_BOUNDS`, not cumulative; the
-    /// last entry is for requests slower than every bound.
-    #[serde(skip)]
+    /// last entry is for requests slower than every bound. The dashboard's
+    /// Observability tab reads latency percentiles from it.
     pub latency: Vec<u64>,
 }
 
@@ -415,6 +415,18 @@ mod tests {
         assert_eq!(a.avg_ms, 2.0);
         assert!(snap.routes.iter().any(|r| r.route == NO_ROUTE));
         assert_eq!(snap.recent[0].status, 404, "newest first");
+    }
+
+    #[test]
+    fn snapshot_json_carries_the_latency_buckets() {
+        let s = Stats::new();
+        s.record(req(Some("a"), 200, "proxied"));
+        let v = serde_json::to_value(s.snapshot()).unwrap();
+        let buckets = v["routes"][0]["latency"].as_array().unwrap();
+        assert_eq!(buckets.len(), LATENCY_BOUNDS.len() + 1);
+        // 2 ms falls in the bucket that ends at 2.5 ms.
+        assert_eq!(buckets[2], 1);
+        assert!(v["routes"][0].get("total_micros").is_none());
     }
 
     #[test]

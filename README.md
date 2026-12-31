@@ -136,6 +136,7 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Portal | invite API users (the link is shown once), list open invites, revoke them |
 | LLM | each LLM route's token limits, providers (and whether each key variable is set) and redaction, plus tokens used per route and key |
 | Plugins | each plugin's routes, hooks, fuel and timeout, with calls, failures and timeouts |
+| Observability | live charts of requests per second by status class, latency (p50, p95, p99) and refused or failed requests, for all routes or one, over the last 1, 5 or 15 minutes, with a per-route table of the same window |
 | Settings | version, config file path, reload from file, metrics, tracing, the rate-limit store and every certificate with its names and dates |
 
 Security notes:
@@ -170,7 +171,7 @@ Security notes:
 |---|---|
 | `GET /api/status` | version, config file, counts |
 | `GET /api/config` | current config (without key hashes or other secrets) |
-| `GET /api/stats` | counters per route and the last 200 requests |
+| `GET /api/stats` | counters and latency buckets per route, and the last 200 requests |
 | `GET /api/health` | health of every upstream target |
 | `GET /api/llm/usage` | tokens, requests and refusals per LLM route and consumer |
 | `GET /api/plugins` | each plugin with its calls and failures, and the total of plugin timeouts |
