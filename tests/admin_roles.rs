@@ -378,6 +378,33 @@ async fn security_role_manages_policy_not_routes() {
         .status,
         403
     );
+    // Their project's policy, yes; another's or the global one, no.
+    let r = call(&a, &sam, "PUT", "/api/policies/projects/web", json!({})).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        call(&a, &sam, "PUT", "/api/policies/projects/pay", json!({}))
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        call(&a, &sam, "PUT", "/api/policies/global", json!({}))
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        call(
+            &a,
+            &tok("ed"),
+            "PUT",
+            "/api/policies/projects/pay",
+            json!({})
+        )
+        .await
+        .status,
+        403
+    );
     // An Owner may.
     let r = call(&a, &tok("olga"), "DELETE", "/api/attacks", Value::Null).await;
     assert_eq!(r.status, 200);

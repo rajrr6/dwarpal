@@ -264,3 +264,21 @@ button:disabled { opacity: .6; cursor: default; }
   .login-card { margin-top: 4vh; padding: 24px 20px; }
   .toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
 }
+
+/* Policies tab */
+.policy-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; margin-top: 8px; align-items: start; }
+.policy-card .grid { grid-template-columns: 1fr 1fr; border: none; padding: 0; box-shadow: none; background: none; }
+.policy-card .grid > label:first-child { grid-column: 1 / -1; }
+td strong + .small { white-space: nowrap; }
+.policy-card h3 { margin: 0 0 2px; }
+.policy-head { margin-bottom: 10px; }
+.policy-head p { margin: 0; }
+.policy-effective { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 6px 0 10px; font-size: 13px; background: none; border: none; box-shadow: none; padding: 0; }
+.policy-card details summary { cursor: pointer; color: var(--accent); font-weight: 550; margin-top: 4px; }
+.policy-card details[open] summary { margin-bottom: 12px; }
+fieldset.kinds { grid-column: 1 / -1; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 12px; }
+fieldset.kinds[hidden] { display: none; }
+fieldset.kinds legend { font-size: 12px; font-weight: 550; color: var(--muted); padding: 0 4px; }
+fieldset.kinds label.check { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--fg); }
+td button + button { margin-left: 6px; }
+@media (max-width: 600px) { .policy-grid { grid-template-columns: 1fr; } .policy-card .grid { grid-template-columns: 1fr; } }

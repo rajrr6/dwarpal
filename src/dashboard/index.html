@@ -10,6 +10,7 @@
 <script src="/pages.js" defer></script>
 <script src="/alerts.js" defer></script>
 <script src="/security.js" defer></script>
+<script src="/policies.js" defer></script>
 <script src="/access.js" defer></script>
 </head>
 <body>
@@ -31,6 +32,7 @@
     <button data-tab="observability">Observability</button>
     <button data-tab="alerts">Alerts</button>
     <button data-tab="security">Security</button>
+    <button data-tab="policies">Policies</button>
     <button data-tab="settings">Settings</button>
     <button data-tab="users" hidden>Users</button>
     <button data-tab="history" hidden>History</button>
@@ -188,6 +190,12 @@
     <h2>Security</h2>
     <p class="lede">Attacks spotted in the traffic, such as SQL injection, probes for secret files and password guessing, emailed as they happen.</p>
     <div id="security-body"></div>
+  </section>
+
+  <section id="policies" class="tab" hidden>
+    <h2>Policies</h2>
+    <p class="lede">Settings for many routes at once: a global policy, one per project, and templates to start them from.</p>
+    <div id="policies-body"></div>
   </section>
 
   <section id="users" class="tab" hidden>
