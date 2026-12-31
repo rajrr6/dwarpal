@@ -286,6 +286,38 @@ counts in `exchange` for every try; the Pingora engine counts in
 pooled connection the target had closed) and `upstream_response_filter`.
 An upstream without `circuit_breaker` pays nothing.
 
+### Idempotency keys
+
+`src/idempotency.rs` keeps, per route and consumer (`api_key:alice`,
+`jwt:<issuer>:sub`, or `ip:<peer>` on an open route), each key's request
+fingerprint (SHA-256 over method, path and query, body) and state: in
+progress, done with the answer, or unknown. A request with a key is read
+whole first, like `sign_body` (on the Pingora engine, up to 64 KiB). Then:
+
+- a new key is marked in progress and the request goes on; the answer's
+  status, end-to-end headers and body are teed off as they pass to the
+  client (the fast core through the same tap the LLM token counter uses,
+  Pingora in `upstream_response_body_filter`), and kept once the body is
+  through;
+- the same key and fingerprint is answered from the kept answer with
+  `idempotent-replayed: true`;
+- a different fingerprint gets 422, a key in progress 409.
+
+The failure cases are what make it safe for payments. If no target could
+be connected to (refused, connect timeout, no healthy target) nothing was
+sent, so the key is freed and a retry goes through. Any other failure
+after the request was sent (a read timeout, a reset mid-answer, an answer
+too large to keep) marks the key unknown, and retries get 409 until it
+expires: the upstream may have carried the request out, and only the
+client can find out. A dropped ticket defaults to unknown, so a panic or
+cancelled task can never free a key that reached the upstream.
+
+The store holds at most 100,000 keys and 256 MiB of answers, dropping
+expired keys first and then the oldest finished ones; keys in progress are
+never dropped. It lives in `Shared`, so a config reload keeps it, and in
+one gateway's memory: a fleet needs a consumer's requests on one gateway
+until keys can be shared.
+
 ### Canary releases and mirroring
 
 A route's `canary` is decided once per request, before a target is

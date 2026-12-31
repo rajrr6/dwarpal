@@ -270,6 +270,7 @@ mod tests {
             compress: None,
             canary: None,
             mirror: None,
+            idempotency: None,
         }
     }
 

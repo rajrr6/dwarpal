@@ -39,6 +39,10 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   health checks**, a **circuit breaker** that takes a failing target out
   at once, connect and read timeouts, and retries on another target for
   safe methods.
+- **Idempotency keys** per route: a retried POST with the same
+  `Idempotency-Key` is answered from the first request's answer, so a
+  payment is never charged twice; the same key for a different request,
+  or while the first is still running, is refused.
 - **Canary releases and request mirroring** per route: send a share of the
   traffic to a new release, optionally keeping each client on one side or
   letting a header choose, and copy a share of requests to a shadow
@@ -713,6 +717,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `strip_prefix` | remove `path_prefix` before forwarding |
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
+| | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. Keys live in each gateway's memory (at most 100,000 keys and 256 MiB of answers). Not on LLM routes |
 | | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. The fast core copies requests whose body it holds whole (up to 64 KiB, or a signed body); the Pingora engine copies GET, HEAD and OPTIONS without a body. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |

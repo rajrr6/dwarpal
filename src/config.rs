@@ -1295,6 +1295,49 @@ pub struct RouteConfig {
     /// and ignores its answers, to try a new release on real traffic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<Mirror>,
+    /// Answers a retried request from the first one's answer, by the
+    /// client's idempotency key, so a payment is never made twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency: Option<Idempotency>,
+}
+
+/// Idempotency keys on a route.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Idempotency {
+    /// The request header with the key.
+    #[serde(default = "default_idem_header")]
+    pub header: String,
+    /// Methods keys apply to.
+    #[serde(default = "default_idem_methods")]
+    pub methods: Vec<String>,
+    /// Seconds a key and its answer are kept.
+    #[serde(default = "default_idem_ttl")]
+    pub ttl_secs: u64,
+    /// Refuse requests of these methods that have no key, with 400.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    /// Largest request body, and largest answer kept. A larger request is
+    /// refused with 413; a larger answer is passed on but not kept, so the
+    /// key's outcome is unknown and a retry gets 409.
+    #[serde(default = "default_idem_max")]
+    pub max_body_bytes: usize,
+}
+
+fn default_idem_header() -> String {
+    "idempotency-key".to_string()
+}
+
+fn default_idem_methods() -> Vec<String> {
+    vec!["POST".to_string(), "PATCH".to_string()]
+}
+
+fn default_idem_ttl() -> u64 {
+    86_400
+}
+
+fn default_idem_max() -> usize {
+    1024 * 1024
 }
 
 /// A canary release: part of a route's traffic to another upstream.
@@ -2445,6 +2488,42 @@ impl Config {
                 if llm_route {
                     return err(format!(
                         "route '{}' is an LLM route, which picks upstreams by model; it can't have a canary",
+                        r.name
+                    ));
+                }
+            }
+            if let Some(i) = &r.idempotency {
+                if http::HeaderName::from_bytes(i.header.as_bytes()).is_err() {
+                    return err(format!(
+                        "route '{}' idempotency header '{}' is not a header name",
+                        r.name, i.header
+                    ));
+                }
+                if i.methods.is_empty()
+                    || i.methods
+                        .iter()
+                        .any(|m| m.is_empty() || !m.bytes().all(|b| b.is_ascii_uppercase()))
+                {
+                    return err(format!(
+                        "route '{}' idempotency methods must be upper-case method names, like POST",
+                        r.name
+                    ));
+                }
+                if !(1..=7 * 86_400).contains(&i.ttl_secs) {
+                    return err(format!(
+                        "route '{}' idempotency ttl_secs must be 1 to 604800 (7 days)",
+                        r.name
+                    ));
+                }
+                if !(1..=16 * 1024 * 1024).contains(&i.max_body_bytes) {
+                    return err(format!(
+                        "route '{}' idempotency max_body_bytes must be 1 to 16777216 (16 MiB)",
+                        r.name
+                    ));
+                }
+                if llm_route {
+                    return err(format!(
+                        "route '{}' is an LLM route; idempotency keys are not supported there",
                         r.name
                     ));
                 }
@@ -3651,6 +3730,18 @@ listen = "127.0.0.1:8080"
         let cfg = Config::from_toml(&ok).unwrap();
         assert!(cfg.routes.iter().any(|r| r.canary.is_some()), "{ok}");
         assert_eq!(Config::from_toml(&cfg.to_toml().unwrap()).unwrap(), cfg);
+        let i = Config::from_toml(&with("idempotency = {}")).unwrap();
+        let i = i
+            .routes
+            .iter()
+            .find_map(|r| r.idempotency.as_ref())
+            .unwrap();
+        assert_eq!(i.header, "idempotency-key");
+        assert_eq!(i.methods, ["POST", "PATCH"]);
+        assert_eq!(
+            (i.ttl_secs, i.required, i.max_body_bytes),
+            (86_400, false, 1 << 20)
+        );
         let m = Config::from_toml(&with("mirror = { upstream = \"v2\" }")).unwrap();
         assert_eq!(
             m.routes
@@ -3684,6 +3775,11 @@ listen = "127.0.0.1:8080"
             ),
             ("mirror = { upstream = \"users\" }", "real traffic"),
             ("mirror = { upstream = \"v2\", percent = 0 }", "1 to 100"),
+            ("idempotency = { header = \"a b\" }", "not a header name"),
+            ("idempotency = { methods = [] }", "upper-case"),
+            ("idempotency = { methods = [\"post\"] }", "upper-case"),
+            ("idempotency = { ttl_secs = 0 }", "ttl_secs"),
+            ("idempotency = { max_body_bytes = 0 }", "max_body_bytes"),
         ] {
             let e = Config::from_toml(&with(extra)).unwrap_err().0;
             assert!(e.contains(says), "{extra}: {e}");

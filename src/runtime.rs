@@ -360,6 +360,8 @@ pub struct Shared {
     pub alerts: crate::alerts::Board,
     /// Attacks seen in the traffic, for email and the dashboard.
     pub attacks: crate::attacks::Detector,
+    /// Idempotency keys and their answers, kept across reloads.
+    pub idempotency: Arc<crate::idempotency::Store>,
     /// Where admin changes are saved. `None` keeps changes in memory only.
     pub config_path: Option<PathBuf>,
     /// One config change at a time, so no change is lost.
@@ -382,6 +384,7 @@ impl Shared {
             stats: Stats::new(),
             alerts: crate::alerts::Board::default(),
             attacks: crate::attacks::Detector::default(),
+            idempotency: Arc::new(crate::idempotency::Store::new()),
             config_path,
             write_lock: tokio::sync::Mutex::new(()),
             file_hash: std::sync::Mutex::new(file_hash),

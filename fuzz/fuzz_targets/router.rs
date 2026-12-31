@@ -38,6 +38,7 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         compress: None,
         canary: None,
         mirror: None,
+        idempotency: None,
     }
 }
 
