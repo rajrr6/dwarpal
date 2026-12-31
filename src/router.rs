@@ -267,6 +267,7 @@ mod tests {
             redirect: None,
             https_only: false,
             max_body_bytes: None,
+            compress: None,
         }
     }
 

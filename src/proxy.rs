@@ -371,6 +371,26 @@ impl ProxyHttp for Gateway {
         }
     }
 
+    /// Turns on Pingora's response compression for a route that compresses,
+    /// before its compression module reads `accept-encoding`.
+    async fn early_request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<()> {
+        let req = session.req_header();
+        if let RouteMatch::Found(i) =
+            ctx.rt
+                .router
+                .find(request_host(req), req.method.as_str(), req.uri.path())
+            && ctx.rt.shapes[i].as_ref().is_some_and(|s| s.has_compress())
+            && let Some(c) = session
+                .downstream_modules_ctx
+                .get_mut::<pingora::modules::http::compression::ResponseCompression>()
+        {
+            // Gzip only: Pingora 0.9 ends a brotli stream without its last
+            // block, which clients can't decode.
+            c.adjust_algorithm_level(pingora::protocols::http::compression::Algorithm::Gzip, 6);
+        }
+        Ok(())
+    }
+
     /// Runs before any upstream work. Returning `Ok(true)` means the gateway
     /// already answered the client.
     async fn request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
@@ -1130,7 +1150,7 @@ impl ProxyHttp for Gateway {
 
     async fn response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
@@ -1176,6 +1196,33 @@ impl ProxyHttp for Gateway {
                 .collect::<Vec<_>>();
             let a = s.response(ctx.origin.as_deref(), &headers);
             action = Some(crate::shaping::merge_response(a, action));
+        }
+        // Pingora compresses (turned on in `early_request_filter`); turn it
+        // off for an answer the route's rules leave as it is.
+        if let Some(s) = ctx
+            .route
+            .and_then(|i| rt.shapes[i].as_ref())
+            .filter(|s| s.has_compress())
+        {
+            let headers = upstream_response
+                .headers
+                .iter()
+                .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
+                .collect::<Vec<_>>();
+            let accept = session
+                .req_header()
+                .headers
+                .get("accept-encoding")
+                .and_then(|v| v.to_str().ok());
+            if s.compression(accept, upstream_response.status.as_u16(), &headers)
+                .is_none()
+                && let Some(c) = session
+                    .downstream_modules_ctx
+                    .get_mut::<pingora::modules::http::compression::ResponseCompression>(
+                )
+            {
+                c.adjust_level(0);
+            }
         }
         if let Some(a) = action {
             for n in &a.remove_headers {

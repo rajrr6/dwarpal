@@ -30,6 +30,9 @@
 //!
 //! [route.response_headers]
 //! remove = ["server", "x-powered-by"]
+//!
+//! [route.compress]
+//! min_bytes = 1024
 //! ```
 
 use std::collections::BTreeMap;
@@ -123,6 +126,140 @@ pub struct RedirectConfig {
 
 fn default_redirect_status() -> u16 {
     308
+}
+
+/// Compress responses for clients that accept it: brotli or gzip.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompressConfig {
+    /// Smaller answers (by `content-length`) go as they are. Default 1024.
+    #[serde(default = "default_min_bytes")]
+    pub min_bytes: u64,
+    /// Content types to compress, such as `text/html` or `text/*`. Empty:
+    /// text, JSON, JavaScript, XML and SVG.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
+}
+
+fn default_min_bytes() -> u64 {
+    1024
+}
+
+const DEFAULT_TYPES: &[&str] = &[
+    "text/*",
+    "application/json",
+    "application/javascript",
+    "application/xml",
+    "application/x-ndjson",
+    "application/graphql-response+json",
+    "image/svg+xml",
+];
+
+/// A content coding the gateway writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    Br,
+    Gzip,
+}
+
+impl Encoding {
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Br => "br",
+            Encoding::Gzip => "gzip",
+        }
+    }
+
+    /// The coding a client's `accept-encoding` prefers among the two,
+    /// brotli first when both are equally welcome.
+    pub fn pick(accept: &str) -> Option<Encoding> {
+        let (mut br, mut gzip, mut star) = (None, None, None);
+        for item in accept.split(',') {
+            let mut parts = item.split(';');
+            let name = parts.next().unwrap_or("").trim();
+            let q = parts
+                .find_map(|p| p.trim().strip_prefix("q=").or(p.trim().strip_prefix("Q=")))
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                .unwrap_or(1.0);
+            if name.eq_ignore_ascii_case("br") {
+                br = Some(q);
+            } else if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
+                gzip = Some(q);
+            } else if name == "*" {
+                star = Some(q);
+            }
+        }
+        let br = br.or(star).unwrap_or(0.0);
+        let gzip = gzip.or(star).unwrap_or(0.0);
+        if br <= 0.0 && gzip <= 0.0 {
+            None
+        } else if br >= gzip {
+            Some(Encoding::Br)
+        } else {
+            Some(Encoding::Gzip)
+        }
+    }
+}
+
+/// Compresses one response body as it streams. Each piece is flushed, so
+/// a streamed answer (server-sent events, say) still arrives piece by
+/// piece.
+pub enum Encoder {
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    Br(Box<brotli::CompressorWriter<Vec<u8>>>),
+}
+
+impl Encoder {
+    pub fn new(e: Encoding) -> Encoder {
+        match e {
+            Encoding::Gzip => Encoder::Gzip(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::new(6),
+            )),
+            // Quality 4 and a 4 MiB window: fast enough for a proxy, and
+            // still well ahead of gzip on text.
+            Encoding::Br => Encoder::Br(Box::new(brotli::CompressorWriter::new(
+                Vec::new(),
+                16 * 1024,
+                4,
+                22,
+            ))),
+        }
+    }
+
+    /// Compresses `data` and returns what is ready to send.
+    pub fn feed(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        use std::io::Write;
+        match self {
+            Encoder::Gzip(g) => {
+                g.write_all(data)?;
+                g.flush()?;
+                Ok(std::mem::take(g.get_mut()))
+            }
+            Encoder::Br(b) => {
+                b.write_all(data)?;
+                b.flush()?;
+                Ok(std::mem::take(b.get_mut()))
+            }
+        }
+    }
+
+    /// Ends the stream and returns the last bytes.
+    pub fn finish(self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Encoder::Gzip(g) => g.finish(),
+            Encoder::Br(b) => Ok(b.into_inner()),
+        }
+    }
+}
+
+fn type_matches(pattern: &str, ctype: &str) -> bool {
+    match pattern.strip_suffix("/*") {
+        Some(major) => ctype
+            .split_once('/')
+            .is_some_and(|(m, _)| m.eq_ignore_ascii_case(major)),
+        None => pattern.eq_ignore_ascii_case(ctype),
+    }
 }
 
 /// Request headers shaping may not touch: framing, hop-by-hop headers and
@@ -271,6 +408,18 @@ pub fn check(r: &RouteConfig, api_key_header: &str, consumer_header: &str) -> Re
             return Err("redirect.to must be a path or an http(s) URL, without spaces".into());
         }
     }
+    if let Some(c) = &r.compress {
+        for t in &c.types {
+            let ok = t
+                .split_once('/')
+                .is_some_and(|(a, b)| token(a) && (b == "*" || token(b)));
+            if !ok {
+                return Err(format!(
+                    "compress type '{t}' must look like text/html or text/*"
+                ));
+            }
+        }
+    }
     if r.max_body_bytes == Some(0) {
         return Err("max_body_bytes must be at least 1".into());
     }
@@ -290,6 +439,7 @@ pub struct Shape {
     https_only: bool,
     prefix: String,
     max_body: Option<u64>,
+    compress: Option<CompressConfig>,
 }
 
 /// What a request looks like to `Shape::early`.
@@ -326,6 +476,7 @@ impl Shape {
             && r.redirect.is_none()
             && !r.https_only
             && r.max_body_bytes.is_none()
+            && r.compress.is_none()
         {
             return Ok(None);
         }
@@ -357,6 +508,7 @@ impl Shape {
             https_only: r.https_only,
             prefix: r.path_prefix.clone(),
             max_body: r.max_body_bytes,
+            compress: r.compress.clone(),
         }))
     }
 
@@ -373,6 +525,59 @@ impl Shape {
 
     pub fn has_request_rules(&self) -> bool {
         !self.request.is_empty()
+    }
+
+    pub fn has_compress(&self) -> bool {
+        self.compress.is_some()
+    }
+
+    /// The smallest answer worth compressing, when the route compresses.
+    pub fn compress_min_bytes(&self) -> Option<u64> {
+        self.compress.as_ref().map(|c| c.min_bytes)
+    }
+
+    /// The coding to compress this answer with, if any: the route
+    /// compresses, the client accepts it, and the answer is an
+    /// uncompressed body of a listed type, large enough, that the upstream
+    /// didn't ask to keep as is.
+    pub fn compression(
+        &self,
+        accept: Option<&str>,
+        status: u16,
+        headers: &[(&str, &str)],
+    ) -> Option<Encoding> {
+        let c = self.compress.as_ref()?;
+        if status < 200 || matches!(status, 204 | 206 | 304) {
+            return None;
+        }
+        let enc = Encoding::pick(accept?)?;
+        let get = |n: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(n))
+                .map(|(_, v)| v.trim())
+        };
+        if get("content-encoding").is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+            || get("content-range").is_some()
+            || get("cache-control").is_some_and(|v| v.to_ascii_lowercase().contains("no-transform"))
+        {
+            return None;
+        }
+        if get("content-length")
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|n| n < c.min_bytes.max(1))
+        {
+            return None;
+        }
+        let ctype = get("content-type")?.split(';').next().unwrap_or("").trim();
+        let listed = if c.types.is_empty() {
+            DEFAULT_TYPES.iter().any(|t| type_matches(t, ctype))
+                || ctype.ends_with("+json")
+                || ctype.ends_with("+xml")
+        } else {
+            c.types.iter().any(|t| type_matches(t, ctype))
+        };
+        listed.then_some(enc)
     }
 
     pub fn has_response_rules(&self) -> bool {
@@ -566,6 +771,55 @@ impl Shape {
             }
         }
         a
+    }
+}
+
+/// The header changes a compressed answer needs, added to `a`: no length
+/// (the body goes chunked), the coding, `vary: accept-encoding`, and a
+/// strong ETag made weak, since the bytes differ.
+pub fn compressed_headers(enc: Encoding, headers: &[(&str, &str)], a: &mut ResponseAction) {
+    a.remove_headers.push("content-length".into());
+    a.remove_headers.push("transfer-encoding".into());
+    a.remove_headers.push("content-encoding".into());
+    a.set_headers
+        .retain(|(n, _)| !n.eq_ignore_ascii_case("content-encoding"));
+    a.set_headers
+        .push(("content-encoding".into(), enc.name().into()));
+    let vary_has = |v: &str| {
+        v.split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case("accept-encoding") || t.trim() == "*")
+    };
+    if let Some((_, v)) = a
+        .set_headers
+        .iter_mut()
+        .find(|(n, _)| n.eq_ignore_ascii_case("vary"))
+    {
+        if !vary_has(v) {
+            v.push_str(", accept-encoding");
+        }
+    } else {
+        let old: Vec<&str> = headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("vary"))
+            .map(|(_, v)| *v)
+            .collect();
+        if !old.iter().any(|v| vary_has(v)) {
+            let mut v = old.join(", ");
+            if !v.is_empty() {
+                v.push_str(", ");
+            }
+            v.push_str("accept-encoding");
+            a.set_headers.push(("vary".into(), v));
+        }
+    }
+    if !a
+        .set_headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("etag"))
+        && let Some((_, e)) = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("etag"))
+        && !e.starts_with("W/")
+    {
+        a.set_headers.push(("etag".into(), format!("W/{e}")));
     }
 }
 
@@ -881,6 +1135,87 @@ mod tests {
         assert!(check(&r, "k", "c").is_err());
         let r = route("[redirect]\nto = \"/x\"\nstatus = 200\n");
         assert!(check(&r, "k", "c").is_err());
+    }
+
+    #[test]
+    fn picks_a_coding() {
+        assert_eq!(Encoding::pick("gzip, deflate, br"), Some(Encoding::Br));
+        assert_eq!(Encoding::pick("gzip"), Some(Encoding::Gzip));
+        assert_eq!(Encoding::pick("br;q=0, gzip;q=0.5"), Some(Encoding::Gzip));
+        assert_eq!(Encoding::pick("identity"), None);
+        assert_eq!(Encoding::pick("*"), Some(Encoding::Br));
+        assert_eq!(Encoding::pick("gzip;q=0"), None);
+    }
+
+    #[test]
+    fn compresses_only_what_it_should() {
+        let s = shape("[compress]\nmin_bytes = 100\n");
+        let json = [("content-type", "application/json; charset=utf-8")];
+        assert_eq!(
+            s.compression(Some("gzip"), 200, &json),
+            Some(Encoding::Gzip)
+        );
+        assert_eq!(s.compression(None, 200, &json), None);
+        assert_eq!(s.compression(Some("gzip"), 206, &json), None);
+        let small = [("content-type", "text/html"), ("content-length", "99")];
+        assert_eq!(s.compression(Some("br"), 200, &small), None);
+        let done = [("content-type", "text/html"), ("content-encoding", "gzip")];
+        assert_eq!(s.compression(Some("br"), 200, &done), None);
+        let png = [("content-type", "image/png")];
+        assert_eq!(s.compression(Some("br"), 200, &png), None);
+        let keep = [
+            ("content-type", "text/html"),
+            ("cache-control", "no-transform"),
+        ];
+        assert_eq!(s.compression(Some("br"), 200, &keep), None);
+        let problem = [("content-type", "application/problem+json")];
+        assert_eq!(s.compression(Some("br"), 500, &problem), Some(Encoding::Br));
+
+        let mut a = ResponseAction::default();
+        compressed_headers(
+            Encoding::Gzip,
+            &[("etag", "\"abc\""), ("vary", "origin")],
+            &mut a,
+        );
+        assert!(
+            a.set_headers
+                .contains(&("content-encoding".into(), "gzip".into()))
+        );
+        assert!(
+            a.set_headers
+                .contains(&("vary".into(), "origin, accept-encoding".into()))
+        );
+        assert!(a.set_headers.contains(&("etag".into(), "W/\"abc\"".into())));
+        assert!(a.remove_headers.contains(&"content-length".into()));
+    }
+
+    #[test]
+    fn encoders_round_trip() {
+        use std::io::Read;
+        let text = "hello hello hello hello ".repeat(100);
+        for e in [Encoding::Gzip, Encoding::Br] {
+            let mut enc = Encoder::new(e);
+            let mut out = enc.feed(&text.as_bytes()[..1000]).unwrap();
+            // Flushed: the first piece can be decoded before the end.
+            assert!(!out.is_empty());
+            out.extend(enc.feed(&text.as_bytes()[1000..]).unwrap());
+            out.extend(enc.finish().unwrap());
+            assert!(out.len() < text.len() / 4);
+            let mut back = String::new();
+            match e {
+                Encoding::Gzip => {
+                    flate2::read::GzDecoder::new(&out[..])
+                        .read_to_string(&mut back)
+                        .unwrap();
+                }
+                Encoding::Br => {
+                    brotli::Decompressor::new(&out[..], 4096)
+                        .read_to_string(&mut back)
+                        .unwrap();
+                }
+            }
+            assert_eq!(back, text);
+        }
     }
 
     #[test]

@@ -1494,6 +1494,10 @@ async fn prepare<'r>(
         }
     }
     let origin = origin.map(str::to_string);
+    let accept_encoding = shape
+        .filter(|s| s.has_compress())
+        .and_then(|_| find_header("accept-encoding"))
+        .map(str::to_string);
 
     // API key or token, and rate limit, as in the Pingora engine.
     let mut consumer_limit = None;
@@ -1895,6 +1899,7 @@ async fn prepare<'r>(
         plugins,
         shape,
         origin,
+        accept_encoding,
     })
 }
 
@@ -1981,15 +1986,24 @@ async fn plugin_response(
 
 /// The route's response header changes and CORS headers, with the
 /// plugins' (which win where both set one).
+///
+/// With `accept` (the request's `accept-encoding`, `None` when the answer
+/// can't be compressed here), also the coding to compress the body with;
+/// the header changes that needs are in the action then.
 fn shape_response(
     shape: Option<&crate::shaping::Shape>,
     origin: Option<&str>,
+    accept: Option<&str>,
+    status: u16,
     buf: &[u8],
     hdrs: &[Hdr],
     plugin: Option<crate::plugins::ResponseAction>,
-) -> Option<crate::plugins::ResponseAction> {
-    let Some(s) = shape.filter(|s| s.has_response_rules()) else {
-        return plugin;
+) -> (
+    Option<crate::plugins::ResponseAction>,
+    Option<crate::shaping::Encoding>,
+) {
+    let Some(s) = shape.filter(|s| s.has_response_rules() || s.has_compress()) else {
+        return (plugin, None);
     };
     let headers = hdrs
         .iter()
@@ -2000,10 +2014,158 @@ fn shape_response(
             ))
         })
         .collect::<Vec<_>>();
-    Some(crate::shaping::merge_response(
-        s.response(origin, &headers),
-        plugin,
-    ))
+    let mut action = if s.has_response_rules() {
+        Some(crate::shaping::merge_response(
+            s.response(origin, &headers),
+            plugin,
+        ))
+    } else {
+        plugin
+    };
+    let enc = accept.and_then(|_| s.compression(accept, status, &headers));
+    if let Some(e) = enc {
+        crate::shaping::compressed_headers(e, &headers, action.get_or_insert_default());
+    }
+    (action, enc)
+}
+
+/// Reads a body piece by piece, framing taken off.
+struct Pieces {
+    framing: Framing,
+    chunked: Chunked,
+    done: bool,
+}
+
+impl Pieces {
+    fn new(framing: Framing) -> Pieces {
+        Pieces {
+            framing,
+            chunked: Chunked::default(),
+            done: matches!(framing, Framing::None | Framing::Length(0)),
+        }
+    }
+
+    /// The next piece of the body, or `None` at its end. Bytes past the
+    /// body stay in `buf`.
+    async fn next<R: AsyncRead + Unpin>(
+        &mut self,
+        src: &mut R,
+        buf: &mut BytesMut,
+        read_in: Duration,
+    ) -> io::Result<Option<Bytes>> {
+        loop {
+            if self.done {
+                return Ok(None);
+            }
+            match &mut self.framing {
+                Framing::None => self.done = true,
+                Framing::Length(left) => {
+                    if !buf.is_empty() {
+                        let take = (*left).min(buf.len() as u64) as usize;
+                        *left -= take as u64;
+                        self.done = *left == 0;
+                        return Ok(Some(buf.split_to(take).freeze()));
+                    }
+                    read_more(src, buf, read_in).await?;
+                }
+                Framing::Chunked => {
+                    if !buf.is_empty() {
+                        let mut data = BytesMut::new();
+                        let n = self
+                            .chunked
+                            .decode(buf, &mut |d| data.extend_from_slice(d))
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        buf.advance(n);
+                        self.done = self.chunked.done();
+                        if !data.is_empty() {
+                            return Ok(Some(data.freeze()));
+                        }
+                        if self.done {
+                            return Ok(None);
+                        }
+                    }
+                    read_more(src, buf, read_in).await?;
+                }
+                Framing::UntilClose => {
+                    if !buf.is_empty() {
+                        return Ok(Some(buf.split().freeze()));
+                    }
+                    buf.reserve(16 * 1024);
+                    let n = timeout(read_in, src.read_buf(buf))
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read timed out"))??;
+                    if n == 0 {
+                        self.done = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sends an upstream body to an HTTP/1.1 client compressed, chunked.
+async fn compressed_h1<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    enc: crate::shaping::Encoding,
+    framing: Framing,
+    src: &mut R,
+    buf: &mut BytesMut,
+    dst: &mut W,
+    read_in: Duration,
+    mut llm: Option<&mut LlmGuard<'_>>,
+) -> io::Result<()> {
+    let mut e = crate::shaping::Encoder::new(enc);
+    let mut pieces = Pieces::new(framing);
+    let mut out = Vec::new();
+    while let Some(p) = pieces.next(src, buf, read_in).await? {
+        if let Some(g) = llm.as_mut() {
+            g.feed(&p);
+        }
+        let z = e.feed(&p)?;
+        if !z.is_empty() {
+            out.clear();
+            let _ = write!(out, "{:x}\r\n", z.len());
+            out.extend_from_slice(&z);
+            out.extend_from_slice(b"\r\n");
+            dst.write_all(&out).await?;
+        }
+    }
+    let z = e.finish()?;
+    out.clear();
+    if !z.is_empty() {
+        let _ = write!(out, "{:x}\r\n", z.len());
+        out.extend_from_slice(&z);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    dst.write_all(&out).await
+}
+
+/// Sends an upstream body to an HTTP/2 or HTTP/3 stream compressed.
+async fn compressed_mux<R: Responder>(
+    enc: crate::shaping::Encoding,
+    framing: Framing,
+    upstream: &mut Up,
+    ubuf: &mut BytesMut,
+    out: &mut R,
+    mut llm: Option<&mut LlmGuard<'_>>,
+    read_in: Duration,
+) -> io::Result<()> {
+    let mut e = crate::shaping::Encoder::new(enc);
+    let mut pieces = Pieces::new(framing);
+    while let Some(p) = pieces.next(upstream, ubuf, read_in).await? {
+        if let Some(g) = llm.as_mut() {
+            g.feed(&p);
+        }
+        let z = e.feed(&p)?;
+        if !z.is_empty() {
+            out.data(Bytes::from(z)).await?;
+        }
+    }
+    let z = e.finish()?;
+    if !z.is_empty() {
+        out.data(Bytes::from(z)).await?;
+    }
+    out.finish().await
 }
 
 fn plugin_failed() -> Answer {
@@ -2125,6 +2287,8 @@ struct Forward<'r> {
     /// its CORS settings need it.
     shape: Option<&'r crate::shaping::Shape>,
     origin: Option<String>,
+    /// The request's `accept-encoding`, when the route compresses.
+    accept_encoding: Option<String>,
 }
 
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
@@ -2780,6 +2944,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         plugins,
         shape,
         origin,
+        accept_encoding,
         ..
     } = f;
     // A request body already read in full goes out with the head.
@@ -2886,9 +3051,21 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
+    let mut compress = None;
     if resp.status != 101 {
-        plugin = shape_response(shape, origin.as_deref(), ub, &resp.hdrs, plugin);
+        // Compressed bodies go chunked, which HTTP/1.0 lacks.
+        let can_compress = client_minor == 1 && rframing != Framing::None && upgrade_to.is_none();
+        (plugin, compress) = shape_response(
+            shape,
+            origin.as_deref(),
+            accept_encoding.as_deref().filter(|_| can_compress),
+            resp.status,
+            ub,
+            &resp.hdrs,
+            plugin,
+        );
     }
+    let rechunk = rechunk && compress.is_none();
 
     if resp.status == 101 && upgrade_to.is_some() {
         // Switched: send the 101 on, then pass bytes both ways until one
@@ -2956,7 +3133,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
-    if rechunk {
+    if rechunk || compress.is_some() {
         out.extend_from_slice(b"transfer-encoding: chunked\r\n");
     }
     let _ = write!(out, "x-request-id: {}\r\n", log.request_id);
@@ -2979,6 +3156,27 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     }
     out.extend_from_slice(b"\r\n");
     c.ubuf.advance(resp.len);
+    if let Some(enc) = compress {
+        client.write_all(&c.out).await?;
+        compressed_h1(
+            enc,
+            rframing,
+            &mut upstream,
+            &mut c.ubuf,
+            client,
+            up_times(up).1,
+            llm_guard.as_mut(),
+        )
+        .await?;
+        if up_keepalive && c.ubuf.is_empty() {
+            worker.give_back(target_addr, sni, upstream);
+        }
+        return Ok(if keepalive {
+            Next::KeepAlive
+        } else {
+            Next::Close
+        });
+    }
     // A body already read in full goes out in the same write as the head.
     let rframing = match rframing {
         Framing::Length(n) if n <= COALESCE && n as usize <= c.ubuf.len() => {
@@ -3676,7 +3874,18 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             None => return answer_mux(&mut respond, log, &plugin_failed()).await,
         }
     }
-    plugin = shape_response(f.shape, f.origin.as_deref(), ub, &resp.hdrs, plugin);
+    let compress;
+    (plugin, compress) = shape_response(
+        f.shape,
+        f.origin.as_deref(),
+        f.accept_encoding
+            .as_deref()
+            .filter(|_| rframing != Framing::None),
+        resp.status,
+        ub,
+        &resp.hdrs,
+        plugin,
+    );
 
     let mut out = http::Response::builder().status(resp.status);
     if let Some(headers) = out.headers_mut() {
@@ -3727,7 +3936,22 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
     let end = matches!(rframing, Framing::None | Framing::Length(0));
     respond.head(out, end).await?;
     c.ubuf.advance(resp.len);
-    if !end
+    if let Some(enc) = compress.filter(|_| !end) {
+        if let Err(e) = compressed_mux(
+            enc,
+            rframing,
+            &mut upstream,
+            &mut c.ubuf,
+            &mut respond,
+            llm_guard.as_mut(),
+            up_times(f.up).1,
+        )
+        .await
+        {
+            respond.abort();
+            return Err(e);
+        }
+    } else if !end
         && let Err(e) = mux_body(
             rframing,
             &mut upstream,

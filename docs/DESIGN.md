@@ -226,6 +226,14 @@ are refused in config. A path rewrite runs on the path after
 `strip_prefix`, and its result must pass the same canonical-path check as a
 request's.
 
+With `compress`, `Shape::compression` decides per answer from the
+request's `accept-encoding` and the answer's type, length and coding. The
+core engine then takes the body's own framing off piece by piece, runs
+each piece through a flushed brotli or gzip encoder and sends it chunked
+(or as HTTP/2 and HTTP/3 data). On Pingora the route turns on Pingora's own
+compression module, gzip only (its brotli stream is never finished), and
+the same decision turns it off again for an answer it shouldn't touch.
+
 ### Health checks
 
 Each upstream with `health_check_interval_secs` above 0 is checked in the

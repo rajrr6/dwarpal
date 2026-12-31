@@ -3795,3 +3795,108 @@ fn core_limits_chunked_bodies() {
         "{small}"
     );
 }
+
+/// The body of a chunked answer, chunks joined.
+fn dechunk(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+        let size = usize::from_str_radix(
+            std::str::from_utf8(&rest[..line_end])
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .trim(),
+            16,
+        )
+        .unwrap();
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return out;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
+
+#[test]
+fn core_compresses_responses() {
+    compresses_responses("core");
+}
+
+#[test]
+fn pingora_compresses_responses() {
+    compresses_responses("pingora");
+}
+
+fn compresses_responses(engine: &str) {
+    use std::io::Read as _;
+    let backend = start_echo_backend();
+    let extra = r#"
+[[route]]
+name = "zip"
+path_prefix = "/zip"
+upstream = "echo"
+
+[route.compress]
+min_bytes = 50
+"#;
+    let gw = start_gateway_with(engine, backend, free_port(), extra);
+    let get = |accept: &str| {
+        let req = format!(
+            "GET /zip/some/long/path/to/make/the/echo/bigger HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: {accept}\r\nConnection: close\r\n\r\n"
+        );
+        let mut s = TcpStream::connect(("127.0.0.1", gw.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let at = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
+        (head, raw[at + 4..].to_vec())
+    };
+    let (head, body) = get("gzip");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    assert!(head.contains("vary: accept-encoding"), "{head}");
+    assert!(!head.contains("content-length"), "{head}");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&dechunk(&body)[..])
+        .read_to_string(&mut text)
+        .unwrap();
+    assert!(text.starts_with("GET /zip/some/long/path"), "{text}");
+
+    // Brotli on the core engine; Pingora answers gzip only (as browsers
+    // list it: gzip first).
+    let (head, body) = get(if engine == "core" {
+        "br, gzip;q=0.5"
+    } else {
+        "gzip, deflate, br"
+    });
+    let mut text = String::new();
+    if engine == "core" {
+        assert!(head.contains("content-encoding: br"), "{head}");
+        brotli::Decompressor::new(&dechunk(&body)[..], 4096)
+            .read_to_string(&mut text)
+            .unwrap();
+    } else {
+        assert!(head.contains("content-encoding: gzip"), "{head}");
+        flate2::read::GzDecoder::new(&dechunk(&body)[..])
+            .read_to_string(&mut text)
+            .unwrap();
+    }
+    assert!(text.starts_with("GET /zip/some/long/path"), "{text}");
+
+    // A client that doesn't ask gets it as it is.
+    let (head, body) = get("identity");
+    assert!(!head.contains("content-encoding"), "{head}");
+    assert!(String::from_utf8_lossy(&body).starts_with("GET /zip/"));
+    // And a route without `compress` never compresses.
+    let (head, _) = {
+        let r = request(gw.port, "GET", "/public/x", &[("Accept-Encoding", "gzip")]).unwrap();
+        (format!("{:?}", r.headers).to_ascii_lowercase(), ())
+    };
+    assert!(!head.contains("content-encoding"), "{head}");
+}

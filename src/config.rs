@@ -1098,6 +1098,9 @@ pub struct RouteConfig {
     /// The largest request body this route takes; past it, 413.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_body_bytes: Option<u64>,
+    /// Compress answers (brotli or gzip) for clients that accept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress: Option<crate::shaping::CompressConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
