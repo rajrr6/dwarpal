@@ -16,6 +16,7 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
     RouteConfig {
         name: format!("r{name}"),
         path_prefix: prefix.to_string(),
+        path_exact: false,
         host: None,
         methods: Vec::new(),
         upstream: "u".into(),
@@ -39,6 +40,7 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         canary: None,
         mirror: None,
         idempotency: None,
+        kubernetes: None,
     }
 }
 
