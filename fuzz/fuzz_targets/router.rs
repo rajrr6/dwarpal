@@ -36,6 +36,8 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         https_only: false,
         max_body_bytes: None,
         compress: None,
+        canary: None,
+        mirror: None,
     }
 }
 

@@ -268,6 +268,8 @@ mod tests {
             https_only: false,
             max_body_bytes: None,
             compress: None,
+            canary: None,
+            mirror: None,
         }
     }
 
