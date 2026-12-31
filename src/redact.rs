@@ -194,6 +194,25 @@ impl Redactor {
         Ok(Some(Redactor { rules }))
     }
 
+    /// The kind of the first thing found in `text` (`email`, `card`, ...,
+    /// or `pattern` for a route's own), or `None` when there is none.
+    pub fn find(&self, text: &str) -> Option<&'static str> {
+        for rule in &self.rules {
+            for m in rule.re.find_iter(text) {
+                let s = m.as_str();
+                if !s.is_empty() && (!rule.luhn || luhn(s) || card_within(s).is_some()) {
+                    let label = rule.label.trim_matches(|c| c == '[' || c == ']');
+                    return Some(if label == "redacted" {
+                        "pattern"
+                    } else {
+                        label
+                    });
+                }
+            }
+        }
+        None
+    }
+
     /// The text with every match replaced, or `None` when nothing matched.
     pub fn redact_text(&self, text: &str) -> Option<String> {
         let mut out: Option<String> = None;

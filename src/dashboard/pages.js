@@ -158,19 +158,54 @@
 
   // ---- LLM -----------------------------------------------------------------
 
+  const money = (usd) => (usd === null || usd === undefined ? "no limit" : "$" + Number(usd).toFixed(usd < 1 ? 4 : 2));
+
+  function budgetText(b) {
+    if (!b) return "none";
+    const parts = [];
+    if (b.key_per_day) parts.push(money(b.key_per_day) + " a day per key");
+    if (b.key_per_month) parts.push(money(b.key_per_month) + " a month per key");
+    if (b.route_per_day) parts.push(money(b.route_per_day) + " a day for the route");
+    if (b.route_per_month) parts.push(money(b.route_per_month) + " a month for the route");
+    return parts.join(", ");
+  }
+
+  function guardText(g) {
+    if (!g) return "none";
+    const parts = [];
+    if (g.deny) parts.push(g.deny + " deny pattern" + (g.deny === 1 ? "" : "s"));
+    if (g.allow) parts.push(g.allow + " allow pattern" + (g.allow === 1 ? "" : "s"));
+    if (g.block && g.block.length) parts.push("blocks " + g.block.join(", "));
+    if (g.injection) parts.push("prompt-injection phrases");
+    return parts.join(", ") || "none";
+  }
+
+  // Bar of spend against its limit, as text so it reads on any screen.
+  function spendCell(tr, spent, limit) {
+    if (limit === null || limit === undefined) return cell(tr, money(spent), "num");
+    const pct = limit ? Math.round((100 * spent) / limit) : 0;
+    return cell(tr, money(spent) + " of " + money(limit) + " (" + pct + "%)", pct >= 100 ? "num bad" : pct >= 80 ? "num warn" : "num");
+  }
+
   async function llm() {
     await draw($("#llm-body"), async () => {
       const c = await config();
-      if (!c.llm) return [make("p", "No LLM routes are set up. Add an [llm] section to the config to use them.", "muted")];
+      if (!c.llm && !c.mcp) return [make("p", "No LLM or MCP routes are set up. Add an [llm] or [mcp] section to the config to use them.", "muted")];
 
       const out = [];
-      const llmRoutes = c.llm.routes.filter((r) => inProject(r.route));
-      if (!llmRoutes.length) out.push(make("p", state.project ? "This project has no LLM routes." : "The [llm] section has no routes.", "muted"));
+      const llmRoutes = c.llm ? c.llm.routes.filter((r) => inProject(r.route)) : [];
+      if (c.llm) {
+        out.push(make("h3", "LLM routes"));
+        if (!llmRoutes.length) out.push(make("p", state.project ? "This project has no LLM routes." : "The [llm] section has no routes.", "muted"));
+      }
       for (const r of llmRoutes) {
-        out.push(make("h3", r.route));
+        out.push(make("h4", r.route));
         out.push(details([
           ["Tokens per minute", r.tokens_per_minute || "no limit"],
           ["Max tokens per request", r.max_tokens_per_request || "no limit"],
+          ["Spend budget", budgetText(r.budget)],
+          ["Prompt cache", r.cache ? "answers kept " + r.cache.ttl_secs + " s, up to " + r.cache.max_entries + (r.cache.shared ? ", shared between keys" : ", per key") : "off"],
+          ["Prompt checks", guardText(r.guard)],
           ["Redact", joinOr(r.redact, "nothing")],
           ["Custom redact patterns", r.redact_patterns],
         ]));
@@ -184,21 +219,86 @@
         out.push(t);
       }
 
-      out.push(make("h3", "Usage"));
-      const usage = (await api("GET", "llm/usage")).filter((u) => inProject(u.route));
-      if (!usage.length) {
-        out.push(make("p", "No LLM requests yet.", "muted"));
-      } else {
-        const { table: t, tbody } = table(["Route", "Consumer", "Requests", "Tokens", "Estimated", "Refused"]);
-        fill(tbody, usage, (tr, u) => {
-          cell(tr, u.route);
-          cell(tr, u.consumer || "open route", u.consumer ? "" : "muted");
-          cell(tr, u.requests, "num");
-          cell(tr, u.tokens, "num");
-          cell(tr, u.estimated, "num");
-          cell(tr, u.refused, "num");
+      if (c.llm && c.llm.prices && c.llm.prices.length) {
+        out.push(make("h3", "Prices"));
+        out.push(make("p", "US dollars per million tokens. The first model pattern that matches is used.", "muted"));
+        const { table: t, tbody } = table(["Model", "Input", "Cached input", "Output"]);
+        fill(tbody, c.llm.prices, (tr, p) => {
+          cell(tr, p.model);
+          cell(tr, "$" + p.input, "num");
+          cell(tr, "$" + (p.cached_input ?? p.input), "num");
+          cell(tr, "$" + p.output, "num");
         });
         out.push(t);
+      }
+
+      if (c.llm) {
+        const spend = await api("GET", "llm/spend");
+        const budgets = spend.budgets.filter((b) => inProject(b.route));
+        if (budgets.length) {
+          out.push(make("h3", "Spend this UTC day and month"));
+          const { table: t, tbody } = table(["Route", "Who", "Today", "This month"]);
+          fill(tbody, budgets, (tr, b) => {
+            cell(tr, b.route);
+            cell(tr, b.who === "*" ? "whole route" : b.who.replace(/^key:/, "").replace(/^ip:/, "IP "));
+            spendCell(tr, b.today_usd, b.day_limit_usd);
+            spendCell(tr, b.month_usd, b.month_limit_usd);
+          });
+          out.push(t);
+        }
+
+        out.push(make("h3", "Usage"));
+        const usage = (await api("GET", "llm/usage")).filter((u) => inProject(u.route));
+        if (!usage.length) {
+          out.push(make("p", "No LLM requests yet.", "muted"));
+        } else {
+          const { table: t, tbody } = table(["Route", "Consumer", "Requests", "Tokens", "Cost", "Cache hits", "Saved", "Estimated", "Blocked", "Refused"]);
+          fill(tbody, usage, (tr, u) => {
+            cell(tr, u.route);
+            cell(tr, u.consumer || "open route", u.consumer ? "" : "muted");
+            cell(tr, u.requests, "num");
+            cell(tr, u.tokens, "num");
+            cell(tr, money(u.cost_usd), "num");
+            cell(tr, u.cache_hits, "num");
+            cell(tr, money(u.saved_usd), "num");
+            cell(tr, u.estimated, "num");
+            cell(tr, u.blocked, u.blocked ? "num bad" : "num");
+            cell(tr, u.refused, "num");
+          });
+          out.push(t);
+        }
+      }
+
+      const mcpRoutes = c.mcp ? c.mcp.routes.filter((r) => inProject(r.route)) : [];
+      if (c.mcp) {
+        out.push(make("h3", "MCP routes"));
+        if (!mcpRoutes.length) out.push(make("p", state.project ? "This project has no MCP routes." : "The [mcp] section has no routes.", "muted"));
+      }
+      for (const r of mcpRoutes) {
+        out.push(make("h4", r.route));
+        const keys = Object.entries(r.keys || {}).map(([k, v]) => k + ": " + v.join(", "));
+        out.push(details([
+          ["Allowed tools", joinOr(r.allow_tools, "all")],
+          ["Denied tools", joinOr(r.deny_tools, "none")],
+          ["Per key", joinOr(keys, "same for every key")],
+          ["Tool calls per minute", r.calls_per_minute || "no limit"],
+        ]));
+      }
+      if (mcpRoutes.length) {
+        const tools = (await api("GET", "mcp/usage")).filter((u) => inProject(u.route));
+        if (!tools.length) {
+          out.push(make("p", "No tool calls yet.", "muted"));
+        } else {
+          const { table: t, tbody } = table(["Route", "Tool", "Calls", "Denied", "Over the limit"]);
+          fill(tbody, tools, (tr, u) => {
+            cell(tr, u.route);
+            cell(tr, u.tool || "(no name)");
+            cell(tr, u.calls, "num");
+            cell(tr, u.denied, u.denied ? "num bad" : "num");
+            cell(tr, u.limited, u.limited ? "num warn" : "num");
+          });
+          out.push(t);
+        }
       }
       return out;
     });

@@ -160,6 +160,11 @@ pub struct AdminResponse {
     pub location: Option<String>,
 }
 
+/// Micro-dollars as dollars, rounded to a millionth.
+fn dollars(micros: u64) -> f64 {
+    micros as f64 / 1_000_000.0
+}
+
 /// A short hash of the whole config, which GET /api/config returns as
 /// `version` and changes take back as `If-Match`.
 fn config_version(cfg: &Config) -> String {
@@ -295,12 +300,30 @@ fn public_config(cfg: &Config) -> Value {
                 "max_tokens_per_request": r.max_tokens_per_request,
                 "redact": r.redact,
                 "redact_patterns": r.redact_patterns.len(),
+                "budget": r.budget,
+                "cache": r.cache,
+                "guard": r.guard.as_ref().map(|g| json!({
+                    "deny": g.deny.len(),
+                    "allow": g.allow.len(),
+                    "block": g.block,
+                    "injection": g.injection,
+                })),
                 "providers": r.providers.iter().map(|p| json!({
                     "upstream": p.upstream,
                     "models": p.models,
                     "key_env": p.key_env,
                     "key_set": !p.key_env.is_empty() && std::env::var_os(&p.key_env).is_some(),
                 })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "prices": l.prices,
+        })),
+        "mcp": cfg.mcp.as_ref().map(|m| json!({
+            "routes": m.routes.iter().map(|r| json!({
+                "route": r.route,
+                "allow_tools": r.allow_tools,
+                "deny_tools": r.deny_tools,
+                "keys": r.keys,
+                "calls_per_minute": r.calls_per_minute,
             })).collect::<Vec<_>>(),
         })),
         "metrics": cfg.metrics.as_ref().map(|m| json!({
@@ -817,6 +840,50 @@ impl AdminApp {
                                 "tokens": u.tokens,
                                 "estimated": u.estimated,
                                 "refused": u.refused,
+                                "blocked": u.blocked,
+                                "cost_usd": dollars(u.cost_micros),
+                                "cache_hits": u.cache_hits,
+                                "saved_usd": dollars(u.saved_micros),
+                            }))
+                            .collect::<Vec<_>>()
+                    ),
+                )
+            }
+            ("GET", ["llm", "spend"]) => {
+                let spend = rt.llm.as_ref().map(|l| l.spend()).unwrap_or_default();
+                let caches = rt.llm.as_ref().map(|l| l.cache_sizes()).unwrap_or_default();
+                json_response(
+                    200,
+                    json!({
+                        "budgets": spend.into_iter().map(|s| json!({
+                            "route": s.route,
+                            "who": s.who,
+                            "today_usd": dollars(s.day_micros),
+                            "month_usd": dollars(s.month_micros),
+                            "day_limit_usd": s.day_limit_micros.map(dollars),
+                            "month_limit_usd": s.month_limit_micros.map(dollars),
+                        })).collect::<Vec<_>>(),
+                        "caches": caches.into_iter().map(|(route, entries, bytes)| json!({
+                            "route": route,
+                            "entries": entries,
+                            "bytes": bytes,
+                        })).collect::<Vec<_>>(),
+                    }),
+                )
+            }
+            ("GET", ["mcp", "usage"]) => {
+                let usage = rt.llm.as_ref().map(|l| l.tool_usage()).unwrap_or_default();
+                json_response(
+                    200,
+                    json!(
+                        usage
+                            .into_iter()
+                            .map(|(route, tool, u)| json!({
+                                "route": route,
+                                "tool": tool,
+                                "calls": u.calls,
+                                "denied": u.denied,
+                                "limited": u.limited,
                             }))
                             .collect::<Vec<_>>()
                     ),

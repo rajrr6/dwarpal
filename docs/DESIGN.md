@@ -526,6 +526,37 @@ redacted body (the core engine writes it after the head; Pingora swaps it in
 config with a size limit, and the regex engine runs in linear time, so a
 pattern can't stall a worker.
 
+### Budgets, prompt cache and prompt checks
+
+`Llm::check` runs, in order: the guard (on the text a person sent, before
+redaction), redaction, `max_tokens_per_request`, the prompt cache, the
+provider pick, the budget and the token bucket. So a blocked prompt is never
+answered from the cache, and a cached answer is served even when every
+provider is down, without using tokens or money.
+
+- Money is counted in micro-dollars (a price in dollars per million tokens
+  is micro-dollars per token), in `Window`s per `route|who` and `route|*`
+  that reset on the UTC day and month. A request reserves its estimate's
+  cost on both and `finish` replaces it with the reported cost. The two
+  windows are `Arc<Mutex>`s taken out of the map first and locked key then
+  route, so no map shard lock is held across both.
+- The cache key is SHA-256 over scope (the caller, or nothing when
+  shared), method, path and the body sent on. `finish` keeps a whole 200
+  JSON answer with no `content-encoding`; the `Ticket` already holds such a
+  body (up to 1 MiB) for its usage. A hit is `Decision::Respond`, which the
+  core engine writes as `Answer::Plugin` and Pingora writes itself.
+- Budgets, cache and tool counts live in `llm::State`, kept across reloads.
+
+### MCP routes
+
+`[[mcp.route]]` rides the LLM path: `Runtime::llm` is built when `[llm]` or
+`[mcp]` is set, and `Llm::applies(route, method)` is true for a `POST` on an
+MCP route, so both engines read and check its body the same way and send it
+on with a length. `src/mcp.rs` holds the rules; a refused call is
+`Decision::Respond` with a JSON-RPC error. MCP tickets count nothing, so
+`feed` and `finish` skip them. Answers are not read, so `tools/list` is not
+filtered and server-sent events pass untouched.
+
 ### Plugins
 
 `src/plugins.rs` runs WebAssembly plugins (wasmi, no imports, a fresh
@@ -556,7 +587,7 @@ keeps its pool thread until its fuel runs out, which the fuel cap
 | 1 | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
 | 2 (this) | admin dashboard and API, hot reload, live stats, audit log |
 | next | developer portal; Prometheus metrics, timeouts and retries, HTTP health checks |
-| 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, PII redaction |
+| 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, prompt cache, prompt checks, PII redaction, MCP tool rules |
 | 4 | Security: mTLS, HMAC request signing, JWT, IP allow lists, audit log |
 | 5 | WebAssembly plugins, shared rate-limit store |
 

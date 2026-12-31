@@ -1870,7 +1870,10 @@ async fn prepare<'r>(
     let sni: Option<&str> = up_cfg.filter(|u| u.tls).map(|u| u.sni.as_str());
     // An LLM route's answer is read for its token counts, so it must come
     // back unencoded.
-    let llm = rt.llm.as_ref().is_some_and(|l| l.applies_to(&route.name));
+    let llm = rt
+        .llm
+        .as_ref()
+        .is_some_and(|l| l.applies(&route.name, method));
     let picked = rt
         .balancers
         .get(up_name)
@@ -3177,6 +3180,20 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
                 message,
                 extra,
                 reuse: f.keepalive,
+            });
+        }
+        crate::llm::Decision::Respond {
+            status,
+            headers,
+            body,
+            outcome,
+        } => {
+            return Err(Answer::Plugin {
+                status,
+                headers,
+                body,
+                reuse: f.keepalive,
+                outcome,
             });
         }
         crate::llm::Decision::Allow {
