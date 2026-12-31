@@ -11,6 +11,7 @@
 
 pub mod access_log;
 pub mod admin;
+pub mod alerts;
 pub mod auth;
 pub mod certs;
 pub mod config;
@@ -31,4 +32,5 @@ pub mod router;
 pub mod runtime;
 pub mod sharedlimit;
 pub mod signing;
+pub mod smtp;
 pub mod stats;

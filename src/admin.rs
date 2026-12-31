@@ -14,7 +14,8 @@
 use crate::access_log;
 use crate::auth;
 use crate::config::{
-    ApiKeyConfig, Config, RateLimitConfig, RouteConfig, UpstreamConfig, valid_name,
+    AlertRule, AlertsConfig, ApiKeyConfig, Config, RateLimitConfig, RouteConfig, UpstreamConfig,
+    valid_name,
 };
 use crate::runtime::{ApplyError, Runtime, Shared};
 use async_trait::async_trait;
@@ -31,6 +32,7 @@ const INDEX_HTML: &str = include_str!("dashboard/index.html");
 const APP_JS: &str = include_str!("dashboard/app.js");
 const APP_CSS: &str = include_str!("dashboard/app.css");
 const PAGES_JS: &str = include_str!("dashboard/pages.js");
+const ALERTS_JS: &str = include_str!("dashboard/alerts.js");
 
 /// Largest request body the admin API reads.
 const MAX_BODY: usize = 1024 * 1024;
@@ -243,6 +245,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         ("GET", "/") | ("GET", "/index.html") => ("text/html; charset=utf-8", INDEX_HTML),
         ("GET", "/app.js") => ("text/javascript; charset=utf-8", APP_JS),
         ("GET", "/pages.js") => ("text/javascript; charset=utf-8", PAGES_JS),
+        ("GET", "/alerts.js") => ("text/javascript; charset=utf-8", ALERTS_JS),
         ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),
         _ => return None,
     };
@@ -488,6 +491,48 @@ impl AdminApp {
                 .await
             }
 
+            ("GET", ["alerts"]) => {
+                json_response(200, self.shared.alerts.view(rt.cfg.alerts.as_ref()))
+            }
+            ("POST", ["alerts", "test"]) => self.test_alert(ip, &rt).await,
+            ("PUT", ["alerts", "rules", name]) => {
+                let rule: AlertRule = match parse(&req.body) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                if rule.name != *name {
+                    return error_response(
+                        400,
+                        "name_mismatch",
+                        "name in the body must match the URL",
+                    );
+                }
+                self.change(ip, "put_alert_rule", name, move |c| {
+                    let alerts = c.alerts.get_or_insert_with(AlertsConfig::default);
+                    match alerts.rules.iter_mut().find(|r| r.name == rule.name) {
+                        Some(r) => *r = rule,
+                        None => alerts.rules.push(rule),
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("DELETE", ["alerts", "rules", name]) => {
+                let name = name.to_string();
+                self.change(ip, "delete_alert_rule", &name.clone(), move |c| {
+                    let rules = c.alerts.as_mut().map(|a| &mut a.rules);
+                    let before = rules.as_ref().map_or(0, |r| r.len());
+                    if let Some(rules) = rules {
+                        rules.retain(|r| r.name != name);
+                        if rules.len() < before {
+                            return Ok(());
+                        }
+                    }
+                    Err(ApplyError::Invalid(format!("no alert rule named '{name}'")))
+                })
+                .await
+            }
+
             ("GET", ["invites"]) => json_response(200, crate::portal::list_invites(&rt.cfg)),
             ("POST", ["invites"]) => {
                 if rt.cfg.portal.is_none() {
@@ -635,6 +680,40 @@ impl AdminApp {
             }
 
             _ => error_response(404, "not_found", "no such API endpoint"),
+        }
+    }
+
+    /// Sends a test email with the running `[alerts.email]` settings and
+    /// waits for the SMTP server's answer.
+    async fn test_alert(&self, ip: &str, rt: &Runtime) -> AdminResponse {
+        let Some(email) = rt.cfg.alerts.as_ref().and_then(|a| a.email.clone()) else {
+            return error_response(
+                409,
+                "no_email",
+                "add an [alerts.email] section to the config to send email",
+            );
+        };
+        let now = access_log::now_ms();
+        let mut event = crate::alerts::test_event(now);
+        let gateway = crate::alerts::gateway_name(&rt.cfg.server.listen);
+        let msg = crate::alerts::email_for(&email, &event, &gateway);
+        let to = email.to.join(", ");
+        let sent = crate::alerts::deliver(email, msg).await;
+        audit(
+            ip,
+            "test_alert",
+            &to,
+            sent.is_ok(),
+            sent.as_ref().err().map_or("", String::as_str),
+        );
+        event.delivery = match &sent {
+            Ok(done) => done.clone(),
+            Err(m) => format!("failed: {m}"),
+        };
+        self.shared.alerts.push(event);
+        match sent {
+            Ok(done) => json_response(200, json!({ "ok": true, "to": to, "delivery": done })),
+            Err(m) => error_response(502, "email_failed", m),
         }
     }
 
@@ -1218,6 +1297,45 @@ routes = ["docs", "orders"]
             .await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         assert_eq!(key_routes(&a, "docs-only"), ["docs", "orders"]);
+    }
+
+    #[tokio::test]
+    async fn alert_rules_crud() {
+        let a = app();
+        let call = |m: &'static str, path: &'static str, b: &'static str| {
+            a.handle(req(m, path, b, Some(TOKEN), "1.1.1.1"))
+        };
+        let v = body(&call("GET", "/api/alerts", "").await);
+        assert_eq!(v["enabled"], false);
+        let rule = r#"{"name":"errs","metric":"error_rate","above":5}"#;
+        assert_eq!(
+            call("PUT", "/api/alerts/rules/errs", rule).await.status,
+            200
+        );
+        assert_eq!(
+            call("PUT", "/api/alerts/rules/other", rule).await.status,
+            400
+        );
+        let bad = r#"{"name":"errs","metric":"error_rate","above":5,"route":"nope"}"#;
+        assert_eq!(call("PUT", "/api/alerts/rules/errs", bad).await.status, 400);
+        let v = body(&call("GET", "/api/alerts", "").await);
+        assert_eq!(v["rules"][0]["name"], "errs");
+        assert_eq!(v["rules"][0]["state"], "pending");
+        assert_eq!(v["email"], Value::Null);
+        assert_eq!(call("POST", "/api/alerts/test", "").await.status, 409);
+        assert_eq!(
+            call("DELETE", "/api/alerts/rules/errs", "").await.status,
+            200
+        );
+        assert_eq!(
+            call("DELETE", "/api/alerts/rules/errs", "").await.status,
+            400
+        );
+        // No token, no answer.
+        let r = a
+            .handle(req("GET", "/api/alerts", "", None, "7.7.7.7"))
+            .await;
+        assert_eq!(r.status, 401);
     }
 
     #[tokio::test]

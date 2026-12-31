@@ -46,6 +46,10 @@ pub struct Config {
     /// instance limits on its own) when this section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_store: Option<RateLimitStoreConfig>,
+    /// Alert rules on the gateway's traffic, sent by email. Off when this
+    /// section is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<AlertsConfig>,
     /// Projects (modules) that routes belong to. The dashboard shows and
     /// manages each one on its own or all of them together.
     #[serde(default, rename = "project", skip_serializing_if = "Vec::is_empty")]
@@ -64,6 +68,361 @@ pub struct ProjectConfig {
 
 /// Longest project description accepted.
 pub const MAX_PROJECT_DESCRIPTION: usize = 300;
+
+/// Alert rules, checked against the gateway's own counters, and where a
+/// firing or resolved alert is sent.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertsConfig {
+    /// How often, in seconds, the rules are checked.
+    #[serde(default = "default_alert_interval")]
+    pub check_interval_secs: u64,
+    /// Email delivery. Without it alerts are only logged and shown on the
+    /// dashboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<AlertEmailConfig>,
+    #[serde(default, rename = "rule", skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<AlertRule>,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        AlertsConfig {
+            check_interval_secs: default_alert_interval(),
+            email: None,
+            rules: Vec::new(),
+        }
+    }
+}
+
+fn default_alert_interval() -> u64 {
+    15
+}
+
+/// An SMTP server that alert emails go through.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertEmailConfig {
+    /// Host name of the SMTP server, also the name its certificate must hold.
+    pub smtp_host: String,
+    /// Port: usually 587 with `starttls`, 465 with `tls`.
+    #[serde(default = "default_smtp_port")]
+    pub smtp_port: u16,
+    #[serde(default, skip_serializing_if = "SmtpSecurity::is_default")]
+    pub security: SmtpSecurity,
+    /// User name for SMTP AUTH. Empty sends no AUTH.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    /// Environment variable that holds the SMTP password, so the password
+    /// is never in the config file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_env: String,
+    /// The sender: `alerts@example.com` or `Dwarpal <alerts@example.com>`.
+    pub from: String,
+    /// Who gets every alert.
+    pub to: Vec<String>,
+    /// Subject line prefix.
+    #[serde(default = "default_subject_prefix")]
+    pub subject_prefix: String,
+    /// Seconds to wait for the SMTP server at each step.
+    #[serde(default = "default_smtp_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_smtp_port() -> u16 {
+    587
+}
+
+fn default_subject_prefix() -> String {
+    "[dwarpal]".to_string()
+}
+
+fn default_smtp_timeout() -> u64 {
+    10
+}
+
+/// How the connection to the SMTP server is protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpSecurity {
+    /// Plain connection upgraded with STARTTLS, which must succeed.
+    #[default]
+    Starttls,
+    /// TLS from the first byte (SMTPS, usually port 465).
+    Tls,
+    /// No encryption. Only for an SMTP server on loopback.
+    None,
+}
+
+impl SmtpSecurity {
+    fn is_default(&self) -> bool {
+        *self == SmtpSecurity::default()
+    }
+}
+
+/// What an alert rule watches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertMetric {
+    /// Percent of requests in the window that got a 5xx answer.
+    ErrorRate,
+    /// Percent of requests in the window that got a 4xx answer.
+    ClientErrorRate,
+    /// Estimated 95th percentile latency in the window, in milliseconds.
+    LatencyP95Ms,
+    /// Estimated 99th percentile latency in the window, in milliseconds.
+    LatencyP99Ms,
+    /// Requests per second over the window.
+    RequestsPerSecond,
+    /// Requests refused by a rate limit in the window.
+    RateLimited,
+    /// Requests refused for a missing or bad credential in the window.
+    AuthFailed,
+    /// Requests that failed because no upstream answered, in the window.
+    UpstreamErrors,
+    /// Upstream targets the health checks mark down, right now.
+    UnhealthyTargets,
+}
+
+impl AlertMetric {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AlertMetric::ErrorRate => "error_rate",
+            AlertMetric::ClientErrorRate => "client_error_rate",
+            AlertMetric::LatencyP95Ms => "latency_p95_ms",
+            AlertMetric::LatencyP99Ms => "latency_p99_ms",
+            AlertMetric::RequestsPerSecond => "requests_per_second",
+            AlertMetric::RateLimited => "rate_limited",
+            AlertMetric::AuthFailed => "auth_failed",
+            AlertMetric::UpstreamErrors => "upstream_errors",
+            AlertMetric::UnhealthyTargets => "unhealthy_targets",
+        }
+    }
+
+    /// Rates and percentiles mean little over a handful of requests.
+    pub fn needs_min_requests(&self) -> bool {
+        matches!(
+            self,
+            AlertMetric::ErrorRate
+                | AlertMetric::ClientErrorRate
+                | AlertMetric::LatencyP95Ms
+                | AlertMetric::LatencyP99Ms
+        )
+    }
+}
+
+/// One alert: fires when `metric` goes above `above` (or below `below`),
+/// and resolves when it comes back.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertRule {
+    pub name: String,
+    pub metric: AlertMetric,
+    /// Only this route's traffic. Empty means every route together.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub route: String,
+    /// For `unhealthy_targets`: only this upstream. Empty means all.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream: String,
+    /// Fire when the value is greater than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<f64>,
+    /// Fire when the value is less than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub below: Option<f64>,
+    /// The span, in seconds, that counts and rates are taken over.
+    #[serde(default = "default_alert_window")]
+    pub window_secs: u64,
+    /// For rates and latency: fewer requests than this in the window
+    /// count as no data, and the rule does not fire.
+    #[serde(default = "default_min_requests")]
+    pub min_requests: u64,
+    /// Send the alert again every this many minutes while it fires. 0
+    /// sends it once when it fires and once when it resolves.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repeat_minutes: u64,
+}
+
+fn default_alert_window() -> u64 {
+    300
+}
+
+fn default_min_requests() -> u64 {
+    20
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Most alert rules in one config.
+pub const MAX_ALERT_RULES: usize = 100;
+
+/// Longest alert window, in seconds.
+pub const MAX_ALERT_WINDOW: u64 = 3600;
+
+/// True for a plain email address: one `@`, no spaces, brackets or
+/// control characters, so it can go in an SMTP command and a header.
+pub fn valid_email(a: &str) -> bool {
+    let Some((local, domain)) = a.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && a.len() <= 254
+        && !domain.contains('@')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && a.bytes()
+            .all(|b| b.is_ascii_graphic() && !b"<>()[]\\,;:\"".contains(&b))
+}
+
+/// The address in a sender like `Name <addr>`, or the whole text.
+pub fn email_address(sender: &str) -> &str {
+    match (sender.rfind('<'), sender.rfind('>')) {
+        (Some(a), Some(b)) if a < b && b == sender.len() - 1 => &sender[a + 1..b],
+        _ => sender,
+    }
+}
+
+fn validate_alerts(a: &AlertsConfig, cfg: &Config) -> Result<(), ConfigError> {
+    if !(5..=300).contains(&a.check_interval_secs) {
+        return err("alerts.check_interval_secs must be 5 to 300");
+    }
+    if let Some(e) = &a.email {
+        if e.smtp_host.is_empty()
+            || e.smtp_host.len() > 253
+            || !e
+                .smtp_host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':'))
+        {
+            return err("alerts.email.smtp_host must be a host name or IP address");
+        }
+        if e.smtp_port == 0 {
+            return err("alerts.email.smtp_port must not be 0");
+        }
+        let loopback = e.smtp_host.eq_ignore_ascii_case("localhost")
+            || e.smtp_host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if e.security == SmtpSecurity::None && !loopback {
+            return err(
+                "alerts.email.security = \"none\" is only for an SMTP server on loopback; \
+                 use \"starttls\" or \"tls\"",
+            );
+        }
+        if !e.password_env.is_empty()
+            && !e
+                .password_env
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return err("alerts.email.password_env must be an environment variable name");
+        }
+        if !e.password_env.is_empty() && e.username.is_empty() {
+            return err("alerts.email.password_env needs a username");
+        }
+        if e.username.len() > 256 || e.username.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return err("alerts.email.username must be at most 256 visible characters");
+        }
+        let display = e.from.trim_end();
+        if display.bytes().any(|b| b < 0x20 || b == 0x7f) || display.len() > 320 {
+            return err("alerts.email.from must be one line");
+        }
+        if !valid_email(email_address(&e.from)) {
+            return err(format!(
+                "alerts.email.from '{}' needs an email address, like alerts@example.com",
+                e.from
+            ));
+        }
+        if e.to.is_empty() || e.to.len() > 50 {
+            return err("alerts.email.to must list 1 to 50 addresses");
+        }
+        if let Some(bad) = e.to.iter().find(|t| !valid_email(t)) {
+            return err(format!("alerts.email.to: '{bad}' is not an email address"));
+        }
+        if e.subject_prefix.len() > 64 || e.subject_prefix.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return err("alerts.email.subject_prefix must be at most 64 visible characters");
+        }
+        if !(1..=120).contains(&e.timeout_secs) {
+            return err("alerts.email.timeout_secs must be 1 to 120");
+        }
+    }
+    if a.rules.len() > MAX_ALERT_RULES {
+        return err(format!("alerts may have at most {MAX_ALERT_RULES} rules"));
+    }
+    let mut names = HashSet::new();
+    for r in &a.rules {
+        validate_alert_rule(r, cfg)?;
+        if r.window_secs < a.check_interval_secs {
+            return err(format!(
+                "alert rule '{}': window_secs must be at least alerts.check_interval_secs ({})",
+                r.name, a.check_interval_secs
+            ));
+        }
+        if !names.insert(r.name.as_str()) {
+            return err(format!("alert rule '{}' is defined twice", r.name));
+        }
+    }
+    Ok(())
+}
+
+/// Checks one rule against the routes and upstreams of `cfg`.
+pub fn validate_alert_rule(r: &AlertRule, cfg: &Config) -> Result<(), ConfigError> {
+    if !valid_name(&r.name) {
+        return err(format!(
+            "alert rule name '{}' may use only letters, digits, - _ .",
+            r.name
+        ));
+    }
+    let what = format!("alert rule '{}'", r.name);
+    match (r.above, r.below) {
+        (Some(_), Some(_)) => return err(format!("{what} takes above or below, not both")),
+        (None, None) => return err(format!("{what} needs above or below")),
+        (Some(v), None) | (None, Some(v)) if !v.is_finite() || v < 0.0 => {
+            return err(format!("{what}: the threshold must be a number 0 or more"));
+        }
+        _ => {}
+    }
+    if !(30..=MAX_ALERT_WINDOW).contains(&r.window_secs) {
+        return err(format!(
+            "{what}: window_secs must be 30 to {MAX_ALERT_WINDOW}"
+        ));
+    }
+    if r.repeat_minutes > 7 * 24 * 60 {
+        return err(format!("{what}: repeat_minutes must be at most 10080"));
+    }
+    if matches!(
+        r.metric,
+        AlertMetric::LatencyP95Ms | AlertMetric::LatencyP99Ms
+    ) && r.above.is_some_and(|v| v >= 10_000.0)
+    {
+        return err(format!(
+            "{what}: latency is measured up to 10000 ms, so above must be less"
+        ));
+    }
+    if r.metric == AlertMetric::UnhealthyTargets {
+        if !r.route.is_empty() {
+            return err(format!(
+                "{what}: unhealthy_targets is per upstream; use upstream, not route"
+            ));
+        }
+        if !r.upstream.is_empty() && cfg.upstream(&r.upstream).is_none() {
+            return err(format!("{what}: no upstream named '{}'", r.upstream));
+        }
+    } else {
+        if !r.upstream.is_empty() {
+            return err(format!(
+                "{what}: upstream is only for unhealthy_targets; use route"
+            ));
+        }
+        if !r.route.is_empty() && !cfg.routes.iter().any(|x| x.name == r.route) {
+            return err(format!("{what}: no route named '{}'", r.route));
+        }
+    }
+    Ok(())
+}
 
 /// Where gateway instances add up what each spent of a rate limit.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -1295,6 +1654,10 @@ impl Config {
             }
         }
 
+        if let Some(a) = &self.alerts {
+            validate_alerts(a, self)?;
+        }
+
         let mut project_names = HashSet::new();
         for p in &self.projects {
             if !valid_name(&p.name) {
@@ -1911,6 +2274,84 @@ key_sha256 = "{HASH}"
         assert!(e.0.contains("sign_body needs sign_secret_file"), "{e}");
         let e = Config::from_toml(&with("sign_body_max_bytes = 0")).unwrap_err();
         assert!(e.0.contains("sign_body_max_bytes"), "{e}");
+    }
+
+    #[test]
+    fn alerts_are_checked() {
+        let parse = |alerts: &str| {
+            Config::from_toml(&format!(
+                r#"
+[server]
+listen = "127.0.0.1:1"
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:9"]
+[[route]]
+name = "r"
+path_prefix = "/"
+upstream = "u"
+[alerts]
+{alerts}
+"#
+            ))
+        };
+        let email = |extra: &str| {
+            parse(&format!(
+                "[alerts.email]\nsmtp_host = \"smtp.example.com\"\n\
+                 from = \"Gateway <gw@example.com>\"\nto = [\"ops@example.com\"]\n{extra}"
+            ))
+        };
+        let ok = email("username = \"gw\"\npassword_env = \"SMTP_PASSWORD\"").unwrap();
+        let e = ok.alerts.as_ref().unwrap().email.as_ref().unwrap();
+        assert_eq!((e.smtp_port, e.security), (587, SmtpSecurity::Starttls));
+        assert_eq!(Config::from_toml(&ok.to_toml().unwrap()).unwrap(), ok);
+        for bad in [
+            "security = \"none\"",
+            "password_env = \"SMTP_PASSWORD\"",
+            "username = \"gw\"\npassword_env = \"not a name\"",
+            "timeout_secs = 0",
+        ] {
+            assert!(email(bad).is_err(), "{bad}");
+        }
+        let rule = |body: &str| parse(&format!("[[alerts.rule]]\nname = \"x\"\n{body}"));
+        let ok = rule("metric = \"error_rate\"\nroute = \"r\"\nabove = 5").unwrap();
+        assert_eq!(Config::from_toml(&ok.to_toml().unwrap()).unwrap(), ok);
+        assert!(rule("metric = \"unhealthy_targets\"\nupstream = \"u\"\nabove = 0").is_ok());
+        for bad in [
+            "metric = \"error_rate\"",
+            "metric = \"error_rate\"\nabove = 5\nbelow = 1",
+            "metric = \"error_rate\"\nabove = nan",
+            "metric = \"error_rate\"\nabove = 5\nroute = \"nope\"",
+            "metric = \"error_rate\"\nabove = 5\nupstream = \"u\"",
+            "metric = \"error_rate\"\nabove = 5\nwindow_secs = 10",
+            "metric = \"unhealthy_targets\"\nabove = 0\nroute = \"r\"",
+            "metric = \"latency_p95_ms\"\nabove = 10000",
+            "metric = \"nope\"\nabove = 5",
+        ] {
+            assert!(rule(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn email_addresses() {
+        for ok in ["a@b", "ops+x@example.com"] {
+            assert!(valid_email(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "a",
+            "@b",
+            "a@",
+            "a@b@c",
+            "a b@c",
+            "a@b\r\nX: y",
+            "a@b>",
+            "a,b@c",
+        ] {
+            assert!(!valid_email(bad), "{bad:?}");
+        }
+        assert_eq!(email_address("Ops <a@b.c>"), "a@b.c");
+        assert_eq!(email_address("a@b.c"), "a@b.c");
     }
 
     #[test]

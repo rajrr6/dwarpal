@@ -292,6 +292,8 @@ pub struct Shared {
     runtime: ArcSwap<Runtime>,
     pub limiter: RateLimiter,
     pub stats: Stats,
+    /// Alert rules' state and recent alerts, for the dashboard.
+    pub alerts: crate::alerts::Board,
     /// Where admin changes are saved. `None` keeps changes in memory only.
     pub config_path: Option<PathBuf>,
     /// One config change at a time, so no change is lost.
@@ -312,6 +314,7 @@ impl Shared {
             runtime: ArcSwap::from_pointee(runtime),
             limiter: RateLimiter::new(MAX_BUCKETS),
             stats: Stats::new(),
+            alerts: crate::alerts::Board::default(),
             config_path,
             write_lock: tokio::sync::Mutex::new(()),
             file_hash: std::sync::Mutex::new(file_hash),

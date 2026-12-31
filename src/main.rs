@@ -289,6 +289,14 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
             shared: Arc::clone(&shared),
         },
     ));
+    // Always runs, so alerts added later from the dashboard or a reload
+    // are checked too; with no [alerts] section it only waits.
+    server.add_service(background_service(
+        "alerts",
+        dwarpal::alerts::AlertService {
+            shared: Arc::clone(&shared),
+        },
+    ));
     if shared.current().cfg.rate_limit_store.is_some() {
         server.add_service(background_service(
             "rate limit store",

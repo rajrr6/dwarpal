@@ -113,3 +113,17 @@ rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route'
 
 # Signed requests to an upstream: add to its [[upstream]]
 # sign_secret_file = "/etc/dwarpal/payments-hmac"
+
+# Alerts by email. Rules can also be added on the dashboard's Alerts tab.
+# [alerts.email]
+# smtp_host = "smtp.example.com"        # port 587 with STARTTLS by default
+# username = "alerts@example.com"
+# password_env = "SMTP_PASSWORD"
+# from = "Dwarpal <alerts@example.com>"
+# to = ["oncall@example.com"]
+#
+# [[alerts.rule]]
+# name = "high-errors"
+# metric = "error_rate"                 # percent of requests answered 5xx
+# above = 5
+# window_secs = 300
