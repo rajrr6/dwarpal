@@ -264,6 +264,9 @@ pub enum ApplyError {
     /// The config file was edited since the gateway last read or wrote it;
     /// saving would overwrite those edits.
     FileChanged(String),
+    /// The caller's `If-Match` names an older config: someone else changed
+    /// it since the caller read it.
+    Conflict(String),
 }
 
 impl fmt::Display for ApplyError {
@@ -272,7 +275,8 @@ impl fmt::Display for ApplyError {
             ApplyError::Invalid(m)
             | ApplyError::NeedsRestart(m)
             | ApplyError::Io(m)
-            | ApplyError::FileChanged(m) => f.write_str(m),
+            | ApplyError::FileChanged(m)
+            | ApplyError::Conflict(m) => f.write_str(m),
         }
     }
 }
@@ -346,7 +350,7 @@ async fn check_now(lbs: Vec<Arc<Balancer>>) {
     let _ = tokio::time::timeout(FIRST_CHECK_TIMEOUT, all).await;
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).into()
 }

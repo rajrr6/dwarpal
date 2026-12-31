@@ -3854,6 +3854,18 @@ fn canary_and_mirror(engine: &str) {
     thread::sleep(Duration::from_millis(200));
     let n = mirrored.load(Ordering::SeqCst);
     assert!((50..=60).contains(&n), "{engine}: {n} mirrored");
+    // Requests that change something are never copied: the shadow could
+    // carry them out a second time.
+    for _ in 0..10 {
+        let r = request_with_body(gw.port, "POST", "/rel/x", &[], "{\"pay\":1}").unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        mirrored.load(Ordering::SeqCst),
+        n,
+        "{engine}: a POST was mirrored"
+    );
 
     // Sticky: each client stays on one side.
     let route = r#"{"name":"rel","path_prefix":"/rel","upstream":"stable",

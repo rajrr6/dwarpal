@@ -336,14 +336,16 @@ chosen. A canary with no healthy target is skipped, so a broken release
 never takes traffic down. LLM routes pick upstreams by model and refuse
 `canary` and `mirror`.
 
-`mirror` copies the request as sent upstream, head and body, rewritten to
-`connection: close` and marked `x-dwarpal-mirror: 1`, to a target of the
-mirror upstream on a spawned task with a 30 s limit; the answer is read and
-dropped. A global cap of 256 copies in flight means a slow mirror sheds
-copies instead of holding memory. Only bytes the gateway already holds can
-be copied: on the fast core the coalesced head and body (64 KiB), and the
-whole body of signed requests; on the Pingora engine, requests
-without a body. A copy is made once per request, not per retry.
+`mirror` copies GET, HEAD and OPTIONS requests without a body, on both
+engines; a request that changes something is never copied, since a mirror
+that shares data with the real upstream would carry it out twice. The copy
+is the request as sent upstream, rewritten to `connection: close` and
+marked `x-dwarpal-mirror: 1`, without `x-dwarpal-signature` (made for the
+route's own upstream, so a test system could replay it there) and, for a
+TLS mirror, with the mirror's own name as `host`. It goes to a target of
+the mirror upstream on a spawned task with a 30 s limit; the answer is read
+and dropped. A global cap of 256 copies in flight means a slow mirror sheds
+copies instead of holding memory. A copy is made once per request, not per retry.
 
 ### Upstream timeouts and retries
 

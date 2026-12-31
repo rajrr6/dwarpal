@@ -417,7 +417,23 @@ or a list of kinds) and `block_minutes`.
 Each setting comes from the most specific place that sets it: the route,
 then its project's policy and that policy's template, then the global policy
 and its template, then the built-in default. Denied addresses add up, so a
-project can refuse more clients but never fewer. The dashboard's Policies
+project can refuse more clients but never fewer.
+
+To make a global setting hold everywhere, list it in the global policy's
+`enforce`: projects and routes then keep the global value whatever they
+set. For example, on an internal gateway, so no route can be opened to the
+internet:
+
+```toml
+[policy]
+template = "internal"
+enforce = ["allow_ips", "attacks.block"]
+```
+
+The names are `rate_limit`, `allow_ips`, `attacks.enabled`,
+`attacks.signatures`, `attacks.brute_force`, `attacks.scan`,
+`attacks.flood`, `attacks.window_secs`, `attacks.block` and
+`attacks.block_minutes`. The dashboard's Policies
 tab shows every setting in effect and where it came from, edits each policy
 and applies or manages templates.
 
@@ -733,7 +749,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
 | | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory. Not on LLM routes |
-| | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. The fast core copies requests whose body it holds whole (up to 64 KiB, or a signed body); the Pingora engine copies GET, HEAD and OPTIONS without a body. Not on LLM routes |
+| | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. Only GET, HEAD and OPTIONS without a body are copied, so a write is never carried out twice; the copy has no `x-dwarpal-signature`, and a TLS mirror gets its own name as `host`. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
 | | `ip_rate_limit` | a limit for each client address, checked before the API key, token or certificate, so failed sign-ins count too |

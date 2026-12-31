@@ -85,16 +85,25 @@ async function pickProject(p) {
 $("#project-picker").addEventListener("change", (e) => { e.target.blur(); pickProject(e.target.value); });
 
 async function api(method, path, body) {
+  const headers = { authorization: "Bearer " + state.token };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  // A change says which config it was made on, so it never overwrites one
+  // someone else saved in the meantime.
+  if (method !== "GET" && state.config && state.config.version) headers["if-match"] = state.config.version;
   const res = await fetch("/api/" + path, {
     method,
-    headers: Object.assign({ authorization: "Bearer " + state.token },
-      body === undefined ? {} : { "content-type": "application/json" }),
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   let data = {};
   try { data = await res.json(); } catch (_) { /* empty body */ }
   if (res.status === 401) { signOut("Your admin token was not accepted."); throw new Error("unauthorized"); }
+  if (res.status === 412) {
+    // Load what the others saved, so the next try starts from it.
+    try { await loadConfig(); } catch (_) { /* keep the error below */ }
+  }
   if (!res.ok) throw new Error(data.message || ("HTTP " + res.status));
+  if (data && data.version && state.config) state.config.version = data.version;
   return data;
 }
 

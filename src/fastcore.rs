@@ -2939,17 +2939,37 @@ pub(crate) fn mirror(rt: &Runtime, route: usize, request: &[u8]) {
     let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
         return;
     };
+    // Only requests that change nothing are copied, as on both engines: a
+    // copied POST would be carried out twice if the mirror shares data.
+    let safe = [&b"GET "[..], b"HEAD ", b"OPTIONS "]
+        .iter()
+        .any(|m| request.starts_with(m));
+    if !safe || end + 4 != request.len() {
+        return;
+    }
     if MIRRORS.fetch_add(1, Ordering::Relaxed) >= MAX_MIRRORS {
         MIRRORS.fetch_sub(1, Ordering::Relaxed);
         return;
     }
-    // The same head, but this connection closes after one answer.
+    // The same head, but this connection closes after one answer. The
+    // signature was made for the route's own upstream: a mirror (often a
+    // less trusted test system) must not get a request it could replay
+    // there, so it goes. A TLS mirror is asked for by its own name.
+    let tls_host = u.tls.then_some(u.sni.as_str()).filter(|h| !h.is_empty());
     let mut bytes = Vec::with_capacity(request.len() + 48);
     for line in request[..end + 2].split_inclusive(|&b| b == b'\n') {
         let name = line.split(|&b| b == b':').next().unwrap_or(b"");
-        if !eq_ic(name, "connection") && !eq_ic(name, "x-dwarpal-mirror") {
-            bytes.extend_from_slice(line);
+        if eq_ic(name, "connection")
+            || eq_ic(name, "x-dwarpal-mirror")
+            || eq_hdr(name, crate::signing::HEADER)
+            || (tls_host.is_some() && eq_ic(name, "host"))
+        {
+            continue;
         }
+        bytes.extend_from_slice(line);
+    }
+    if let Some(h) = tls_host {
+        bytes.extend_from_slice(format!("host: {h}\r\n").as_bytes());
     }
     bytes.extend_from_slice(b"connection: close\r\nx-dwarpal-mirror: 1\r\n\r\n");
     bytes.extend_from_slice(&request[end + 4..]);

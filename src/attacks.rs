@@ -947,6 +947,8 @@ pub struct Detector {
     /// Blocks by client; one client can have a block everywhere and
     /// blocks in some projects.
     blocked: Mutex<HashMap<IpAddr, Vec<Blocked>>>,
+    /// What `blocked` holds, published for the request path.
+    live: arc_swap::ArcSwap<HashMap<IpAddr, Vec<Live>>>,
     /// How many addresses are blocked, so the request path skips the lock
     /// when none is.
     blocked_count: std::sync::atomic::AtomicUsize,
@@ -969,6 +971,19 @@ pub struct Blocked {
     pub reason: String,
     /// Requests refused since.
     pub refused: u64,
+    /// Counts refusals without a lock; `refused` is read from it.
+    #[serde(skip)]
+    refusals: Arc<AtomicU64>,
+}
+
+/// A block as the request path reads it, from a snapshot that needs no
+/// lock, so a long block list during an attack never makes every request
+/// wait on one mutex.
+#[derive(Debug)]
+struct Live {
+    project: Option<String>,
+    until: u64,
+    refusals: Arc<AtomicU64>,
 }
 
 impl Default for Detector {
@@ -982,6 +997,7 @@ impl Default for Detector {
             totals: Default::default(),
             last_email: Mutex::new(LastEmail::default()),
             blocked: Mutex::new(HashMap::new()),
+            live: Default::default(),
             blocked_count: Default::default(),
         }
     }
@@ -1065,7 +1081,9 @@ impl Detector {
             if until > cur.until {
                 cur.until = until;
             }
-            return cur.until;
+            let until = cur.until;
+            self.recount(&b);
+            return until;
         }
         list.push(Blocked {
             client_ip: key,
@@ -1075,13 +1093,30 @@ impl Detector {
             reason,
             project,
             refused: 0,
+            refusals: Default::default(),
         });
         log_block(list.last().expect("just pushed"));
         self.recount(&b);
         until
     }
 
+    /// Publishes the block list to the request path, after a change.
     fn recount(&self, b: &HashMap<IpAddr, Vec<Blocked>>) {
+        let live = b
+            .iter()
+            .map(|(ip, list)| {
+                let v = list
+                    .iter()
+                    .map(|x| Live {
+                        project: x.project.clone(),
+                        until: x.until,
+                        refusals: Arc::clone(&x.refusals),
+                    })
+                    .collect();
+                (*ip, v)
+            })
+            .collect();
+        self.live.store(Arc::new(live));
         self.blocked_count
             .store(b.values().map(Vec::len).sum(), Ordering::Relaxed);
     }
@@ -1101,14 +1136,14 @@ impl Detector {
         if self.blocked_count.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let mut b = lock(&self.blocked);
-        let entry = b
-            .get_mut(&client_key(ip))?
-            .iter_mut()
+        let live = self.live.load();
+        let entry = live
+            .get(&client_key(ip))?
+            .iter()
             .filter(|x| x.until > now_ms)
             .filter(|x| x.project.as_deref().is_none_or(|p| p == project))
             .max_by_key(|x| x.until)?;
-        entry.refused += 1;
+        entry.refusals.fetch_add(1, Ordering::Relaxed);
         Some((entry.until - now_ms).div_ceil(1000))
     }
 
@@ -1124,6 +1159,10 @@ impl Detector {
             .flatten()
             .filter(|b| b.until > now_ms)
             .cloned()
+            .map(|mut b| {
+                b.refused = b.refusals.load(Ordering::Relaxed);
+                b
+            })
             .collect();
         v.sort_by_key(|b| std::cmp::Reverse(b.since));
         v
