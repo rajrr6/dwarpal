@@ -636,7 +636,7 @@ impl ProxyHttp for Gateway {
             }
         }
 
-        let caller_limit = consumer_limit.or(route.rate_limit);
+        let caller_limit = consumer_limit.or(rt.route_limits[index]);
         if caller_limit.is_some() || route.total_rate_limit.is_some() {
             let key = caller_limit.map(|_| {
                 let who = match (&rate_who, &ctx.consumer) {
@@ -1189,7 +1189,7 @@ impl ProxyHttp for Gateway {
                 error: e.map(|e| e.to_string()),
             });
         }
-        if let Some(cfg) = ctx.rt.cfg.alerts.as_ref().and_then(|a| a.attacks.as_ref())
+        if let Some(cfg) = ctx.rt.attacks_for(ctx.route)
             && let Some(peer) = ctx.client_ip
             && !matches!(outcome, "health" | "acme_challenge")
         {

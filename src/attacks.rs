@@ -27,7 +27,7 @@ use aho_corasick::AhoCorasick;
 use async_trait::async_trait;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,7 +49,7 @@ const EMAIL_LIST: usize = 25;
 const VIEW_LIST: usize = 200;
 
 /// A kind of attack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Attack {
     SqlInjection,
@@ -1126,7 +1126,12 @@ impl Detector {
 
     /// The dashboard's view: settings, totals and incidents, most recent
     /// first.
-    pub fn view(&self, cfg: Option<&AttacksConfig>, email: bool) -> serde_json::Value {
+    pub fn view(
+        &self,
+        cfg: Option<&AttacksConfig>,
+        enabled: bool,
+        email: bool,
+    ) -> serde_json::Value {
         let mut list: Vec<Incident> = lock(&self.incidents).values().cloned().collect();
         let count = list.len();
         list.sort_by_key(|i| std::cmp::Reverse(i.last_seen));
@@ -1144,7 +1149,7 @@ impl Detector {
             })
             .collect();
         serde_json::json!({
-            "enabled": cfg.is_some(),
+            "enabled": enabled,
             "settings": cfg,
             "email": email,
             "kinds": kinds,
@@ -1324,12 +1329,11 @@ impl BackgroundService for AttackService {
 impl AttackService {
     async fn tick(&self, last_sent_ms: &mut u64) {
         let rt = self.shared.current();
-        let Some(alerts) = rt.cfg.alerts.as_ref() else {
+        if !rt.attacks_anywhere() {
             return;
-        };
-        let Some(cfg) = alerts.attacks.as_ref() else {
-            return;
-        };
+        }
+        let alerts = rt.cfg.alerts.as_ref();
+        let cfg = alerts.and_then(|a| a.attacks.clone()).unwrap_or_default();
         let now = crate::access_log::now_ms();
         let det = &self.shared.attacks;
         det.prune(now);
@@ -1341,7 +1345,7 @@ impl AttackService {
             return;
         }
         *last_sent_ms = now;
-        let Some(email) = alerts.email.clone() else {
+        let Some(email) = alerts.and_then(|a| a.email.clone()) else {
             det.set_last_email(now, reports.len(), "log only");
             return;
         };

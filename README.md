@@ -208,6 +208,10 @@ Security notes:
 | `GET /api/llm/usage` | tokens, requests and refusals per LLM route and consumer |
 | `GET /api/plugins` | each plugin with its calls and failures, and the total of plugin timeouts |
 | `PUT /api/projects/{name}` / `DELETE` | create or replace a project: `{"name", "description"?}` / remove one that has no routes left |
+| `GET /api/policies` | the global and project policies, as written and in effect (with where each setting comes from), and every template |
+| `PUT /api/policies/global` | replace the global policy, with the fields of `[policy]` |
+| `PUT /api/policies/projects/{name}` | replace a project's policy; `{}` clears it |
+| `PUT /api/policies/templates/{name}` / `DELETE` | create or replace a template: `{"name", "description"?, "policy"}` / remove one no policy uses |
 | `GET /api/errors` / `GET /api/errors/{since_ms}` | the last 2000 failed requests (status 400 or above, at most 200 a second), newest first; with a time in Unix milliseconds, only those after it |
 | `GET /api/certificates` | every certificate in use: listener, names, `not_before`, `not_after` (Unix seconds) and whether it renews soon |
 | `PUT /api/routes/{name}` / `DELETE` | create or replace / remove a route |
@@ -273,21 +277,77 @@ repeat_minutes = 60                # send again every hour while it lasts
 - Each gateway instance checks and sends for its own traffic. State is in
   memory: after a restart, a problem that is still there alerts again.
 
-## Attack detection
+## Policies
 
-With `[alerts.attacks]`, the gateway looks at every request for signs of an
-attack and emails what it finds through `[alerts.email]`.
+Settings that apply to many routes at once. The global policy, `[policy]`,
+applies to every route; each project can have its own, `[project.policy]`,
+for its routes. Either can start from a template and change a few fields.
 
 ```toml
-[alerts.attacks]                  # every setting below is optional
+[policy]                          # every route
+template = "standard"
+deny_ips = ["198.51.100.0/24"]
+[policy.attacks]
+block_minutes = 45
+ignore_ips = ["192.0.2.10"]       # your own scanner; global policy only
+
+[[project]]
+name = "billing"
+[project.policy]                  # this project's routes
+template = "strict"
+[project.policy.attacks]
+block = ["sql_injection", "brute_force"]
+
+[[policy_template]]               # templates of your own
+name = "partner"
+description = "Partner integrations"
+[policy_template.policy]
+allow_ips = ["203.0.113.0/24"]
+rate_limit = { requests_per_second = 50, burst = 100 }
+```
+
+A policy can set `rate_limit` (for routes without their own), `allow_ips`
+(for routes without their own; `[]` allows any client), `deny_ips`, and under
+`attacks`: `enabled`, `signatures`, `brute_force`, `scan`, `flood`,
+`window_secs`, `block` (`off`, `high`, `medium` for medium and high, `all`,
+or a list of kinds) and `block_minutes`.
+
+| Built-in template | Sets |
+|---|---|
+| `open` | detection on, blocks nothing |
+| `standard` | detection on, blocks high-severity attacks for 30 min, 100 requests a second per client |
+| `strict` | blocks medium and high for 2 h, lower brute force, scan and flood thresholds, 20 requests a second |
+| `internal` | allows only private and loopback addresses, detection on |
+
+Each setting comes from the most specific place that sets it: the route,
+then its project's policy and that policy's template, then the global policy
+and its template, then the built-in default. Denied addresses add up, so a
+project can refuse more clients but never fewer. The dashboard's Policies
+tab shows every setting in effect and where it came from, edits each policy
+and applies or manages templates.
+
+## Attack detection
+
+When a policy turns `attacks` on, the gateway looks at every request on its
+routes for signs of an attack and emails what it finds through
+`[alerts.email]`. What is detected is set in the policies above;
+`[alerts.attacks]` sets how often it emails.
+
+```toml
+[policy.attacks]                  # every setting below is optional
+enabled = true
 brute_force = 20                  # auth failures (401/403) from one client per window
 scan = 50                         # 404s from one client per window
 flood = 3000                      # requests from one client per window
 window_secs = 60
+
+[alerts.attacks]
 email_every_secs = 300            # the first email goes at once, later ones are batched
 repeat_minutes = 60               # report an attack that goes on again after an hour
-ignore_ips = ["192.0.2.10"]       # your own scanner or monitoring
 ```
+
+An older config that put the detection settings in `[alerts.attacks]` still
+loads: they move to the global policy, and detection stays on.
 
 | Attack | Spotted by |
 |---|---|
@@ -306,7 +366,7 @@ ignore_ips = ["192.0.2.10"]       # your own scanner or monitoring
   (`"kind":"attack"`) and, with `[metrics]`, counted in
   `dwarpal_attack_requests_total`.
 - The dashboard's Security tab lists the attacks of the last day and turns
-  detection on, off or changes its settings.
+  detection on, off or changes the global policy's settings.
 - It catches the common attacks that show in a request's line and headers.
   It does not read bodies, and an attack that looks like normal traffic
   passes. Clients are told apart by the address that connects to the

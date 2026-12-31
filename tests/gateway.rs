@@ -3573,7 +3573,16 @@ email_every_secs = 10
 
     let auth = format!("Bearer {ADMIN_TOKEN}");
     let h = [("authorization", auth.as_str())];
-    let v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
+    // The stand-in server has the message before the gateway has read its
+    // last reply, so "sent" can show a moment after the mail arrives.
+    let mut v = String::new();
+    for _ in 0..50 {
+        v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
+        if v.contains("\"delivery\":\"sent\"") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert!(v.contains("\"incident_count\":4"), "{v}");
     assert!(v.contains("\"delivery\":\"sent\""), "{v}");
     let metrics = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;

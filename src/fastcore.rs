@@ -988,7 +988,7 @@ impl ReqLog {
                 error: self.error.clone(),
             });
         }
-        if let Some(cfg) = rt.cfg.alerts.as_ref().and_then(|a| a.attacks.as_ref())
+        if let Some(cfg) = rt.attacks_for(self.route)
             && !matches!(self.outcome, "health" | "acme_challenge")
             && let Ok(peer) = client_ip.parse::<std::net::IpAddr>()
         {
@@ -1219,7 +1219,7 @@ async fn prepare<'r>(
     let target_str = std::str::from_utf8(target).unwrap_or("");
     log.path
         .push_str(target_str.split('?').next().unwrap_or(""));
-    let attacks = rt.cfg.alerts.as_ref().is_some_and(|a| a.attacks.is_some());
+    let attacks = rt.attacks_anywhere();
     if attacks && let Some((_, q)) = target_str.split_once('?') {
         log.query.push_str(q);
     }
@@ -1534,7 +1534,7 @@ async fn prepare<'r>(
         }
     }
     let mut rate: Option<Decision> = None;
-    let caller_limit = consumer_limit.or(route.rate_limit);
+    let caller_limit = consumer_limit.or(rt.route_limits[route_idx]);
     if caller_limit.is_some() || route.total_rate_limit.is_some() {
         let key = caller_limit.map(|_| match (&rate_who, &log.consumer) {
             (Some(who), _) => format!("{}|{who}", route.name),

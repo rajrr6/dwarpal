@@ -145,6 +145,7 @@
       const failed = e.delivery.startsWith("failed");
       nodes.push(make("p", "Last attack email: " + when(e.at) + ", " + e.incidents + (e.incidents === 1 ? " attack, " : " attacks, ") + e.delivery + ".", failed ? "error" : "muted"));
     }
+    nodes.push(make("p", "The settings below are the global policy's. Projects can watch their routes with their own settings, and block attackers, on the Policies tab.", "muted"));
     nodes.push(make("p", "Detection only watches: requests are still handled as usual. It catches the common attacks that show in a request's path, query and headers, not every attack.", "muted"));
     box.replaceChildren(...nodes);
   }

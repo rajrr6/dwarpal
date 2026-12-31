@@ -249,7 +249,7 @@ impl ServeHttp for MetricsApp {
                 let snap = self.shared.stats.snapshot();
                 let mut text = render(&rt, &snap, self.engine, self.in_flight.map(|f| f()));
                 render_alerts(&mut text, &self.shared.alerts.firing());
-                if rt.cfg.alerts.as_ref().is_some_and(|a| a.attacks.is_some()) {
+                if rt.attacks_anywhere() {
                     render_attacks(&mut text, &self.shared.attacks.totals());
                 }
                 (200, CONTENT_TYPE, text.into_bytes())
