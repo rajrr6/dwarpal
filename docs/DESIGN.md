@@ -38,7 +38,8 @@ shares it through a store (see Fleets below).
   it from the `h2` crate: each stream is written out as an HTTP/1.1 request
   head and goes through the same checks as HTTP/1 (routing, keys, limits,
   the smuggling checks), then to the upstream over HTTP/1.1 from the same
-  pool. Split cookies are joined again, and a body with no length goes up
+  pool, or over HTTP/2 for `http2` upstreams (see HTTP/2 upstreams and
+  gRPC below). Split cookies are joined again, and a body with no length goes up
   chunked. With `http3 = true`, each worker also has its own `SO_REUSEPORT`
   UDP socket and QUIC endpoint (`quinn`, TLS 1.3), and HTTP/3 requests
   (`h3`) take the same path as HTTP/2. The kernel sends every packet from
@@ -289,7 +290,11 @@ the same decision turns it off again for an answer it shouldn't touch.
 Each upstream with `health_check_interval_secs` above 0 is checked in the
 background. The check opens a TCP connection, or, with `health_check_path`,
 sends `GET <path>` with the upstream's TLS settings and passes on 2xx or
-3xx. A target must fail `health_check_failures` checks in a row to be taken
+3xx. With `health_check_grpc_service` (`http2` upstreams) it calls
+`grpc.health.v1.Health/Check` over HTTP/2 and passes on `SERVING` with
+`grpc-status` 0; the request and answer protobufs are a few bytes each, so
+they are written and read by hand (`src/grpc.rs`) rather than with a
+protobuf library. A target must fail `health_check_failures` checks in a row to be taken
 out and pass `health_check_successes` in a row to come back. A target out
 of service gets no requests and no retries; when every target is out the
 route answers 503. Both engines share the same checker.
@@ -411,6 +416,48 @@ POST is never sent twice. Each retry goes to a healthy target this request
 has not tried; with one target there is nothing to retry. Separately, a
 pooled connection the upstream had closed is replaced by a fresh one to the
 same target, as before.
+
+### HTTP/2 upstreams and gRPC
+
+`http2 = true` on an upstream makes both engines speak HTTP/2 to it: by
+ALPN over TLS, or cleartext with prior knowledge (h2c).
+
+On Pingora this is Pingora's own HTTP/2 client (the peer's HTTP version is
+set to 2 only, up to 100 streams per connection).
+
+On the core engine (`src/fastcore/h2up.rs`) each worker keeps one
+connection per target, driven by its own local task, and opens a stream
+per request; a connection that fails or is closing is dropped from the pool
+and replaced on the next request (a pooled one up to twice, as for
+HTTP/1.1). The rest of the core keeps writing and reading HTTP/1.1, and
+`h2up` translates: the head `prepare` wrote becomes the HTTP/2 request
+(`host` becomes `:authority`, hop-by-hop headers go, `te: trailers` is
+added), the body, as HTTP/1.1 framed it, goes out as DATA frames as fast as
+the upstream's flow control allows, and the answer reads back as an
+HTTP/1.1 response: as is when it has a length, otherwise chunked with the
+HTTP/2 trailers as the chunked trailer section. An HTTP/1.1 client gets
+that response as it is; for HTTP/2 and HTTP/3 clients the chunked trailers
+become trailers again. So all the response handling (plugins, shaping,
+idempotency, LLM accounting) is the same code for both kinds of upstream.
+
+For HTTP/2 and HTTP/3 clients a request with a body is sent both ways at
+once: a task of its own copies the client's body up while the answer comes
+down, as bidirectional gRPC streams need, and is stopped when the answer
+ends. HTTP/1.1 clients send their body first, then read the answer.
+
+`server.h2c = true` accepts cleartext HTTP/2 on the plain listener: the
+core engine peeks at the first 24 bytes of each connection for the
+HTTP/2 preface (off: no peek at all), Pingora uses its own `h2c` option.
+
+A request with `content-type: application/grpc` (not gRPC-Web) is marked
+as gRPC. Refusals the gateway makes itself (no route, keys, limits, no
+healthy target, upstream failures) then go out as gRPC's trailers-only
+answer: HTTP 200 and `grpc-status`, `grpc-message` in a head that ends the
+stream, with the HTTP status mapped as gRPC's own table does, except that
+429 and 413 are `RESOURCE_EXHAUSTED`. On Pingora that head is written to
+the HTTP/2 stream directly, because Pingora's session drops the
+end-of-stream flag on a head. Every gRPC answer's `grpc-status` is in the
+access log.
 
 ### Auth
 

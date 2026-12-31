@@ -1077,6 +1077,11 @@ pub struct ServerConfig {
     /// on your own traffic first. Read at start only.
     #[serde(default = "default_true")]
     pub work_stealing: bool,
+    /// Also accept cleartext HTTP/2 on `listen` (h2c with prior knowledge,
+    /// as gRPC clients without TLS speak it). Default `false`. Read at
+    /// start only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub h2c: bool,
     /// Which proxy engine serves traffic: `core`, Dwarpal's own (default),
     /// or `pingora`. Read at start only.
     #[serde(default)]
@@ -1336,6 +1341,12 @@ pub struct UpstreamConfig {
     /// SNI and certificate name to use when `tls` is true.
     #[serde(default)]
     pub sni: String,
+    /// Speak HTTP/2 to the targets: over TLS (ALPN `h2`) when `tls` is
+    /// true, cleartext (h2c, prior knowledge) otherwise. Requests share a
+    /// few connections as streams, and response trailers are passed on, as
+    /// gRPC services need.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub http2: bool,
     /// Seconds between TCP health checks. 0 turns health checks off.
     #[serde(default = "default_health_interval")]
     pub health_check_interval_secs: u64,
@@ -1376,6 +1387,12 @@ pub struct UpstreamConfig {
     /// target's host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check_host: Option<String>,
+    /// With `http2`: health checks call the standard gRPC health service
+    /// (`grpc.health.v1.Health/Check`) for this service name, and pass
+    /// when it answers `SERVING`. An empty name asks about the whole
+    /// server. Not with `health_check_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check_grpc_service: Option<String>,
     /// Longest wait for one check, in milliseconds.
     #[serde(default = "default_check_timeout")]
     pub health_check_timeout_ms: u64,
@@ -2887,6 +2904,26 @@ impl Config {
                     u.name
                 ));
             }
+            if let Some(svc) = &u.health_check_grpc_service {
+                if !u.http2 {
+                    return err(format!(
+                        "upstream '{}' health_check_grpc_service needs http2 = true",
+                        u.name
+                    ));
+                }
+                if u.health_check_path.is_some() {
+                    return err(format!(
+                        "upstream '{}' takes health_check_path or health_check_grpc_service, not both",
+                        u.name
+                    ));
+                }
+                if svc.len() > 256 || svc.bytes().any(|b| b <= b' ' || b == 0x7f) {
+                    return err(format!(
+                        "upstream '{}' health_check_grpc_service must be a service name of at most 256 characters, with no spaces",
+                        u.name
+                    ));
+                }
+            }
             if let Some(p) = &u.health_check_path
                 && (!p.starts_with('/') || p.bytes().any(|b| b <= b' ' || b == 0x7f))
             {
@@ -3852,6 +3889,43 @@ key_sha256 = "{HASH}"
             ("health_check_timeout_ms = 0", "health_check_timeout_ms"),
             ("health_check_failures = 0", "health_check_failures"),
             ("health_check_successes = 11", "health_check_successes"),
+        ] {
+            let e = Config::from_toml(&with(line)).unwrap_err();
+            assert!(e.0.contains(word), "{line}: {e}");
+        }
+    }
+
+    #[test]
+    fn grpc_health_checks_need_http2() {
+        let with = |line: &str| {
+            base().replace(
+                "targets = [\"127.0.0.1:3000\"]",
+                &format!("targets = [\"127.0.0.1:3000\"]\n{line}"),
+            )
+        };
+        let ok = Config::from_toml(&with(
+            "http2 = true\nhealth_check_grpc_service = \"helloworld.Greeter\"",
+        ))
+        .unwrap();
+        assert!(ok.upstreams[0].http2);
+        assert_eq!(
+            ok.upstreams[0].health_check_grpc_service.as_deref(),
+            Some("helloworld.Greeter")
+        );
+        // Off by default, and left out of a saved config then.
+        let plain = Config::from_toml(&base()).unwrap();
+        assert!(!plain.upstreams[0].http2);
+        assert!(!plain.to_toml().unwrap().contains("http2"));
+        for (line, word) in [
+            ("health_check_grpc_service = \"\"", "needs http2"),
+            (
+                "http2 = true\nhealth_check_grpc_service = \"\"\nhealth_check_path = \"/h\"",
+                "not both",
+            ),
+            (
+                "http2 = true\nhealth_check_grpc_service = \"a b\"",
+                "no spaces",
+            ),
         ] {
             let e = Config::from_toml(&with(line)).unwrap_err();
             assert!(e.0.contains(word), "{line}: {e}");

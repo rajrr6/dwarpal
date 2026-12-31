@@ -206,6 +206,7 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
     let shutdown_timeout = cfg.server.shutdown_timeout_secs;
     let grace_period = cfg.server.grace_period_secs;
     let tls = cfg.server.tls.clone();
+    let h2c = cfg.server.h2c;
     let admin_listen = cfg.admin.as_ref().map(|a| a.listen.clone());
     let admin_tls = cfg.admin.as_ref().and_then(|a| a.tls.clone());
     let metrics_listen = cfg.metrics.as_ref().map(|m| m.listen.clone());
@@ -325,6 +326,12 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
                 &server.configuration,
                 proxy::Gateway::new(Arc::clone(&shared)),
             );
+            if h2c && let Some(app) = svc.app_logic_mut() {
+                // Cleartext HTTP/2 on `listen`, for gRPC clients without TLS.
+                let mut options = pingora::apps::HttpServerOptions::default();
+                options.h2c = true;
+                app.server_options = Some(options);
+            }
             svc.add_tcp(&listen);
             if let (Some(t), Some(certs)) = (&tls, &server_certs) {
                 // The same certificate source as the core engine, so files

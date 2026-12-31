@@ -24,6 +24,9 @@ pub struct AccessLog<'a> {
     pub outcome: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The gRPC status of a gRPC answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_status: Option<u32>,
 }
 
 pub fn write(entry: &AccessLog<'_>) {

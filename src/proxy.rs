@@ -94,6 +94,13 @@ pub struct Ctx {
     mirrored: bool,
     /// The answer to keep for this request's idempotency key.
     idem: Option<crate::idempotency::Recorder>,
+    /// A gRPC request: the gateway's own refusals go out as gRPC status.
+    grpc: bool,
+    /// The `grpc-status` of the answer, from its head or trailers.
+    grpc_status: Option<u32>,
+    /// The HTTP status a gRPC refusal stands for, logged in place of the
+    /// 200 it went out with.
+    logged_status: Option<u16>,
 }
 
 impl Ctx {
@@ -145,6 +152,9 @@ impl Ctx {
 }
 
 /// GET, HEAD or OPTIONS with no body: safe to send to another target.
+/// Streams an HTTP/2 upstream connection carries before another is opened.
+const H2_STREAMS_PER_CONNECTION: usize = 100;
+
 fn safe_to_resend(req: &RequestHeader) -> bool {
     let method_ok = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
     let no_body = !req.headers.contains_key("transfer-encoding")
@@ -241,6 +251,36 @@ impl Gateway {
         extra: &[(&'static str, String)],
     ) -> Result<bool> {
         ctx.outcome = outcome;
+        if ctx.grpc {
+            // gRPC's "Trailers-Only" answer: HTTP 200 with the status in
+            // the head and no body. The log keeps the HTTP status.
+            ctx.grpc_status = Some(crate::grpc::status_for_http(status));
+            let mut h = ResponseHeader::build(200, Some(6 + extra.len()))?;
+            for (k, v) in crate::grpc::trailers_only(status, message) {
+                h.insert_header(k, v)?;
+            }
+            h.insert_header("x-request-id", ctx.request_id.as_str())?;
+            for (k, v) in extra {
+                h.insert_header(*k, v.as_str())?;
+            }
+            for (k, v) in &ctx.cors {
+                h.insert_header(k.clone(), v.as_str())?;
+            }
+            // Pingora's session drops the end-of-stream flag on an HTTP/2
+            // head, so it goes to the HTTP/2 stream itself: the head must
+            // end the stream for gRPC to read it as trailers-only.
+            match session.as_downstream_mut() {
+                pingora::protocols::http::ServerSession::H2(s) => {
+                    s.write_response_header(Box::new(h), true)?;
+                }
+                _ => {
+                    session.write_response_header(Box::new(h), false).await?;
+                    session.write_response_body(None, true).await?;
+                }
+            }
+            ctx.logged_status = Some(status);
+            return Ok(true);
+        }
         let body = Bytes::from(
             serde_json::json!({ "error": outcome, "message": message, "request_id": ctx.request_id })
                 .to_string(),
@@ -575,6 +615,9 @@ impl ProxyHttp for Gateway {
             canary: false,
             mirrored: false,
             idem: None,
+            grpc: false,
+            grpc_status: None,
+            logged_status: None,
         }
     }
 
@@ -604,6 +647,10 @@ impl ProxyHttp for Gateway {
         ctx.client_ip = client_ip(session);
         let rt = Arc::clone(&ctx.rt);
         let req = session.req_header();
+        ctx.grpc = req
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .is_some_and(|v| crate::grpc::is_grpc(v.as_bytes()));
         ctx.request_id = req
             .headers
             .get("x-request-id")
@@ -1148,6 +1195,12 @@ impl ProxyHttp for Gateway {
         peer.options.connection_timeout = Some(upstream.connect_timeout());
         peer.options.total_connection_timeout = Some(upstream.connect_timeout());
         peer.options.read_timeout = Some(upstream.read_timeout());
+        if upstream.http2 {
+            // HTTP/2 only: by ALPN over TLS, h2c with prior knowledge
+            // otherwise. Requests share each connection as streams.
+            peer.options.set_http_version(2, 2);
+            peer.options.max_h2_streams = H2_STREAMS_PER_CONNECTION;
+        }
         Ok(Box::new(peer))
     }
 
@@ -1442,6 +1495,16 @@ impl ProxyHttp for Gateway {
             bytes.extend_from_slice(b"\r\n");
             crate::fastcore::mirror(&ctx.rt, i, &bytes);
         }
+        // The one `te` HTTP/2 allows; gRPC servers look for it.
+        if ctx.grpc
+            && ctx
+                .rt
+                .cfg
+                .upstream(ctx.upstream_name().unwrap_or(""))
+                .is_some_and(|u| u.http2)
+        {
+            upstream_request.insert_header("te", "trailers")?;
+        }
         Ok(())
     }
 
@@ -1453,6 +1516,9 @@ impl ProxyHttp for Gateway {
     ) -> Result<()> {
         ctx.answered = true;
         ctx.record_target(Some(upstream_response.status.as_u16()));
+        if let Some(v) = upstream_response.headers.get("grpc-status") {
+            ctx.grpc_status = crate::grpc::parse_status(v.as_bytes());
+        }
         if let Some(r) = &mut ctx.idem {
             r.head(
                 upstream_response.status.as_u16(),
@@ -1462,6 +1528,18 @@ impl ProxyHttp for Gateway {
             );
         }
         Ok(())
+    }
+
+    async fn response_trailer_filter(
+        &self,
+        _session: &mut Session,
+        upstream_trailers: &mut http::HeaderMap,
+        ctx: &mut Ctx,
+    ) -> Result<Option<Bytes>> {
+        if let Some(v) = upstream_trailers.get("grpc-status") {
+            ctx.grpc_status = crate::grpc::parse_status(v.as_bytes());
+        }
+        Ok(None)
     }
 
     fn upstream_response_body_filter(
@@ -1674,10 +1752,12 @@ impl ProxyHttp for Gateway {
         if let (Some(t), Some(llm)) = (ctx.llm.take(), ctx.rt.llm.as_ref()) {
             llm.finish(t);
         }
-        let status = session
-            .response_written()
-            .map(|r| r.status.as_u16())
-            .unwrap_or(0);
+        let status = ctx.logged_status.unwrap_or_else(|| {
+            session
+                .response_written()
+                .map(|r| r.status.as_u16())
+                .unwrap_or(0)
+        });
         let trace = ctx.trace.take();
         let req = session.req_header();
         let route = ctx.route();
@@ -1737,6 +1817,7 @@ impl ProxyHttp for Gateway {
                 duration_ms,
                 outcome,
                 error: e.map(|e| e.to_string()),
+                grpc_status: ctx.grpc_status,
             });
         }
         if ctx.rt.attacks_for(ctx.route).is_some()
