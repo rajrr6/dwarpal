@@ -116,7 +116,10 @@ impl Identity {
     pub fn on(&self, project: &str, perm: Perm) -> bool {
         self.global(perm)
             || (!project.is_empty()
-                && self.projects.get(project).is_some_and(|r| role_allows(*r, perm)))
+                && self
+                    .projects
+                    .get(project)
+                    .is_some_and(|r| role_allows(*r, perm)))
     }
 
     /// The permission on at least one project.
@@ -249,7 +252,10 @@ pub fn need(cfg: &Config, method: &str, segments: &[&str], body: &[u8]) -> Need 
         ("GET", _) => Anywhere(Perm::Read),
 
         ("PUT", ["routes", name]) => {
-            let new = body_json(body)["project"].as_str().unwrap_or("").to_string();
+            let new = body_json(body)["project"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
             let mut ps = vec![new];
             if cfg.routes.iter().any(|r| r.name == *name) {
                 ps.push(route_project(cfg, name).to_string());
@@ -383,14 +389,17 @@ pub fn allowed(id: &Identity, need: &Need) -> bool {
 /// Why a call was refused, for the 403 answer.
 pub fn refusal(need: &Need) -> String {
     match need {
-        Need::Global(p) => format!(
-            "this needs the {} permission on all projects",
-            p.as_str()
-        ),
+        Need::Global(p) => format!("this needs the {} permission on all projects", p.as_str()),
         Need::Projects(p, ps) => {
             let names: Vec<&str> = ps
                 .iter()
-                .map(|x| if x.is_empty() { "routes in no project" } else { x })
+                .map(|x| {
+                    if x.is_empty() {
+                        "routes in no project"
+                    } else {
+                        x
+                    }
+                })
                 .collect();
             format!(
                 "this needs the {} permission on {}",
@@ -419,7 +428,11 @@ pub fn may_change_user(
     }
     let old_role = old.and_then(|u| u.role);
     let new_role = new.and_then(|u| u.role);
-    if old_role != new_role && !(id.global(Perm::Access) && new_role != Some(AdminRole::Owner) && old_role != Some(AdminRole::Owner)) {
+    if old_role != new_role
+        && !(id.global(Perm::Access)
+            && new_role != Some(AdminRole::Owner)
+            && old_role != Some(AdminRole::Owner))
+    {
         return Err("only an Owner can change a role on all projects".into());
     }
     if old_role == Some(AdminRole::Owner) {
@@ -484,7 +497,9 @@ pub fn filter(id: &Identity, cfg: &Config, segments: &[&str], v: &mut Value) {
                 .is_some_and(|m| m.keys().any(|k| projects.contains(k)))
         }),
         ["audit"] => retain_top(v, |x| {
-            str_list(&x["projects"]).iter().any(|p| projects.contains(p))
+            str_list(&x["projects"])
+                .iter()
+                .any(|p| projects.contains(p))
         }),
         _ => drop_other_routes(v, &routes),
     }
@@ -539,10 +554,7 @@ mod tests {
             name: String::new(),
             via: "sso",
             role,
-            projects: projects
-                .iter()
-                .map(|(p, r)| (p.to_string(), *r))
-                .collect(),
+            projects: projects.iter().map(|(p, r)| (p.to_string(), *r)).collect(),
         }
     }
 
@@ -566,11 +578,17 @@ mod tests {
 
     #[test]
     fn project_roles_stay_in_their_project() {
-        let id = user(None, &[("pay", AdminRole::Admin), ("web", AdminRole::Viewer)]);
+        let id = user(
+            None,
+            &[("pay", AdminRole::Admin), ("web", AdminRole::Viewer)],
+        );
         assert!(id.on("pay", Perm::Routes));
         assert!(!id.on("web", Perm::Routes));
         assert!(id.on("web", Perm::Read));
-        assert!(!id.on("", Perm::Read), "routes in no project are gateway-wide");
+        assert!(
+            !id.on("", Perm::Read),
+            "routes in no project are gateway-wide"
+        );
         assert!(!id.global(Perm::Read));
         assert!(id.anywhere(Perm::Access));
         let both = user(Some(AdminRole::Viewer), &[("pay", AdminRole::Editor)]);
@@ -595,10 +613,16 @@ mod tests {
         assert!(may_change_user(&id, None, Some(&web_viewer)).is_err());
         let global = mk(Some(AdminRole::Viewer), &[]);
         assert!(may_change_user(&id, None, Some(&global)).is_err());
-        let both = mk(None, &[("pay", AdminRole::Editor), ("web", AdminRole::Viewer)]);
+        let both = mk(
+            None,
+            &[("pay", AdminRole::Editor), ("web", AdminRole::Viewer)],
+        );
         let both2 = mk(None, &[("web", AdminRole::Viewer)]);
         assert!(may_change_user(&id, Some(&both), Some(&both2)).is_ok());
-        assert!(may_change_user(&id, Some(&both), None).is_err(), "web role too");
+        assert!(
+            may_change_user(&id, Some(&both), None).is_err(),
+            "web role too"
+        );
         let mut me = pay_viewer.clone();
         me.email = "A@example.com".into();
         assert!(may_change_user(&id, None, Some(&me)).is_err());

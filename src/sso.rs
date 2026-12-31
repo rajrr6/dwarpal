@@ -131,8 +131,14 @@ pub fn query_param(query: &str, key: &str) -> Option<String> {
 
 fn get_json(url: &str) -> Result<Value, String> {
     let u = Url::parse(url)?;
-    let r = http_client::request("GET", &u, &[("accept", "application/json")], b"", HTTP_TIMEOUT)
-        .map_err(|e| format!("cannot reach {url}: {e}"))?;
+    let r = http_client::request(
+        "GET",
+        &u,
+        &[("accept", "application/json")],
+        b"",
+        HTTP_TIMEOUT,
+    )
+    .map_err(|e| format!("cannot reach {url}: {e}"))?;
     if r.status != 200 {
         return Err(format!("{url} answered HTTP {}", r.status));
     }
@@ -183,15 +189,13 @@ impl Sso {
     /// another provider, or when `fresh` asks for it (a key may have
     /// rotated).
     async fn provider(&self, cfg: &SsoConfig, fresh: bool) -> Result<Arc<Provider>, String> {
-        if !fresh {
-            if let Some(p) = self.provider.lock().unwrap().as_ref() {
-                if p.fetched.elapsed() < DISCOVERY_TTL
-                    && p.client_id == cfg.client_id
-                    && p.issuer.trim_end_matches('/') == cfg.issuer.trim_end_matches('/')
-                {
-                    return Ok(p.clone());
-                }
-            }
+        if !fresh
+            && let Some(p) = self.provider.lock().unwrap().as_ref()
+            && p.fetched.elapsed() < DISCOVERY_TTL
+            && p.client_id == cfg.client_id
+            && p.issuer.trim_end_matches('/') == cfg.issuer.trim_end_matches('/')
+        {
+            return Ok(p.clone());
         }
         let c = cfg.clone();
         let p = tokio::task::spawn_blocking(move || discover(&c))
@@ -236,7 +240,12 @@ impl Sso {
     }
 
     /// Finishes a sign-in from the provider's redirect.
-    pub async fn finish(&self, cfg: &SsoConfig, code: &str, state: &str) -> Result<SignedIn, String> {
+    pub async fn finish(
+        &self,
+        cfg: &SsoConfig,
+        code: &str,
+        state: &str,
+    ) -> Result<SignedIn, String> {
         let pending = self
             .pending
             .remove(state)
@@ -345,10 +354,10 @@ fn check_claims(cfg: &SsoConfig, claims: &Value, nonce: &str) -> Result<SignedIn
         return Err("the ID token is not for this sign-in".into());
     }
     // With several audiences, the token must say it was issued to us.
-    if claims["aud"].is_array() || claims.get("azp").is_some() {
-        if claims["azp"].as_str() != Some(cfg.client_id.as_str()) {
-            return Err("the ID token was issued to another client".into());
-        }
+    if (claims["aud"].is_array() || claims.get("azp").is_some())
+        && claims["azp"].as_str() != Some(cfg.client_id.as_str())
+    {
+        return Err("the ID token was issued to another client".into());
     }
     let email = claims["email"]
         .as_str()
@@ -397,8 +406,14 @@ mod tests {
     fn query_values_round_trip() {
         let s = "a b&c=d/é";
         assert_eq!(dec(&enc(s)), s);
-        assert_eq!(query_param("code=x%2By&state=s+1", "code").as_deref(), Some("x+y"));
-        assert_eq!(query_param("code=x%2By&state=s+1", "state").as_deref(), Some("s 1"));
+        assert_eq!(
+            query_param("code=x%2By&state=s+1", "code").as_deref(),
+            Some("x+y")
+        );
+        assert_eq!(
+            query_param("code=x%2By&state=s+1", "state").as_deref(),
+            Some("s 1")
+        );
         assert_eq!(query_param("code=1", "state"), None);
         assert_eq!(dec("%zz%4"), "%zz%4");
     }

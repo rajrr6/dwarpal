@@ -38,6 +38,7 @@ const APP_CSS: &str = include_str!("dashboard/app.css");
 const PAGES_JS: &str = include_str!("dashboard/pages.js");
 const ALERTS_JS: &str = include_str!("dashboard/alerts.js");
 const SECURITY_JS: &str = include_str!("dashboard/security.js");
+const ACCESS_JS: &str = include_str!("dashboard/access.js");
 
 /// Largest request body the admin API reads.
 const MAX_BODY: usize = 1024 * 1024;
@@ -456,6 +457,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         ("GET", "/pages.js") => ("text/javascript; charset=utf-8", PAGES_JS),
         ("GET", "/alerts.js") => ("text/javascript; charset=utf-8", ALERTS_JS),
         ("GET", "/security.js") => ("text/javascript; charset=utf-8", SECURITY_JS),
+        ("GET", "/access.js") => ("text/javascript; charset=utf-8", ACCESS_JS),
         ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),
         _ => return None,
     };
@@ -492,7 +494,13 @@ impl AdminApp {
             Some(id) => Ok(id),
             None => {
                 self.shared.limiter.check(&throttle_key, &LOGIN_LIMIT);
-                audit(client_ip, "login", "", false, "bad, expired or missing token");
+                audit(
+                    client_ip,
+                    "login",
+                    "",
+                    false,
+                    "bad, expired or missing token",
+                );
                 Err(error_response(
                     401,
                     "unauthorized",
@@ -527,11 +535,13 @@ impl AdminApp {
         }
         let is_get = req.method == "GET";
         let mut resp = ACTOR.scope(actor, self.api_call(req, &id)).await;
-        if is_get && resp.status == 200 && !id.sees_all() {
-            if let Ok(mut v) = serde_json::from_slice::<Value>(&resp.body) {
-                access::filter(&id, &rt.cfg, &segments, &mut v);
-                resp.body = v.to_string().into_bytes();
-            }
+        if is_get
+            && resp.status == 200
+            && !id.sees_all()
+            && let Ok(mut v) = serde_json::from_slice::<Value>(&resp.body)
+        {
+            access::filter(&id, &rt.cfg, &segments, &mut v);
+            resp.body = v.to_string().into_bytes();
         }
         resp
     }
@@ -632,7 +642,8 @@ impl AdminApp {
                 let resp = self
                     .change(ip, "delete_user", &old.email.clone(), move |c| {
                         if let Some(a) = c.admin.as_mut() {
-                            a.users.retain(|u| !u.email.eq_ignore_ascii_case(&old.email));
+                            a.users
+                                .retain(|u| !u.email.eq_ignore_ascii_case(&old.email));
                         }
                         Ok(())
                     })
@@ -816,7 +827,8 @@ impl AdminApp {
                         for u in &mut a.users {
                             u.projects.remove(&name);
                         }
-                        a.users.retain(|u| u.role.is_some() || !u.projects.is_empty());
+                        a.users
+                            .retain(|u| u.role.is_some() || !u.projects.is_empty());
                     }
                     if c.projects.len() == before {
                         return Err(ApplyError::Invalid(format!("no project named '{name}'")));
@@ -1168,35 +1180,35 @@ impl ServeHttp for AdminApp {
             self.auth_page(&method, &path, &client_ip).await
         } else {
             match self.gate(&path, authorization.as_deref(), &client_ip) {
-            // Refused before the body is read; drop the connection rather
-            // than leave an unread body on it.
-            Err(refused) => {
-                session.set_keepalive(None);
-                refused
-            }
-            Ok(id) => match read_body(session).await {
-                Some(body) => {
-                    self.api(
-                        AdminRequest {
-                            method,
-                            path,
-                            authorization,
-                            client_ip,
-                            body,
-                        },
-                        id,
-                    )
-                    .await
-                }
-                None => {
+                // Refused before the body is read; drop the connection rather
+                // than leave an unread body on it.
+                Err(refused) => {
                     session.set_keepalive(None);
-                    error_response(
-                        413,
-                        "body_too_large",
-                        "request body is over 1 MiB or unreadable",
-                    )
+                    refused
                 }
-            },
+                Ok(id) => match read_body(session).await {
+                    Some(body) => {
+                        self.api(
+                            AdminRequest {
+                                method,
+                                path,
+                                authorization,
+                                client_ip,
+                                body,
+                            },
+                            id,
+                        )
+                        .await
+                    }
+                    None => {
+                        session.set_keepalive(None);
+                        error_response(
+                            413,
+                            "body_too_large",
+                            "request body is over 1 MiB or unreadable",
+                        )
+                    }
+                },
             }
         };
 

@@ -139,12 +139,22 @@ async fn me_lists_role_and_permissions() {
     assert_eq!(v["who"], "pam@example.com");
     assert_eq!(v["role"], Value::Null);
     assert_eq!(v["projects"]["pay"], "admin");
-    assert!(v["permissions"]["projects"]["pay"].as_array().unwrap().contains(&json!("access")));
+    assert!(
+        v["permissions"]["projects"]["pay"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("access"))
+    );
     assert!(v["permissions"]["projects"].get("web").is_none());
 
     let v = json_of(&call(&a, ADMIN, "GET", "/api/me", Value::Null).await);
     assert_eq!(v["role"], "owner");
-    assert!(v["permissions"]["all"].as_array().unwrap().contains(&json!("gateway")));
+    assert!(
+        v["permissions"]["all"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("gateway"))
+    );
 
     let r = call(&a, "nope", "GET", "/api/me", Value::Null).await;
     assert_eq!(r.status, 401);
@@ -154,73 +164,220 @@ async fn me_lists_role_and_permissions() {
 async fn editors_change_routes_only_in_their_project() {
     let a = app();
     let ed = tok("ed");
-    let r = call(&a, &ed, "PUT", "/api/routes/charge", route("charge", "pay-up", "pay")).await;
+    let r = call(
+        &a,
+        &ed,
+        "PUT",
+        "/api/routes/charge",
+        route("charge", "pay-up", "pay"),
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     // A new route in their project.
-    let r = call(&a, &ed, "PUT", "/api/routes/refund", route("refund", "pay-up", "pay")).await;
+    let r = call(
+        &a,
+        &ed,
+        "PUT",
+        "/api/routes/refund",
+        route("refund", "pay-up", "pay"),
+    )
+    .await;
     assert_eq!(r.status, 200);
     // Not in another project, nor moving a route there, nor in no project.
     for (name, project) in [("home", "web"), ("charge", "web"), ("x", "")] {
-        let r = call(&a, &ed, "PUT", &format!("/api/routes/{name}"), route(name, "pay-up", project)).await;
+        let r = call(
+            &a,
+            &ed,
+            "PUT",
+            &format!("/api/routes/{name}"),
+            route(name, "pay-up", project),
+        )
+        .await;
         assert_eq!(r.status, 403, "{name} -> {project}");
     }
     let r = call(&a, &ed, "DELETE", "/api/routes/home", Value::Null).await;
     assert_eq!(r.status, 403);
     // Upstreams used only by their project, and brand-new ones.
-    let up = |n: &str| json!({ "name": n, "targets": ["127.0.0.1:9"], "health_check_interval_secs": 0 });
-    assert_eq!(call(&a, &ed, "PUT", "/api/upstreams/pay-up", up("pay-up")).await.status, 200);
-    assert_eq!(call(&a, &ed, "PUT", "/api/upstreams/new-up", up("new-up")).await.status, 200);
-    assert_eq!(call(&a, &ed, "PUT", "/api/upstreams/web-up", up("web-up")).await.status, 403);
+    let up =
+        |n: &str| json!({ "name": n, "targets": ["127.0.0.1:9"], "health_check_interval_secs": 0 });
+    assert_eq!(
+        call(&a, &ed, "PUT", "/api/upstreams/pay-up", up("pay-up"))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        call(&a, &ed, "PUT", "/api/upstreams/new-up", up("new-up"))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        call(&a, &ed, "PUT", "/api/upstreams/web-up", up("web-up"))
+            .await
+            .status,
+        403
+    );
     // Editors don't manage keys, policies or the gateway.
-    let r = call(&a, &ed, "POST", "/api/keys", json!({ "name": "n", "routes": ["charge"] })).await;
+    let r = call(
+        &a,
+        &ed,
+        "POST",
+        "/api/keys",
+        json!({ "name": "n", "routes": ["charge"] }),
+    )
+    .await;
     assert_eq!(r.status, 403);
-    assert_eq!(call(&a, &ed, "POST", "/api/reload", Value::Null).await.status, 403);
-    assert_eq!(call(&a, &ed, "PUT", "/api/attacks", json!({})).await.status, 403);
+    assert_eq!(
+        call(&a, &ed, "POST", "/api/reload", Value::Null)
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        call(&a, &ed, "PUT", "/api/attacks", json!({})).await.status,
+        403
+    );
 }
 
 #[tokio::test]
 async fn project_admins_manage_keys_and_people_in_their_project() {
     let a = app();
     let pam = tok("pam");
-    let r = call(&a, &pam, "POST", "/api/keys", json!({ "name": "pay2", "routes": ["charge"] })).await;
+    let r = call(
+        &a,
+        &pam,
+        "POST",
+        "/api/keys",
+        json!({ "name": "pay2", "routes": ["charge"] }),
+    )
+    .await;
     assert_eq!(r.status, 200);
     // A key for every route, or another project's, is not theirs to make.
-    let r = call(&a, &pam, "POST", "/api/keys", json!({ "name": "all", "routes": [] })).await;
+    let r = call(
+        &a,
+        &pam,
+        "POST",
+        "/api/keys",
+        json!({ "name": "all", "routes": [] }),
+    )
+    .await;
     assert_eq!(r.status, 403);
-    let r = call(&a, &pam, "PUT", "/api/keys/web-key", json!({ "routes": ["charge"] })).await;
+    let r = call(
+        &a,
+        &pam,
+        "PUT",
+        "/api/keys/web-key",
+        json!({ "routes": ["charge"] }),
+    )
+    .await;
     assert_eq!(r.status, 403, "taking over another project's key");
-    let r = call(&a, &pam, "PUT", "/api/keys/pay-key", json!({ "routes": ["charge", "home"] })).await;
+    let r = call(
+        &a,
+        &pam,
+        "PUT",
+        "/api/keys/pay-key",
+        json!({ "routes": ["charge", "home"] }),
+    )
+    .await;
     assert_eq!(r.status, 403, "widening a key into another project");
 
     // People: a role on their project, yes; on another or all projects, no.
     let put = |email: &str, v: Value| (format!("/api/users/{email}"), v);
-    let (p, v) = put("new@example.com", json!({ "name": "New", "projects": { "pay": "viewer" } }));
+    let (p, v) = put(
+        "new@example.com",
+        json!({ "name": "New", "projects": { "pay": "viewer" } }),
+    );
     assert_eq!(call(&a, &pam, "PUT", &p, v).await.status, 200);
-    let (p, v) = put("new2@example.com", json!({ "projects": { "web": "viewer" } }));
+    let (p, v) = put(
+        "new2@example.com",
+        json!({ "projects": { "web": "viewer" } }),
+    );
     assert_eq!(call(&a, &pam, "PUT", &p, v).await.status, 403);
     let (p, v) = put("new3@example.com", json!({ "role": "viewer" }));
     assert_eq!(call(&a, &pam, "PUT", &p, v).await.status, 403);
-    let (p, v) = put("pam@example.com", json!({ "projects": { "pay": "admin", "web": "admin" } }));
-    assert_eq!(call(&a, &pam, "PUT", &p, v).await.status, 403, "no raising yourself");
+    let (p, v) = put(
+        "pam@example.com",
+        json!({ "projects": { "pay": "admin", "web": "admin" } }),
+    );
+    assert_eq!(
+        call(&a, &pam, "PUT", &p, v).await.status,
+        403,
+        "no raising yourself"
+    );
     // They see only people on their projects.
     let users = json_of(&call(&a, &pam, "GET", "/api/users", Value::Null).await);
-    let emails: Vec<&str> = users.as_array().unwrap().iter().map(|u| u["email"].as_str().unwrap()).collect();
+    let emails: Vec<&str> = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["email"].as_str().unwrap())
+        .collect();
     assert!(emails.contains(&"new@example.com") && emails.contains(&"ed@example.com"));
     assert!(!emails.contains(&"sam@example.com") && !emails.contains(&"olga@example.com"));
     assert!(users.to_string().find("token_sha256").is_none());
     // And may take one away.
-    assert_eq!(call(&a, &pam, "DELETE", "/api/users/new@example.com", Value::Null).await.status, 200);
-    assert_eq!(call(&a, &pam, "DELETE", "/api/users/sam@example.com", Value::Null).await.status, 403);
+    assert_eq!(
+        call(
+            &a,
+            &pam,
+            "DELETE",
+            "/api/users/new@example.com",
+            Value::Null
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            &pam,
+            "DELETE",
+            "/api/users/sam@example.com",
+            Value::Null
+        )
+        .await
+        .status,
+        403
+    );
 }
 
 #[tokio::test]
 async fn security_role_manages_policy_not_routes() {
     let a = app();
     let sam = tok("sam");
-    assert_eq!(call(&a, &sam, "PUT", "/api/routes/home", route("home", "web-up", "web")).await.status, 403);
+    assert_eq!(
+        call(
+            &a,
+            &sam,
+            "PUT",
+            "/api/routes/home",
+            route("home", "web-up", "web")
+        )
+        .await
+        .status,
+        403
+    );
     // Attack settings are gateway-wide, so a project's Security role is not enough.
-    assert_eq!(call(&a, &sam, "PUT", "/api/attacks", json!({})).await.status, 403);
-    assert_eq!(call(&a, &sam, "POST", "/api/attacks/blocks", json!({ "ip": "1.2.3.4" })).await.status, 403);
+    assert_eq!(
+        call(&a, &sam, "PUT", "/api/attacks", json!({}))
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        call(
+            &a,
+            &sam,
+            "POST",
+            "/api/attacks/blocks",
+            json!({ "ip": "1.2.3.4" })
+        )
+        .await
+        .status,
+        403
+    );
     // An Owner may.
     let r = call(&a, &tok("olga"), "DELETE", "/api/attacks", Value::Null).await;
     assert_eq!(r.status, 200);
@@ -231,23 +388,81 @@ async fn read_only_roles_change_nothing() {
     let a = app();
     for who in ["vic", "aud"] {
         let t = tok(who);
-        assert_eq!(call(&a, &t, "GET", "/api/config", Value::Null).await.status, 200);
-        let r = call(&a, &t, "PUT", "/api/routes/charge", route("charge", "pay-up", "pay")).await;
+        assert_eq!(
+            call(&a, &t, "GET", "/api/config", Value::Null).await.status,
+            200
+        );
+        let r = call(
+            &a,
+            &t,
+            "PUT",
+            "/api/routes/charge",
+            route("charge", "pay-up", "pay"),
+        )
+        .await;
         assert_eq!(r.status, 403, "{who}");
-        assert_eq!(call(&a, &t, "DELETE", "/api/keys/pay-key", Value::Null).await.status, 403);
-        assert_eq!(call(&a, &t, "PUT", "/api/users/x@example.com", json!({ "role": "viewer" })).await.status, 403);
+        assert_eq!(
+            call(&a, &t, "DELETE", "/api/keys/pay-key", Value::Null)
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            call(
+                &a,
+                &t,
+                "PUT",
+                "/api/users/x@example.com",
+                json!({ "role": "viewer" })
+            )
+            .await
+            .status,
+            403
+        );
     }
     // Only the Auditor sees the history.
-    assert_eq!(call(&a, &tok("vic"), "GET", "/api/audit", Value::Null).await.status, 403);
-    assert_eq!(call(&a, &tok("aud"), "GET", "/api/audit", Value::Null).await.status, 200);
+    assert_eq!(
+        call(&a, &tok("vic"), "GET", "/api/audit", Value::Null)
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        call(&a, &tok("aud"), "GET", "/api/audit", Value::Null)
+            .await
+            .status,
+        200
+    );
 }
 
 #[tokio::test]
 async fn a_role_on_all_projects_adds_to_project_roles() {
     let a = app();
     let max = tok("max");
-    assert_eq!(call(&a, &max, "PUT", "/api/routes/home", route("home", "web-up", "web")).await.status, 200);
-    assert_eq!(call(&a, &max, "PUT", "/api/routes/charge", route("charge", "pay-up", "pay")).await.status, 403);
+    assert_eq!(
+        call(
+            &a,
+            &max,
+            "PUT",
+            "/api/routes/home",
+            route("home", "web-up", "web")
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            &max,
+            "PUT",
+            "/api/routes/charge",
+            route("charge", "pay-up", "pay")
+        )
+        .await
+        .status,
+        403
+    );
     // A Viewer on all projects sees everything.
     let cfg = json_of(&call(&a, &max, "GET", "/api/config", Value::Null).await);
     assert_eq!(cfg["routes"].as_array().unwrap().len(), 3);
@@ -258,14 +473,25 @@ async fn project_users_see_only_their_projects() {
     let a = app();
     let cfg = json_of(&call(&a, &tok("ed"), "GET", "/api/config", Value::Null).await);
     let names = |k: &str| -> Vec<String> {
-        cfg[k].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()
+        cfg[k]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["name"].as_str().unwrap().to_string())
+            .collect()
     };
     assert_eq!(names("routes"), ["charge"]);
     assert_eq!(names("upstreams"), ["pay-up"]);
     assert_eq!(names("projects"), ["pay"]);
     assert_eq!(names("api_keys"), ["pay-key"]);
     let stats = json_of(&call(&a, &tok("ed"), "GET", "/api/stats", Value::Null).await);
-    assert!(stats["routes"].as_array().unwrap().iter().all(|r| r["route"] == "charge"));
+    assert!(
+        stats["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["route"] == "charge")
+    );
 }
 
 #[tokio::test]
@@ -273,43 +499,133 @@ async fn projects_owners_and_users() {
     let a = app();
     let pam = tok("pam");
     // A project Admin edits their project but cannot make or delete one.
-    assert_eq!(call(&a, &pam, "PUT", "/api/projects/pay", json!({ "name": "pay", "description": "Payments" })).await.status, 200);
-    assert_eq!(call(&a, &pam, "PUT", "/api/projects/new", json!({ "name": "new" })).await.status, 403);
-    assert_eq!(call(&a, &pam, "DELETE", "/api/projects/web", Value::Null).await.status, 403);
+    assert_eq!(
+        call(
+            &a,
+            &pam,
+            "PUT",
+            "/api/projects/pay",
+            json!({ "name": "pay", "description": "Payments" })
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            &pam,
+            "PUT",
+            "/api/projects/new",
+            json!({ "name": "new" })
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        call(&a, &pam, "DELETE", "/api/projects/web", Value::Null)
+            .await
+            .status,
+        403
+    );
     // An Owner can make other Owners, but the last Owner stays.
     let olga = tok("olga");
-    let r = call(&a, &olga, "PUT", "/api/users/olga@example.com", json!({ "role": "viewer" })).await;
+    let r = call(
+        &a,
+        &olga,
+        "PUT",
+        "/api/users/olga@example.com",
+        json!({ "role": "viewer" }),
+    )
+    .await;
     assert_eq!(r.status, 409);
-    let r = call(&a, &olga, "PUT", "/api/users/o2@example.com", json!({ "role": "owner" })).await;
+    let r = call(
+        &a,
+        &olga,
+        "PUT",
+        "/api/users/o2@example.com",
+        json!({ "role": "owner" }),
+    )
+    .await;
     assert_eq!(r.status, 200);
     // Owner only on all projects.
-    let r = call(&a, &olga, "PUT", "/api/users/o3@example.com", json!({ "projects": { "pay": "owner" } })).await;
+    let r = call(
+        &a,
+        &olga,
+        "PUT",
+        "/api/users/o3@example.com",
+        json!({ "projects": { "pay": "owner" } }),
+    )
+    .await;
     assert_eq!(r.status, 400);
     // Deleting a project takes its roles away; a user left with none goes.
-    assert_eq!(call(&a, &olga, "DELETE", "/api/routes/charge", Value::Null).await.status, 400, "pay-key needs it");
-    assert_eq!(call(&a, &olga, "DELETE", "/api/keys/pay-key", Value::Null).await.status, 200);
-    assert_eq!(call(&a, &olga, "DELETE", "/api/routes/charge", Value::Null).await.status, 200);
-    assert_eq!(call(&a, &olga, "DELETE", "/api/projects/pay", Value::Null).await.status, 200);
+    assert_eq!(
+        call(&a, &olga, "DELETE", "/api/routes/charge", Value::Null)
+            .await
+            .status,
+        400,
+        "pay-key needs it"
+    );
+    assert_eq!(
+        call(&a, &olga, "DELETE", "/api/keys/pay-key", Value::Null)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        call(&a, &olga, "DELETE", "/api/routes/charge", Value::Null)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        call(&a, &olga, "DELETE", "/api/projects/pay", Value::Null)
+            .await
+            .status,
+        200
+    );
     let users = json_of(&call(&a, &olga, "GET", "/api/users", Value::Null).await);
     assert!(!users.to_string().contains("pam@example.com"));
     // So their token no longer works.
-    assert_eq!(call(&a, &pam, "GET", "/api/me", Value::Null).await.status, 401);
+    assert_eq!(
+        call(&a, &pam, "GET", "/api/me", Value::Null).await.status,
+        401
+    );
 }
 
 #[tokio::test]
 async fn the_audit_history_names_who_did_what() {
     let a = app();
-    let r = call(&a, &tok("ed"), "PUT", "/api/routes/charge", route("charge", "pay-up", "pay")).await;
+    let r = call(
+        &a,
+        &tok("ed"),
+        "PUT",
+        "/api/routes/charge",
+        route("charge", "pay-up", "pay"),
+    )
+    .await;
     assert_eq!(r.status, 200);
     let r = call(&a, &tok("ed"), "DELETE", "/api/routes/home", Value::Null).await;
     assert_eq!(r.status, 403);
     let log = json_of(&call(&a, &tok("aud"), "GET", "/api/audit", Value::Null).await);
     let log = log.as_array().unwrap();
-    assert!(log.iter().any(|e| e["user"] == "ed@example.com" && e["action"] == "put_route" && e["target"] == "charge" && e["ok"] == true));
-    assert!(log.iter().any(|e| e["user"] == "ed@example.com" && e["action"] == "denied" && e["ok"] == false));
+    assert!(log.iter().any(|e| e["user"] == "ed@example.com"
+        && e["action"] == "put_route"
+        && e["target"] == "charge"
+        && e["ok"] == true));
+    assert!(
+        log.iter()
+            .any(|e| e["user"] == "ed@example.com" && e["action"] == "denied" && e["ok"] == false)
+    );
     // A project Admin sees only their projects' history.
     let mine = json_of(&call(&a, &tok("pam"), "GET", "/api/audit", Value::Null).await);
-    assert!(mine.as_array().unwrap().iter().all(|e| e["projects"].as_array().unwrap().contains(&json!("pay"))));
+    assert!(
+        mine.as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["projects"].as_array().unwrap().contains(&json!("pay")))
+    );
 }
 
 // ---- sign-in through a stand-in OpenID Connect provider ------------------
@@ -371,7 +687,9 @@ fn start_provider(email: &'static str, client_id: &'static str) -> Provider {
                     "token_endpoint": format!("{u}/token"),
                     "jwks_uri": format!("{u}/jwks"),
                 }),
-                "/jwks" => json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": x }] }),
+                "/jwks" => {
+                    json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": x }] })
+                }
                 "/token" => {
                     assert!(text.contains("grant_type=authorization_code"));
                     assert!(text.contains("code=the-code"));
@@ -440,7 +758,10 @@ async fn sign_in_through_the_provider() {
     assert!(to.starts_with(&format!("{}/authorize?", p.url)));
     assert_eq!(param(&to, "client_id"), "dash");
     assert_eq!(param(&to, "code_challenge_method"), "S256");
-    assert_eq!(param(&to, "redirect_uri"), "http://127.0.0.1:2/auth/callback");
+    assert_eq!(
+        param(&to, "redirect_uri"),
+        "http://127.0.0.1:2/auth/callback"
+    );
     *p.nonce.lock().unwrap() = param(&to, "nonce");
     let state = param(&to, "state");
 
@@ -448,20 +769,46 @@ async fn sign_in_through_the_provider() {
     let r = page(&a, "/auth/callback?code=the-code&state=forged").await;
     assert!(r.location.unwrap().starts_with("/#signin-error="));
 
-    let r = page(&a, &format!("/auth/callback?code=the-code&state={}", dwarpal::sso::enc(&state))).await;
+    let r = page(
+        &a,
+        &format!(
+            "/auth/callback?code=the-code&state={}",
+            dwarpal::sso::enc(&state)
+        ),
+    )
+    .await;
     let to = r.location.unwrap();
-    let session = to.strip_prefix("/#session=").unwrap_or_else(|| panic!("{to}"));
+    let session = to
+        .strip_prefix("/#session=")
+        .unwrap_or_else(|| panic!("{to}"));
     let me = json_of(&call(&a, session, "GET", "/api/me", Value::Null).await);
     assert_eq!(me["who"], "pam@example.com");
     assert_eq!(me["via"], "sso");
 
     // The same state works once.
-    let r = page(&a, &format!("/auth/callback?code=the-code&state={}", dwarpal::sso::enc(&state))).await;
+    let r = page(
+        &a,
+        &format!(
+            "/auth/callback?code=the-code&state={}",
+            dwarpal::sso::enc(&state)
+        ),
+    )
+    .await;
     assert!(r.location.unwrap().starts_with("/#signin-error="));
 
     // Signing out ends the session.
-    assert_eq!(call(&a, session, "POST", "/api/logout", Value::Null).await.status, 200);
-    assert_eq!(call(&a, session, "GET", "/api/me", Value::Null).await.status, 401);
+    assert_eq!(
+        call(&a, session, "POST", "/api/logout", Value::Null)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        call(&a, session, "GET", "/api/me", Value::Null)
+            .await
+            .status,
+        401
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -471,7 +818,14 @@ async fn a_person_not_listed_cannot_sign_in() {
     let to = page(&a, "/auth/login").await.location.unwrap();
     *p.nonce.lock().unwrap() = param(&to, "nonce");
     let state = param(&to, "state");
-    let r = page(&a, &format!("/auth/callback?code=the-code&state={}", dwarpal::sso::enc(&state))).await;
+    let r = page(
+        &a,
+        &format!(
+            "/auth/callback?code=the-code&state={}",
+            dwarpal::sso::enc(&state)
+        ),
+    )
+    .await;
     let to = r.location.unwrap();
     assert!(to.starts_with("/#signin-error="), "{to}");
     assert!(dwarpal::sso::dec(&to).contains("no access"));
@@ -484,7 +838,14 @@ async fn a_token_for_another_client_is_refused() {
     let to = page(&a, "/auth/login").await.location.unwrap();
     *p.nonce.lock().unwrap() = param(&to, "nonce");
     let state = param(&to, "state");
-    let r = page(&a, &format!("/auth/callback?code=the-code&state={}", dwarpal::sso::enc(&state))).await;
+    let r = page(
+        &a,
+        &format!(
+            "/auth/callback?code=the-code&state={}",
+            dwarpal::sso::enc(&state)
+        ),
+    )
+    .await;
     assert!(r.location.unwrap().starts_with("/#signin-error="));
 }
 
@@ -496,7 +857,12 @@ fn bad_user_entries_are_refused() {
             auth::hash_key_hex(ADMIN)
         )
     };
-    assert!(Config::from_toml(&base("[[admin.user]]\nemail = \"a@example.com\"\nrole = \"viewer\"")).is_ok());
+    assert!(
+        Config::from_toml(&base(
+            "[[admin.user]]\nemail = \"a@example.com\"\nrole = \"viewer\""
+        ))
+        .is_ok()
+    );
     for bad in [
         "[[admin.user]]\nemail = \"not-an-email\"\nrole = \"viewer\"",
         "[[admin.user]]\nemail = \"a@example.com\"",

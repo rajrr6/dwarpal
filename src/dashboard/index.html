@@ -10,6 +10,7 @@
 <script src="/pages.js" defer></script>
 <script src="/alerts.js" defer></script>
 <script src="/security.js" defer></script>
+<script src="/access.js" defer></script>
 </head>
 <body>
 <header>
@@ -31,6 +32,9 @@
     <button data-tab="alerts">Alerts</button>
     <button data-tab="security">Security</button>
     <button data-tab="settings">Settings</button>
+    <button data-tab="users" hidden>Users</button>
+    <button data-tab="history" hidden>History</button>
+    <span id="me" class="me muted small"></span>
     <button id="logout" class="link">Sign out</button>
   </nav>
 </header>
@@ -39,9 +43,11 @@
   <section id="login" class="login-card">
     <span class="logo big" aria-hidden="true"></span>
     <h2>Sign in to Dwarpal</h2>
-    <p class="muted">Enter the admin token. It stays in this browser tab only.</p>
+    <a id="sso-login" class="button sso" href="/auth/login" hidden>Sign in with <span id="sso-label"></span></a>
+    <p id="sso-or" class="muted small or" hidden>or use a token</p>
+    <p id="token-hint" class="muted">Enter the admin token or your personal token. It stays in this browser tab only.</p>
     <form id="login-form">
-      <input id="token" type="password" autocomplete="current-password" placeholder="Admin token" required>
+      <input id="token" type="password" autocomplete="current-password" placeholder="Token" required>
       <button type="submit">Sign in</button>
     </form>
     <p id="login-error" class="error"></p>
@@ -182,6 +188,18 @@
     <h2>Security</h2>
     <p class="lede">Attacks spotted in the traffic, such as SQL injection, probes for secret files and password guessing, emailed as they happen.</p>
     <div id="security-body"></div>
+  </section>
+
+  <section id="users" class="tab" hidden>
+    <h2>Users</h2>
+    <p class="lede">Who may use this dashboard and the admin API, with a role on all projects or on single projects.</p>
+    <div id="users-body"></div>
+  </section>
+
+  <section id="history" class="tab" hidden>
+    <h2>History</h2>
+    <p class="lede">Who changed what, newest first, including sign-ins and refused changes. Kept since the gateway started; the full log goes to standard output.</p>
+    <div id="history-body"></div>
   </section>
 
   <section id="settings" class="tab" hidden>
