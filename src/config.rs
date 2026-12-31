@@ -1499,6 +1499,16 @@ pub struct Idempotency {
     /// key's outcome is unknown and a retry gets 409.
     #[serde(default = "default_idem_max")]
     pub max_body_bytes: usize,
+    /// Most keys one caller (an API key or consumer, or a client address
+    /// on a route without sign-in) may hold on this route at once. Past
+    /// it a new key gets 429 until older ones expire, so one caller can't
+    /// fill the gateway's store and leave no room for others' keys.
+    #[serde(default = "default_idem_per_caller")]
+    pub max_keys_per_caller: usize,
+}
+
+fn default_idem_per_caller() -> usize {
+    10_000
 }
 
 fn default_idem_header() -> String {
@@ -1602,6 +1612,11 @@ pub struct AdminConfig {
     /// Entra ID, Okta, Keycloak or Auth0. Off when missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sso: Option<SsoConfig>,
+    /// A file the change history (who changed what, sign-ins, refusals) is
+    /// appended to, one JSON line each, so it outlives a restart; the
+    /// History tab reads its last 2,000 lines at start. Read at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_file: Option<String>,
     /// How long a dashboard sign-in lasts, in hours.
     #[serde(
         default = "default_session_hours",
@@ -2705,6 +2720,13 @@ impl Config {
                     return err(format!(
                         "route '{}' idempotency max_body_bytes must be 1 to 16777216 (16 MiB)",
                         r.name
+                    ));
+                }
+                if !(1..=crate::idempotency::MAX_KEYS).contains(&i.max_keys_per_caller) {
+                    return err(format!(
+                        "route '{}' idempotency max_keys_per_caller must be 1 to {}",
+                        r.name,
+                        crate::idempotency::MAX_KEYS
                     ));
                 }
                 if llm_route {

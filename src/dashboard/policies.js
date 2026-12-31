@@ -121,12 +121,14 @@
       num("Window, seconds", "window_secs", a.window_secs, ia && ia.window_secs, "10", "3600"),
     );
     if (opts.global) form.append(field("Never report or block these addresses", make("input"), "ignore_ips", { placeholder: "10.0.0.5, 192.0.2.0/24" }));
+    if (opts.global) form.append(field("Hold these settings on every project and route (comma separated)", make("input"), "enforce", { placeholder: "allow_ips, attacks.block" }));
 
     // Own values into the fields.
     if (p.rate_limit) { el(form, "rps").value = p.rate_limit.requests_per_second; el(form, "burst").value = p.rate_limit.burst; }
     if (p.allow_ips) el(form, "allow_ips").value = p.allow_ips.length ? p.allow_ips.join(", ") : "any";
     el(form, "deny_ips").value = (p.deny_ips || []).join(", ");
     if (opts.global) el(form, "ignore_ips").value = (a.ignore_ips || []).join(", ");
+    if (opts.global) el(form, "enforce").value = (p.enforce || []).join(", ");
 
     const actions = make("div", null, "actions");
     const save = make("button", opts.saveLabel || "Save");
@@ -164,6 +166,10 @@
         if (ig.length) at.ignore_ips = ig;
       }
       if (Object.keys(at).length) out.attacks = at;
+      if (opts.global) {
+        const en = list(el(form, "enforce").value);
+        if (en.length) out.enforce = en;
+      }
       try {
         await onSave(out);
       } catch (e) { toast(e.message, true); }

@@ -195,19 +195,52 @@ fn route_project<'a>(cfg: &'a Config, route: &str) -> &'a str {
         .map_or("", |r| r.project.as_str())
 }
 
-/// The projects of the routes that use an upstream. An upstream no route
-/// uses belongs to no project yet: anyone with Routes somewhere may edit
-/// it, so a project Editor can add an upstream before its route.
+/// Whether a route sends traffic to an upstream in any way: as its own
+/// upstream, its canary or its mirror.
+fn route_uses(r: &crate::config::RouteConfig, upstream: &str) -> bool {
+    r.upstream == upstream
+        || r.canary.as_ref().is_some_and(|c| c.upstream == upstream)
+        || r.mirror.as_ref().is_some_and(|m| m.upstream == upstream)
+}
+
+/// The projects of the routes that use an upstream, in any way. An
+/// upstream no route uses belongs to no project yet: anyone with Routes
+/// somewhere may edit it, so a project Editor can add an upstream before
+/// its route.
 fn upstream_projects(cfg: &Config, upstream: &str) -> Vec<String> {
     let mut v: Vec<String> = cfg
         .routes
         .iter()
-        .filter(|r| r.upstream == upstream)
+        .filter(|r| route_uses(r, upstream))
         .map(|r| r.project.clone())
         .collect();
     v.sort();
     v.dedup();
     v
+}
+
+/// Whether an LLM provider sends to this upstream. The gateway adds the
+/// provider's API key to those requests, so whoever moves the upstream's
+/// targets gets the key: only an Owner may change it.
+fn llm_provider(cfg: &Config, upstream: &str) -> bool {
+    cfg.llm.as_ref().is_some_and(|l| {
+        l.routes
+            .iter()
+            .any(|r| r.providers.iter().any(|p| p.upstream == upstream))
+    })
+}
+
+/// The upstreams a route body sends to: its own, its canary's and its
+/// mirror's.
+fn body_upstreams(v: &Value) -> Vec<String> {
+    [
+        &v["upstream"],
+        &v["canary"]["upstream"],
+        &v["mirror"]["upstream"],
+    ]
+    .into_iter()
+    .filter_map(|u| u.as_str().map(str::to_string))
+    .collect()
 }
 
 /// The projects a list of routes reaches. An empty list means every route
@@ -257,9 +290,21 @@ pub fn need(cfg: &Config, method: &str, segments: &[&str], body: &[u8]) -> Need 
                 .unwrap_or("")
                 .to_string();
             let mut ps = vec![new];
-            if cfg.routes.iter().any(|r| r.name == *name) {
-                ps.push(route_project(cfg, name).to_string());
+            let old = cfg.routes.iter().find(|r| r.name == *name);
+            if let Some(r) = old {
+                ps.push(r.project.clone());
             }
+            // Sending to an upstream other projects already use needs
+            // Routes on them too, or a route could reach another project's
+            // backend past its auth and policies. One the route already
+            // sends to stays allowed, so shared upstreams keep working.
+            for u in body_upstreams(&body_json(body)) {
+                if old.is_some_and(|r| route_uses(r, &u)) {
+                    continue;
+                }
+                ps.extend(upstream_projects(cfg, &u));
+            }
+            ps.sort();
             ps.dedup();
             Projects(Perm::Routes, ps)
         }
@@ -268,7 +313,9 @@ pub fn need(cfg: &Config, method: &str, segments: &[&str], body: &[u8]) -> Need 
         }
         ("PUT", ["upstreams", name]) | ("DELETE", ["upstreams", name]) => {
             let ps = upstream_projects(cfg, name);
-            if ps.is_empty() {
+            if llm_provider(cfg, name) {
+                Global(Perm::Gateway)
+            } else if ps.is_empty() {
                 Anywhere(Perm::Routes)
             } else {
                 Projects(Perm::Routes, ps)
@@ -694,5 +741,107 @@ project = "web"
         let mut me = pay_viewer.clone();
         me.email = "A@example.com".into();
         assert!(may_change_user(&id, None, Some(&me)).is_err());
+    }
+
+    #[test]
+    fn upstreams_belong_to_every_project_that_sends_to_them() {
+        let cfg = Config::from_toml(
+            r#"
+[server]
+listen = "127.0.0.1:1"
+[[project]]
+name = "pay"
+[[project]]
+name = "web"
+[[upstream]]
+name = "pay-api"
+targets = ["127.0.0.1:9"]
+[[upstream]]
+name = "pay-v2"
+targets = ["127.0.0.1:9"]
+[[upstream]]
+name = "pay-shadow"
+targets = ["127.0.0.1:9"]
+[[upstream]]
+name = "web-api"
+targets = ["127.0.0.1:9"]
+[[upstream]]
+name = "openai"
+targets = ["127.0.0.1:9"]
+[[upstream]]
+name = "fresh"
+targets = ["127.0.0.1:9"]
+[[route]]
+name = "charge"
+path_prefix = "/c"
+upstream = "pay-api"
+project = "pay"
+canary = { upstream = "pay-v2", percent = 10 }
+mirror = { upstream = "pay-shadow" }
+[[route]]
+name = "home"
+path_prefix = "/h"
+upstream = "web-api"
+project = "web"
+[[llm.route]]
+route = "home"
+tokens_per_minute = 1000
+[[llm.route.provider]]
+upstream = "openai"
+key_env = "PATH"
+"#,
+        )
+        .unwrap();
+        let web_editor = user(None, &[("web", AdminRole::Editor)]);
+        let allowed = |n: &Need| match n {
+            Need::Global(p) => web_editor.global(*p),
+            Need::Projects(p, ps) => ps.iter().all(|x| web_editor.on(x, *p)),
+            Need::Anywhere(p) => web_editor.anywhere(*p),
+        };
+        // Another project's canary and mirror upstreams are that project's.
+        for u in ["pay-v2", "pay-shadow", "pay-api"] {
+            let n = need(&cfg, "PUT", &["upstreams", u], b"{}");
+            assert!(!allowed(&n), "{u}: {n:?}");
+        }
+        // LLM provider upstreams carry the provider's key: Owner only.
+        let n = need(&cfg, "PUT", &["upstreams", "openai"], b"{}");
+        assert_eq!(n, Need::Global(Perm::Gateway));
+        // Their own, and a new one, are fine.
+        assert!(allowed(&need(
+            &cfg,
+            "PUT",
+            &["upstreams", "web-api"],
+            b"{}"
+        )));
+        assert!(allowed(&need(&cfg, "PUT", &["upstreams", "fresh"], b"{}")));
+        // A route of theirs may not start sending to another project's
+        // upstream, as its upstream, canary or mirror.
+        for body in [
+            r#"{"project":"web","upstream":"pay-api"}"#,
+            r#"{"project":"web","upstream":"web-api","canary":{"upstream":"pay-v2"}}"#,
+            r#"{"project":"web","upstream":"web-api","mirror":{"upstream":"pay-shadow"}}"#,
+        ] {
+            let n = need(&cfg, "PUT", &["routes", "home"], body.as_bytes());
+            assert!(!allowed(&n), "{body}: {n:?}");
+            let n = need(&cfg, "PUT", &["routes", "new"], body.as_bytes());
+            assert!(!allowed(&n), "{body}: {n:?}");
+        }
+        let ok = r#"{"project":"web","upstream":"web-api","mirror":{"upstream":"fresh"}}"#;
+        assert!(allowed(&need(
+            &cfg,
+            "PUT",
+            &["routes", "home"],
+            ok.as_bytes()
+        )));
+        // An upstream shared before stays editable on the route using it.
+        let mut shared = cfg.clone();
+        shared.routes[1].upstream = "pay-api".into();
+        let keep = r#"{"project":"web","upstream":"pay-api"}"#;
+        assert!(allowed(&need(
+            &shared,
+            "PUT",
+            &["routes", "home"],
+            keep.as_bytes()
+        )));
     }
 }

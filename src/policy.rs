@@ -38,7 +38,26 @@ pub struct PolicyConfig {
     pub deny_ips: Vec<String>,
     #[serde(default, skip_serializing_if = "AttackPolicyConfig::is_empty")]
     pub attacks: AttackPolicyConfig,
+    /// Global policy only: fields that keep the global value on every
+    /// project and route, whatever they set, such as `allow_ips` on an
+    /// internal gateway or `attacks.block`. Names as in [`FIELDS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforce: Vec<String>,
 }
+
+/// The fields a policy sets, by the names `enforce` and the dashboard use.
+pub const FIELDS: [&str; 10] = [
+    "rate_limit",
+    "allow_ips",
+    "attacks.enabled",
+    "attacks.signatures",
+    "attacks.brute_force",
+    "attacks.scan",
+    "attacks.flood",
+    "attacks.window_secs",
+    "attacks.block",
+    "attacks.block_minutes",
+];
 
 /// Attack detection and blocking in a policy.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -329,6 +348,31 @@ impl Effective {
         );
     }
 
+    /// Takes the global value of each enforced field.
+    fn enforce(&mut self, global: &Effective, fields: &[String]) {
+        for f in fields {
+            let g = &global.attacks;
+            match f.as_str() {
+                "rate_limit" => self.rate_limit = global.rate_limit,
+                "allow_ips" => self.allow_ips = global.allow_ips.clone(),
+                "attacks.enabled" => self.attacks.enabled = g.enabled,
+                "attacks.signatures" => self.attacks.signatures = g.signatures,
+                "attacks.brute_force" => self.attacks.brute_force = g.brute_force,
+                "attacks.scan" => self.attacks.scan = g.scan,
+                "attacks.flood" => self.attacks.flood = g.flood,
+                "attacks.window_secs" => self.attacks.window_secs = g.window_secs,
+                "attacks.block" => self.attacks.block = g.block.clone(),
+                "attacks.block_minutes" => self.attacks.block_minutes = g.block_minutes,
+                _ => continue,
+            }
+            let key = FIELDS.iter().find(|k| **k == f).copied().unwrap_or("");
+            match global.sources.get(key) {
+                Some(src) => self.sources.insert(key, src.clone()),
+                None => self.sources.remove(key),
+            };
+        }
+    }
+
     /// The settings attack detection runs with, email pacing included.
     pub fn detector_config(&self, cfg: &Config) -> AttacksConfig {
         let pacing = cfg.alerts.as_ref().and_then(|a| a.attacks.as_ref());
@@ -403,6 +447,7 @@ impl Resolved {
                     }
                     e.apply(pp, Source::Project);
                 }
+                e.enforce(&global, &gp.enforce);
                 e
             })
             .collect();
@@ -417,7 +462,9 @@ impl Resolved {
             .zip(&route_project)
             .map(|(r, p)| {
                 let base = p.map_or(&global, |i| &projects[i]);
-                on_route(base, r)
+                let mut e = on_route(base, r);
+                e.enforce(&global, &gp.enforce);
+                e
             })
             .collect();
         Resolved {
@@ -490,6 +537,15 @@ pub fn validate(
     check_fields(p, what)?;
     if !global && !p.attacks.ignore_ips.is_empty() {
         return e("attacks.ignore_ips may only be set in the global [policy]".into());
+    }
+    if !global && !p.enforce.is_empty() {
+        return e("enforce may only be set in the global [policy]".into());
+    }
+    if let Some(f) = p.enforce.iter().find(|f| !FIELDS.contains(&f.as_str())) {
+        return e(format!(
+            "enforce names '{f}', which is not one of {}",
+            FIELDS.join(", ")
+        ));
     }
     Ok(())
 }
@@ -578,6 +634,11 @@ pub fn validate_all(cfg: &Config) -> Result<(), ConfigError> {
         if !t.policy.attacks.ignore_ips.is_empty() {
             return Err(ConfigError(format!(
                 "{what}: attacks.ignore_ips may only be set in the global [policy]"
+            )));
+        }
+        if !t.policy.enforce.is_empty() {
+            return Err(ConfigError(format!(
+                "{what}: enforce may only be set in the global [policy]"
             )));
         }
         check_fields(&t.policy, &what)?;
@@ -763,5 +824,37 @@ block = ["brute_force", "flood"]
         assert!(!BlockRule::Medium.matches(Attack::Scanning));
         assert!(BlockRule::All.matches(Attack::Scanning));
         assert!(!BlockRule::Off.matches(Attack::Log4shell));
+    }
+
+    #[test]
+    fn enforced_fields_keep_the_global_value() {
+        let c = cfg(r#"
+[policy]
+template = "internal"
+enforce = ["allow_ips", "attacks.block"]
+[policy.attacks]
+block = "high"
+[[project]]
+name = "pay"
+[project.policy]
+allow_ips = []
+rate_limit = { requests_per_second = 5.0, burst = 5 }
+[project.policy.attacks]
+block = "off"
+"#)
+        .unwrap();
+        let r = Resolved::new(&c);
+        let p = r.for_project(Some(2));
+        assert_eq!(p.allow_ips, r.global.allow_ips);
+        assert!(!p.allow_ips.is_empty());
+        assert_eq!(p.attacks.block, BlockRule::High);
+        assert_eq!(p.sources.get("attacks.block"), Some(&Source::Global));
+        // What is not enforced still comes from the project.
+        assert_eq!(p.rate_limit.map(|l| l.burst), Some(5));
+        let e = cfg("[policy]\nenforce = [\"nope\"]").unwrap_err();
+        assert!(e.0.contains("not one of"), "{e}");
+        let e = cfg("[[project]]\nname = \"pay\"\n[project.policy]\nenforce = [\"allow_ips\"]")
+            .unwrap_err();
+        assert!(e.0.contains("global"), "{e}");
     }
 }

@@ -112,6 +112,7 @@ async fn call(a: &AdminApp, token: &str, method: &str, path: &str, body: Value) 
         method: method.into(),
         path: path.into(),
         authorization: Some(format!("Bearer {token}")),
+        if_match: None,
         client_ip: "10.0.0.1".into(),
         body: if body.is_null() {
             Vec::new()
@@ -762,6 +763,7 @@ async fn page(a: &AdminApp, path: &str) -> AdminResponse {
         method: "GET".into(),
         path: path.into(),
         authorization: None,
+        if_match: None,
         client_ip: "10.0.0.9".into(),
         body: Vec::new(),
     })

@@ -214,7 +214,29 @@ pub struct Seen<'a> {
     pub route: Option<&'a str>,
     pub status: u16,
     pub outcome: &'a str,
+    /// A browser said another site made it send this request
+    /// (`sec-fetch-site: cross-site`), as a page's `<img>` or form does.
+    /// Such a request is reported but never gets its client blocked, or
+    /// any page could have its visitors blocked by linking to an attack.
+    pub cross_site: bool,
+    /// Where a block for this request applies: `Some(project)` when the
+    /// route's project has its own policy, so its thresholds block only
+    /// its own routes; `None` everywhere.
+    pub block_in: Option<&'a str>,
 }
+
+/// Where a block from traffic on project `project` applies: that project
+/// alone when it has a policy of its own, as its own thresholds and rules
+/// must not lock a client out of other projects; every route otherwise.
+pub fn block_scope(cfg: &crate::config::Config, project: Option<usize>) -> Option<&str> {
+    let p = cfg.projects.get(project?)?;
+    p.policy.is_some().then_some(p.name.as_str())
+}
+
+/// How many requests that match an attack pattern a client must send in
+/// a window before it is blocked for them. One alone could be a mistake,
+/// or a search for an odd string.
+pub const SIGNATURE_HITS_TO_BLOCK: u64 = 3;
 
 // ---- signatures --------------------------------------------------------------
 
@@ -795,6 +817,8 @@ struct Counts {
     requests: u64,
     auth_failed: u64,
     not_found: u64,
+    /// Requests that matched an attack pattern.
+    signatures: u64,
     /// Which of brute force, scanning and flood this window already
     /// reported.
     reported: [bool; 3],
@@ -920,7 +944,11 @@ pub struct Detector {
     incidents: Mutex<HashMap<(IpAddr, Attack), Incident>>,
     totals: [AtomicU64; ALL.len()],
     last_email: Mutex<LastEmail>,
-    blocked: Mutex<HashMap<IpAddr, Blocked>>,
+    /// Blocks by client; one client can have a block everywhere and
+    /// blocks in some projects.
+    blocked: Mutex<HashMap<IpAddr, Vec<Blocked>>>,
+    /// What `blocked` holds, published for the request path.
+    live: arc_swap::ArcSwap<HashMap<IpAddr, Vec<Live>>>,
     /// How many addresses are blocked, so the request path skips the lock
     /// when none is.
     blocked_count: std::sync::atomic::AtomicUsize,
@@ -937,9 +965,25 @@ pub struct Blocked {
     pub until: u64,
     /// The attack that blocked it, or none for a block from the dashboard.
     pub attack: Option<Attack>,
+    /// The project whose routes it is refused on; none for every route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub reason: String,
     /// Requests refused since.
     pub refused: u64,
+    /// Counts refusals without a lock; `refused` is read from it.
+    #[serde(skip)]
+    refusals: Arc<AtomicU64>,
+}
+
+/// A block as the request path reads it, from a snapshot that needs no
+/// lock, so a long block list during an attack never makes every request
+/// wait on one mutex.
+#[derive(Debug)]
+struct Live {
+    project: Option<String>,
+    until: u64,
+    refusals: Arc<AtomicU64>,
 }
 
 impl Default for Detector {
@@ -953,6 +997,7 @@ impl Default for Detector {
             totals: Default::default(),
             last_email: Mutex::new(LastEmail::default()),
             blocked: Mutex::new(HashMap::new()),
+            live: Default::default(),
             blocked_count: Default::default(),
         }
     }
@@ -985,13 +1030,22 @@ impl Detector {
         if cfg.signatures
             && let Some((attack, pattern)) = inspect(r)
         {
-            found.push((attack, 1, format!("matched {pattern}")));
+            // Blocked only once the client has sent a few in a window.
+            let enough = !r.cross_site
+                && cfg.block.matches(attack)
+                && self.signature_hits(cfg, project, r) >= SIGNATURE_HITS_TO_BLOCK;
+            found.push((attack, 1, format!("matched {pattern}"), enough));
         }
-        for b in self.count(cfg, project, r) {
-            found.push((b.attack, b.hits, b.detail));
+        // A request another site made a browser send says nothing about
+        // its client's own behaviour, so it isn't counted.
+        if !r.cross_site {
+            for b in self.count(cfg, project, r) {
+                found.push((b.attack, b.hits, b.detail, true));
+            }
         }
-        for (attack, hits, detail) in found {
-            let block = cfg.block.matches(attack) && may_block(r.ip, trusted);
+        for (attack, hits, detail, enough) in found {
+            let block =
+                enough && !r.cross_site && cfg.block.matches(attack) && may_block(r.ip, trusted);
             let until = block.then(|| {
                 self.block(
                     r.ip,
@@ -999,6 +1053,7 @@ impl Detector {
                     cfg.block_minutes,
                     Some(attack),
                     attack.name().to_string(),
+                    r.block_in.map(str::to_string),
                 )
             });
             self.record(r, attack, hits, detail, until);
@@ -1006,7 +1061,8 @@ impl Detector {
     }
 
     /// Blocks `ip` (its /64 for IPv6) for `minutes` from `now_ms`, or
-    /// longer if it already is. Returns until when.
+    /// longer if it already is, on `project`'s routes or (`None`) on every
+    /// route. Returns until when.
     pub fn block(
         &self,
         ip: IpAddr,
@@ -1014,71 +1070,126 @@ impl Detector {
         minutes: u64,
         attack: Option<Attack>,
         reason: String,
+        project: Option<String>,
     ) -> u64 {
         let key = client_key(ip);
         let until = now_ms + minutes * 60_000;
         let mut b = lock(&self.blocked);
-        if let Some(cur) = b.get_mut(&key)
-            && cur.until >= now_ms
-        {
+        let list = b.entry(key).or_default();
+        list.retain(|x| x.until > now_ms);
+        if let Some(cur) = list.iter_mut().find(|x| x.project == project) {
             if until > cur.until {
                 cur.until = until;
             }
-            return cur.until;
+            let until = cur.until;
+            self.recount(&b);
+            return until;
         }
-        b.insert(
-            key,
-            Blocked {
-                client_ip: key,
-                since: now_ms,
-                until,
-                attack,
-                reason,
-                refused: 0,
-            },
-        );
-        self.blocked_count.store(b.len(), Ordering::Relaxed);
-        log_block(&b[&key]);
+        list.push(Blocked {
+            client_ip: key,
+            since: now_ms,
+            until,
+            attack,
+            reason,
+            project,
+            refused: 0,
+            refusals: Default::default(),
+        });
+        log_block(list.last().expect("just pushed"));
+        self.recount(&b);
         until
     }
 
-    /// Lifts a block. False when the address was not blocked.
+    /// Publishes the block list to the request path, after a change.
+    fn recount(&self, b: &HashMap<IpAddr, Vec<Blocked>>) {
+        let live = b
+            .iter()
+            .map(|(ip, list)| {
+                let v = list
+                    .iter()
+                    .map(|x| Live {
+                        project: x.project.clone(),
+                        until: x.until,
+                        refusals: Arc::clone(&x.refusals),
+                    })
+                    .collect();
+                (*ip, v)
+            })
+            .collect();
+        self.live.store(Arc::new(live));
+        self.blocked_count
+            .store(b.values().map(Vec::len).sum(), Ordering::Relaxed);
+    }
+
+    /// Lifts every block of an address. False when it was not blocked.
     pub fn unblock(&self, ip: IpAddr) -> bool {
         let mut b = lock(&self.blocked);
         let gone = b.remove(&client_key(ip)).is_some();
-        self.blocked_count.store(b.len(), Ordering::Relaxed);
+        self.recount(&b);
         gone
     }
 
-    /// For a blocked client, the seconds left on its block, counting the
-    /// request as refused. Costs one atomic load when nothing is blocked.
-    pub fn blocked_for(&self, ip: IpAddr, now_ms: u64) -> Option<u64> {
+    /// For a client blocked on a route of `project` (`""` for none), the
+    /// seconds left on its block, counting the request as refused. Costs
+    /// one atomic load when nothing is blocked.
+    pub fn blocked_for(&self, ip: IpAddr, project: &str, now_ms: u64) -> Option<u64> {
         if self.blocked_count.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let mut b = lock(&self.blocked);
-        let entry = b.get_mut(&client_key(ip))?;
-        if entry.until <= now_ms {
-            return None;
-        }
-        entry.refused += 1;
+        let live = self.live.load();
+        let entry = live
+            .get(&client_key(ip))?
+            .iter()
+            .filter(|x| x.until > now_ms)
+            .filter(|x| x.project.as_deref().is_none_or(|p| p == project))
+            .max_by_key(|x| x.until)?;
+        entry.refusals.fetch_add(1, Ordering::Relaxed);
         Some((entry.until - now_ms).div_ceil(1000))
     }
 
-    /// How many addresses are blocked now.
+    /// How many blocks there are now.
     pub fn blocked_now(&self) -> usize {
         self.blocked_count.load(Ordering::Relaxed)
     }
 
-    /// The blocked addresses, the latest block first.
+    /// The blocks, the latest first.
     pub fn blocked_list(&self, now_ms: u64) -> Vec<Blocked> {
         let mut v: Vec<Blocked> = lock(&self.blocked)
             .values()
+            .flatten()
             .filter(|b| b.until > now_ms)
             .cloned()
+            .map(|mut b| {
+                b.refused = b.refusals.load(Ordering::Relaxed);
+                b
+            })
             .collect();
         v.sort_by_key(|b| std::cmp::Reverse(b.since));
         v
+    }
+
+    /// Counts one more request matching an attack pattern from this client
+    /// in this project's window; how many there have been.
+    fn signature_hits(&self, cfg: &AttackPolicy, project: Option<usize>, r: &Seen) -> u64 {
+        let client = client_key(r.ip);
+        let key = (client, project);
+        let window_ms = cfg.window_secs.max(1) * 1000;
+        let mut shard = lock(&self.clients[shard_of(&client)]);
+        if shard.len() >= MAX_CLIENTS_PER_SHARD && !shard.contains_key(&key) {
+            shard.retain(|_, c| r.ts_ms.saturating_sub(c.window_start_ms) < window_ms);
+            if shard.len() >= MAX_CLIENTS_PER_SHARD {
+                return 0;
+            }
+        }
+        let c = shard.entry(key).or_default();
+        if r.ts_ms.saturating_sub(c.window_start_ms) >= window_ms {
+            *c = Counts {
+                window_start_ms: r.ts_ms,
+                ..Counts::default()
+            };
+        }
+        c.signatures += 1;
+        c.signatures
     }
 
     fn count(&self, cfg: &AttackPolicy, project: Option<usize>, r: &Seen) -> Vec<Breach> {
@@ -1222,8 +1333,11 @@ impl Detector {
     pub fn prune(&self, now_ms: u64) {
         {
             let mut b = lock(&self.blocked);
-            b.retain(|_, x| x.until > now_ms);
-            self.blocked_count.store(b.len(), Ordering::Relaxed);
+            b.retain(|_, list| {
+                list.retain(|x| x.until > now_ms);
+                !list.is_empty()
+            });
+            self.recount(&b);
         }
         lock(&self.incidents).retain(|_, i| now_ms.saturating_sub(i.last_seen) < FORGET_AFTER_MS);
     }
@@ -1565,6 +1679,8 @@ mod tests {
             route: Some("orders"),
             status: 200,
             outcome: "proxied",
+            cross_site: false,
+            block_in: None,
         }
     }
 
@@ -1749,10 +1865,17 @@ mod tests {
         let d = Detector::default();
         // Medium severity: reported, not blocked.
         d.observe(&cfg, None, &[], &[], &seen("/.env", ""));
-        assert_eq!(d.blocked_for("203.0.113.7".parse().unwrap(), 2_000), None);
-        d.observe(&cfg, None, &[], &[], &seen("/orders", "id=1'+or+'1'='1"));
+        assert_eq!(
+            d.blocked_for("203.0.113.7".parse().unwrap(), "", 2_000),
+            None
+        );
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
-        assert_eq!(d.blocked_for(ip, 2_000), Some(599));
+        // One match is reported; it takes a few in a window to block.
+        for n in 1..=SIGNATURE_HITS_TO_BLOCK {
+            assert_eq!(d.blocked_for(ip, "", 2_000), None, "after {n}");
+            d.observe(&cfg, None, &[], &[], &seen("/orders", "id=1'+or+'1'='1"));
+        }
+        assert_eq!(d.blocked_for(ip, "", 2_000), Some(599));
         assert_eq!(d.blocked_list(2_000)[0].refused, 1);
         assert_eq!(d.blocked_list(2_000)[0].attack, Some(Attack::SqlInjection));
         let due = d.due(2_000, 0);
@@ -1768,11 +1891,52 @@ mod tests {
             m.body
         );
         // It runs out, and can be lifted early.
-        assert_eq!(d.blocked_for(ip, 601_000), None);
-        d.block(ip, 700_000, 5, None, "by hand".into());
+        assert_eq!(d.blocked_for(ip, "", 601_000), None);
+        d.block(ip, 700_000, 5, None, "by hand".into(), None);
         assert!(d.unblock(ip));
-        assert_eq!(d.blocked_for(ip, 700_001), None);
+        assert_eq!(d.blocked_for(ip, "", 700_001), None);
         assert_eq!(d.blocked_now(), 0);
+    }
+
+    #[test]
+    fn other_sites_cannot_get_visitors_blocked() {
+        use crate::policy::BlockRule;
+        let cfg = AttackPolicy {
+            block: BlockRule::All,
+            flood: 2,
+            ..pol()
+        };
+        let d = Detector::default();
+        let mut s = seen("/orders", "id=1'+or+'1'='1");
+        s.cross_site = true;
+        for _ in 0..10 {
+            d.observe(&cfg, None, &[], &[], &s);
+        }
+        assert_eq!(d.blocked_now(), 0);
+        assert!(!d.due(2_000, 0).is_empty(), "still reported");
+    }
+
+    #[test]
+    fn a_projects_own_policy_blocks_only_on_its_routes() {
+        use crate::policy::BlockRule;
+        let cfg = AttackPolicy {
+            block: BlockRule::All,
+            ..pol()
+        };
+        let d = Detector::default();
+        let mut s = seen("/orders", "id=1'+or+'1'='1");
+        s.block_in = Some("pay");
+        for _ in 0..SIGNATURE_HITS_TO_BLOCK {
+            d.observe(&cfg, Some(0), &[], &[], &s);
+        }
+        let ip = s.ip;
+        assert!(d.blocked_for(ip, "pay", 2_000).is_some());
+        assert_eq!(d.blocked_for(ip, "web", 2_000), None);
+        assert_eq!(d.blocked_for(ip, "", 2_000), None);
+        assert_eq!(d.blocked_list(2_000)[0].project.as_deref(), Some("pay"));
+        // A block from the dashboard is everywhere.
+        d.block(ip, 2_000, 5, None, "by hand".into(), None);
+        assert!(d.blocked_for(ip, "web", 2_001).is_some());
     }
 
     #[test]
@@ -1793,14 +1957,18 @@ mod tests {
         );
         let mut s = seen("/orders", "id=1'+or+'1'='1");
         s.ip = "::1".parse().unwrap();
-        d.observe(&cfg, None, &[], &[], &s);
+        for _ in 0..SIGNATURE_HITS_TO_BLOCK {
+            d.observe(&cfg, None, &[], &[], &s);
+        }
         assert_eq!(d.blocked_now(), 0);
         assert_eq!(d.due(2_000, 0).len(), 2, "still reported");
         // An IPv6 client is blocked by its /64.
-        s.ip = "2001:db8::1".parse().unwrap();
-        d.observe(&cfg, None, &[], &[], &s);
+        for i in 0..SIGNATURE_HITS_TO_BLOCK {
+            s.ip = format!("2001:db8::{}", i + 1).parse().unwrap();
+            d.observe(&cfg, None, &[], &[], &s);
+        }
         assert!(
-            d.blocked_for("2001:db8::ffff".parse().unwrap(), 2_000)
+            d.blocked_for("2001:db8::ffff".parse().unwrap(), "", 2_000)
                 .is_some()
         );
     }
@@ -1829,6 +1997,8 @@ mod timing {
             route: Some("orders"),
             status: 200,
             outcome: "proxied",
+            cross_site: false,
+            block_in: None,
         };
         let n = 200_000;
         let t = std::time::Instant::now();

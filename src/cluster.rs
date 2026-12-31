@@ -1482,17 +1482,23 @@ pub mod tests {
         let two = gateway("127.0.0.1:8002", &format!("{c}\nnode = \"two\""));
         let ttl = Duration::from_secs(60);
         let fp = fingerprint("POST", "/pay", b"5");
-        let Begin::Go(t) = one.idempotency.begin_fleet("r|alice", "k", fp, ttl).await else {
+        let Begin::Go(t) = one
+            .idempotency
+            .begin_fleet("r|alice", "k", fp, ttl, 1000)
+            .await
+        else {
             panic!()
         };
         // A retry on the other gateway while the first is running.
         assert!(matches!(
-            two.idempotency.begin_fleet("r|alice", "k", fp, ttl).await,
+            two.idempotency
+                .begin_fleet("r|alice", "k", fp, ttl, 1000)
+                .await,
             Begin::InProgress
         ));
         assert!(matches!(
             two.idempotency
-                .begin_fleet("r|alice", "k", fingerprint("POST", "/pay", b"6"), ttl)
+                .begin_fleet("r|alice", "k", fingerprint("POST", "/pay", b"6"), ttl, 1000)
                 .await,
             Begin::Mismatch
         ));
@@ -1502,7 +1508,11 @@ pub mod tests {
             body: b"charged".to_vec(),
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        match two.idempotency.begin_fleet("r|alice", "k", fp, ttl).await {
+        match two
+            .idempotency
+            .begin_fleet("r|alice", "k", fp, ttl, 1000)
+            .await
+        {
             Begin::Replay(a) => {
                 assert_eq!(a.status, 201);
                 assert_eq!(a.body, b"charged");
@@ -1510,19 +1520,27 @@ pub mod tests {
             other => panic!("{other:?}"),
         }
         // A request that never reached the upstream frees the key everywhere.
-        let Begin::Go(t) = two.idempotency.begin_fleet("r|bob", "k", fp, ttl).await else {
+        let Begin::Go(t) = two
+            .idempotency
+            .begin_fleet("r|bob", "k", fp, ttl, 1000)
+            .await
+        else {
             panic!()
         };
         t.release();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(matches!(
-            one.idempotency.begin_fleet("r|bob", "k", fp, ttl).await,
+            one.idempotency
+                .begin_fleet("r|bob", "k", fp, ttl, 1000)
+                .await,
             Begin::Go(_)
         ));
         // With the store down each gateway keeps its own keys.
         down.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(matches!(
-            two.idempotency.begin_fleet("r|carol", "k", fp, ttl).await,
+            two.idempotency
+                .begin_fleet("r|carol", "k", fp, ttl, 1000)
+                .await,
             Begin::Go(_)
         ));
     }

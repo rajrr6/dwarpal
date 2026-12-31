@@ -66,6 +66,15 @@ pub struct AdminApp {
 
 impl AdminApp {
     pub fn new(shared: Arc<Shared>) -> AdminApp {
+        if let Some(path) = shared
+            .current()
+            .cfg
+            .admin
+            .as_ref()
+            .and_then(|a| a.audit_file.clone())
+        {
+            open_audit_file(&path);
+        }
         AdminApp {
             shared,
             sso: crate::sso::Sso::default(),
@@ -79,10 +88,52 @@ impl AdminApp {
 struct Actor {
     who: String,
     projects: Vec<String>,
+    /// The config version the caller last read (`If-Match`): a change is
+    /// refused with 412 if the config changed since, so two people
+    /// editing at once never silently overwrite each other.
+    if_match: Option<String>,
 }
 
 tokio::task_local! {
     static ACTOR: Actor;
+}
+
+/// The file history is appended to, when `admin.audit_file` is set.
+fn audit_file() -> &'static Mutex<Option<std::fs::File>> {
+    static FILE: std::sync::OnceLock<Mutex<Option<std::fs::File>>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| Mutex::new(None))
+}
+
+/// Opens the history file for appending (owner-only when new) and loads
+/// its last entries into the History tab. A file that can't be opened is
+/// reported on stderr; history then stays in memory.
+fn open_audit_file(path: &str) {
+    use std::io::BufRead;
+    if let Ok(f) = std::fs::File::open(path) {
+        let mut kept = VecDeque::new();
+        for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if kept.len() >= AUDIT_KEEP {
+                    kept.pop_front();
+                }
+                kept.push_back(v);
+            }
+        }
+        *audit_log().lock().unwrap() = kept;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(f) => *audit_file().lock().unwrap() = Some(f),
+        Err(e) => {
+            eprintln!("dwarpal: cannot open admin.audit_file {path}: {e}; history stays in memory")
+        }
+    }
 }
 
 fn audit_log() -> &'static Mutex<VecDeque<Value>> {
@@ -95,6 +146,8 @@ pub struct AdminRequest {
     pub method: String,
     pub path: String,
     pub authorization: Option<String>,
+    /// `If-Match`: the config version the caller last read.
+    pub if_match: Option<String>,
     pub client_ip: String,
     pub body: Vec<u8>,
 }
@@ -105,6 +158,13 @@ pub struct AdminResponse {
     pub body: Vec<u8>,
     /// For a redirect.
     pub location: Option<String>,
+}
+
+/// A short hash of the whole config, which GET /api/config returns as
+/// `version` and changes take back as `If-Match`.
+fn config_version(cfg: &Config) -> String {
+    let text = cfg.to_toml().unwrap_or_default();
+    hex::encode(&crate::runtime::sha256(text.as_bytes())[..8])
 }
 
 fn json_response(status: u16, v: Value) -> AdminResponse {
@@ -135,6 +195,7 @@ fn apply_error(e: ApplyError) -> AdminResponse {
         ApplyError::NeedsRestart(m) => error_response(409, "needs_restart", m),
         ApplyError::Io(m) => error_response(500, "io_error", m),
         ApplyError::FileChanged(m) => error_response(409, "config_file_changed", m),
+        ApplyError::Conflict(m) => error_response(412, "config_changed", m),
         ApplyError::Cluster(status, code, m) => error_response(status, code, m),
     }
 }
@@ -315,6 +376,9 @@ fn audit_as(
     if let Value::Object(m) = &mut entry {
         m.remove("kind");
     }
+    if let Some(f) = audit_file().lock().unwrap().as_mut() {
+        let _ = writeln!(f, "{entry}");
+    }
     let mut log = audit_log().lock().unwrap();
     if log.len() >= AUDIT_KEEP {
         log.pop_front();
@@ -436,6 +500,7 @@ impl AdminApp {
                         let actor = Actor {
                             who: user.email.clone(),
                             projects: user.projects.keys().cloned().collect(),
+                            if_match: None,
                         };
                         audit_as(Some(&actor), ip, "login", &user.email, true, "sso");
                         redirect(format!("/#session={token}"))
@@ -532,6 +597,7 @@ impl AdminApp {
         let actor = Actor {
             who: id.who.clone(),
             projects,
+            if_match: req.if_match.clone(),
         };
         if !access::allowed(&id, &need) {
             let why = access::refusal(&need);
@@ -669,7 +735,11 @@ impl AdminApp {
                     "counts": summary(&rt),
                 }),
             ),
-            ("GET", ["config"]) => json_response(200, public_config(&rt.cfg)),
+            ("GET", ["config"]) => {
+                let mut v = public_config(&rt.cfg);
+                v["version"] = json!(config_version(&rt.cfg));
+                json_response(200, v)
+            }
             ("GET", ["cluster"]) => match self.shared.cluster() {
                 Some(c) => {
                     let mut v = json!(c.view());
@@ -1072,10 +1142,14 @@ impl AdminApp {
                         .take(200)
                         .collect()
                 };
-                let until =
-                    self.shared
-                        .attacks
-                        .block(addr, access_log::now_ms(), b.minutes, None, reason);
+                let until = self.shared.attacks.block(
+                    addr,
+                    access_log::now_ms(),
+                    b.minutes,
+                    None,
+                    reason,
+                    None,
+                );
                 audit(ip, "block_ip", &addr.to_string(), true, "");
                 json_response(
                     200,
@@ -1335,7 +1409,22 @@ impl AdminApp {
     where
         F: FnOnce(&mut Config) -> Result<(), ApplyError>,
     {
-        let r = self.shared.apply(f).await;
+        let expected = ACTOR.try_with(|a| a.if_match.clone()).ok().flatten();
+        let r = self
+            .shared
+            .apply(move |c| {
+                if let Some(v) = expected
+                    && v != config_version(c)
+                {
+                    return Err(ApplyError::Conflict(
+                        "the config was changed since you loaded it, maybe by someone else; \
+                         reload to see the changes, then make yours again"
+                            .into(),
+                    ));
+                }
+                f(c)
+            })
+            .await;
         audit(
             ip,
             action,
@@ -1344,7 +1433,10 @@ impl AdminApp {
             &r.as_ref().err().map(|e| e.to_string()).unwrap_or_default(),
         );
         match r {
-            Ok(rt) => json_response(200, json!({ "ok": true, "counts": summary(&rt) })),
+            Ok(rt) => json_response(
+                200,
+                json!({ "ok": true, "counts": summary(&rt), "version": config_version(&rt.cfg) }),
+            ),
             Err(e) => apply_error(e),
         }
     }
@@ -1435,6 +1527,11 @@ impl ServeHttp for AdminApp {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let if_match = header
+            .headers
+            .get("if-match")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().trim_matches('"').to_string());
         let client_ip = session
             .client_addr()
             .and_then(|a| a.as_inet())
@@ -1460,6 +1557,7 @@ impl ServeHttp for AdminApp {
                                 method,
                                 path,
                                 authorization,
+                                if_match,
                                 client_ip,
                                 body,
                             },
@@ -1538,6 +1636,7 @@ key_sha256 = "{}"
             method: method.into(),
             path: path.into(),
             authorization: token.map(|t| format!("Bearer {t}")),
+            if_match: None,
             client_ip: ip.into(),
             body: body.as_bytes().to_vec(),
         }
@@ -1872,6 +1971,43 @@ key_env = "SURELY_NOT_SET_KEY"
             .handle(call("DELETE", "/api/policies/templates/tight", ""))
             .await);
         assert!(a.shared.current().cfg.projects[0].policy.is_none());
+    }
+
+    #[tokio::test]
+    async fn changes_on_an_old_config_are_refused() {
+        let a = app();
+        let v0 = body(
+            &a.handle(req("GET", "/api/config", "", Some(TOKEN), "1.1.1.1"))
+                .await,
+        )["version"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let put = |name: &str, version: Option<&str>| {
+            let mut r = req(
+                "PUT",
+                &format!("/api/upstreams/{name}"),
+                &format!(
+                    r#"{{"name":"{name}","targets":["127.0.0.1:10"],"health_check_interval_secs":0}}"#
+                ),
+                Some(TOKEN),
+                "1.1.1.1",
+            );
+            r.if_match = version.map(str::to_string);
+            r
+        };
+        // Saved on the version read: fine, and a new version comes back.
+        let r = a.handle(put("a", Some(&v0))).await;
+        assert_eq!(r.status, 200);
+        let v1 = body(&r)["version"].as_str().unwrap().to_string();
+        assert_ne!(v0, v1);
+        // Someone else's tab still has v0: refused, nothing changes.
+        let r = a.handle(put("b", Some(&v0))).await;
+        assert_eq!(r.status, 412, "{}", String::from_utf8_lossy(&r.body));
+        assert!(a.shared.current().cfg.upstream("b").is_none());
+        assert_eq!(a.handle(put("b", Some(&v1))).await.status, 200);
+        // Scripts that send no If-Match work as before.
+        assert_eq!(a.handle(put("c", None)).await.status, 200);
     }
 
     #[tokio::test]
