@@ -9,6 +9,7 @@
 //! halfway through a request.
 
 use crate::auth::KeyStore;
+use crate::balance::Balancer;
 use crate::config::{Config, ConfigError};
 use crate::llm::Llm;
 use crate::plugins::Plugins;
@@ -17,9 +18,7 @@ use crate::router::Router;
 use crate::stats::Stats;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use pingora::lb::LoadBalancer;
 use pingora::lb::health_check::{HttpHealthCheck, TcpHealthCheck};
-use pingora::lb::selection::RoundRobin;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use std::collections::HashMap;
@@ -41,7 +40,7 @@ pub struct Runtime {
     pub client_certs: crate::auth::CertStore,
     /// Signing secrets, by upstream name.
     pub signers: HashMap<String, Arc<Vec<u8>>>,
-    pub balancers: HashMap<String, Arc<LoadBalancer<RoundRobin>>>,
+    pub balancers: HashMap<String, Arc<Balancer>>,
     /// LLM token limits and provider routing, when `[llm]` is set. Token
     /// buckets and counts carry over from the previous runtime on reload.
     pub llm: Option<Llm>,
@@ -103,7 +102,7 @@ impl Runtime {
     pub fn build_reusing(
         cfg: Config,
         previous: Option<&Runtime>,
-    ) -> std::io::Result<(Runtime, Vec<Arc<LoadBalancer<RoundRobin>>>)> {
+    ) -> std::io::Result<(Runtime, Vec<Arc<Balancer>>)> {
         let mut balancers = HashMap::new();
         let mut fresh = Vec::new();
         for u in &cfg.upstreams {
@@ -115,18 +114,8 @@ impl Runtime {
             let lb = match reused {
                 Some(lb) => lb,
                 None => {
-                    let mut lb = LoadBalancer::<RoundRobin>::try_from_iter(
-                        u.targets.iter().map(String::as_str),
-                    )
-                    .map_err(|e| {
-                        std::io::Error::new(
-                            e.kind(),
-                            format!("cannot resolve upstream '{}' targets: {e}", u.name),
-                        )
-                    })?;
-                    if u.health_check_interval_secs > 0 {
-                        lb.set_health_check(health_check(u));
-                    }
+                    let check = (u.health_check_interval_secs > 0).then(|| health_check(u));
+                    let lb = Balancer::new(u, check)?;
                     let lb = Arc::new(lb);
                     if u.health_check_interval_secs > 0 {
                         fresh.push(Arc::clone(&lb));
@@ -215,12 +204,14 @@ impl Runtime {
                     .balancers
                     .get(&u.name)
                     .map(|lb| {
+                        let open = lb.open_targets();
                         lb.backends()
                             .get_backend()
                             .iter()
                             .map(|b| TargetHealth {
                                 address: b.addr.to_string(),
                                 healthy: lb.backends().ready(b),
+                                circuit_open: b.addr.as_inet().is_some_and(|a| open.contains(a)),
                             })
                             .collect()
                     })
@@ -239,6 +230,9 @@ impl Runtime {
 pub struct TargetHealth {
     pub address: String,
     pub healthy: bool,
+    /// The circuit breaker has the target out for now.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub circuit_open: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -329,7 +323,7 @@ fn health_check(
 const FIRST_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runs one health check on each load balancer, all at once.
-async fn check_now(lbs: Vec<Arc<LoadBalancer<RoundRobin>>>) {
+async fn check_now(lbs: Vec<Arc<Balancer>>) {
     if lbs.is_empty() {
         return;
     }
@@ -816,10 +810,12 @@ upstream = "u"
                     TargetHealth {
                         address: "a".into(),
                         healthy: a,
+                        circuit_open: false,
                     },
                     TargetHealth {
                         address: "b".into(),
                         healthy: b,
+                        circuit_open: false,
                     },
                 ],
             }]

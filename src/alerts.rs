@@ -914,6 +914,7 @@ mod tests {
             targets: vec![TargetHealth {
                 address: "10.0.0.1:80".into(),
                 healthy: false,
+                circuit_open: false,
             }],
         }];
         let s = Stats::new().snapshot();

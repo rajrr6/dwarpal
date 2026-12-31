@@ -19,6 +19,7 @@
 //! over HTTP/1.1.
 
 use crate::access_log::{self, AccessLog};
+use crate::balance::{HashOn, InFlight};
 use crate::config::{AuthMode, UpstreamConfig};
 use crate::otel;
 use crate::ratelimit::Decision;
@@ -1650,17 +1651,62 @@ async fn prepare<'r>(
             });
     let target_str = plugin_target.as_deref().unwrap_or(target_str);
 
+    // What a hash upstream or a sticky canary keys this request on.
+    let key_for = |on: Option<&HashOn>| -> Vec<u8> {
+        match on {
+            None => Vec::new(),
+            Some(HashOn::ClientIp) => client_addr()
+                .map(|a| a.to_string().into_bytes())
+                .unwrap_or_default(),
+            Some(HashOn::Path) => log.path.as_bytes().to_vec(),
+            Some(HashOn::Consumer) => log.consumer.as_deref().unwrap_or("").as_bytes().to_vec(),
+            Some(HashOn::Header(n)) => head
+                .hdrs
+                .iter()
+                .find(|h| eq_ic(slice(b, h.name), n))
+                .map(|h| slice(b, h.value).to_vec())
+                .unwrap_or_default(),
+            Some(HashOn::Cookie(n)) => head
+                .hdrs
+                .iter()
+                .filter(|h| eq_ic(slice(b, h.name), "cookie"))
+                .find_map(|h| crate::balance::cookie(slice(b, h.value), n))
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default(),
+        }
+    };
+    // The route's upstream, or its canary's for this request.
+    let up_name: &'r str = match &route.canary {
+        Some(c) if crate::fastcore::upstream_available(rt, &c.upstream) => {
+            let header = (!c.header.is_empty())
+                .then(|| {
+                    head.hdrs
+                        .iter()
+                        .find(|h| eq_ic(slice(b, h.name), &c.header))
+                        .map(|h| slice(b, h.value))
+                })
+                .flatten();
+            let sticky = (!c.sticky_on.is_empty())
+                .then(|| HashOn::parse(&c.sticky_on).ok())
+                .flatten();
+            if crate::balance::to_canary(c, header, &key_for(sticky.as_ref())) {
+                &c.upstream
+            } else {
+                &route.upstream
+            }
+        }
+        _ => &route.upstream,
+    };
     // Pick a healthy target.
-    let up_cfg = rt.cfg.upstream(&route.upstream);
+    let up_cfg = rt.cfg.upstream(up_name);
     let sni: Option<&str> = up_cfg.filter(|u| u.tls).map(|u| u.sni.as_str());
     // An LLM route's answer is read for its token counts, so it must come
     // back unencoded.
     let llm = rt.llm.as_ref().is_some_and(|l| l.applies_to(&route.name));
     let picked = rt
         .balancers
-        .get(&route.upstream)
-        .and_then(|lb| lb.select(b"", 256))
-        .and_then(|backend| backend.addr.as_inet().copied());
+        .get(up_name)
+        .and_then(|lb| lb.pick(&key_for(lb.hash_on())));
     let target_addr = match picked {
         Some(a) => a,
         // An LLM route may send the request to another provider's upstream:
@@ -1764,7 +1810,7 @@ async fn prepare<'r>(
     }
     // A route whose upstream signs bodies is signed once the body is read.
     let whole_body = !llm && upgrade_to.is_none() && up_cfg.is_some_and(|u| u.sign_body);
-    if let Some(secret) = rt.signers.get(&route.upstream)
+    if let Some(secret) = rt.signers.get(up_name)
         && !whole_body
     {
         let sent = String::from_utf8_lossy(&out[target_at..target_end]).into_owned();
@@ -2094,7 +2140,8 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
 /// whole are retried. When a target can't be connected to, or an idempotent
 /// request fails before any answer, another target of the same upstream is
 /// tried, up to the upstream's `retries`. Returns the connection, the
-/// response head, which is in `ubuf`, and the target that answered.
+/// response head, which is in `ubuf`, the target that answered, and its
+/// count of requests in flight, for `least_connections` upstreams.
 #[allow(clippy::too_many_arguments)]
 async fn exchange<R: AsyncRead + Unpin>(
     worker: &Worker,
@@ -2108,23 +2155,32 @@ async fn exchange<R: AsyncRead + Unpin>(
     src: &mut R,
     buf: &mut BytesMut,
     ubuf: &mut BytesMut,
-) -> io::Result<(Up, RespHead, SocketAddr)> {
+) -> io::Result<(Up, RespHead, SocketAddr, Option<InFlight>)> {
     let (connect_in, read_in) = up_times(up);
     let mut retries = up.map_or(0, |u| u.retries);
     let mut tried: Vec<SocketAddr> = Vec::new();
     let mut stale = 0;
+    let balancer = up.and_then(|u| rt.balancers.get(&u.name));
     loop {
+        // Counted from the first byte sent until the caller drops it, once
+        // the answer is through.
+        let in_flight = balancer.and_then(|b| b.start(target));
         let (mut conn, pooled) = match worker.take(target, sni) {
             Some(s) => (s, true),
             None => match connect(target, sni, connect_in).await {
                 Ok(c) => (c, false),
-                Err(e) => match next_target(rt, up, &mut tried, target, &mut retries) {
-                    Some(next) => {
-                        target = next;
-                        continue;
+                Err(e) => {
+                    if let Some(b) = balancer {
+                        b.record(target, false);
                     }
-                    None => return Err(e),
-                },
+                    match next_target(rt, up, &mut tried, target, &mut retries) {
+                        Some(next) => {
+                            target = next;
+                            continue;
+                        }
+                        None => return Err(e),
+                    }
+                }
             },
         };
         ubuf.clear();
@@ -2135,7 +2191,12 @@ async fn exchange<R: AsyncRead + Unpin>(
         }
         .await;
         match sent {
-            Ok(r) => return Ok((conn, r, target)),
+            Ok(r) => {
+                if let Some(b) = balancer {
+                    b.record(target, !b.failed_status(r.status));
+                }
+                return Ok((conn, r, target, in_flight));
+            }
             // A pooled connection the upstream closed while it sat idle
             // fails at once with a close; try a fresh one. A timeout is
             // not that: the upstream has the request and may be acting on
@@ -2150,6 +2211,9 @@ async fn exchange<R: AsyncRead + Unpin>(
                 stale += 1;
             }
             Err(e) => {
+                if let Some(b) = balancer {
+                    b.record(target, false);
+                }
                 if idempotent
                     && body == Framing::None
                     && ubuf.is_empty()
@@ -2178,15 +2242,7 @@ fn next_target(
     }
     let up = up?;
     tried.push(failed);
-    let next = rt
-        .balancers
-        .get(&up.name)?
-        .select_with(b"", 256, |b, healthy| {
-            healthy && b.addr.as_inet().is_some_and(|a| !tried.contains(a))
-        })?
-        .addr
-        .as_inet()
-        .copied()?;
+    let next = rt.balancers.get(&up.name)?.pick_except(b"", tried)?;
     *retries -= 1;
     Some(next)
 }
@@ -2338,7 +2394,7 @@ async fn body_gate<R: AsyncRead + Unpin>(
         method,
         log,
         rt,
-        &route.upstream,
+        f.up.map_or(route.upstream.as_str(), |u| u.name.as_str()),
         None,
         &[],
         &body,
@@ -2355,9 +2411,65 @@ const NO_TARGET: SocketAddr =
 
 /// Whether an upstream has a healthy target now.
 pub(crate) fn upstream_available(rt: &Runtime, name: &str) -> bool {
-    rt.balancers
-        .get(name)
-        .is_some_and(|lb| lb.select_with(b"", 256, |_, healthy| healthy).is_some())
+    rt.balancers.get(name).is_some_and(|lb| lb.any_healthy())
+}
+
+/// Most mirrored requests in flight at once, over the whole gateway. Past
+/// it, requests are not copied: a slow mirror never holds up real traffic.
+const MAX_MIRRORS: usize = 256;
+
+/// Longest a mirrored request may take, whatever its upstream's timeouts.
+const MIRROR_TIMEOUT: Duration = Duration::from_secs(30);
+
+static MIRRORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Copies a request, sent whole as `request` (head and body), to route
+/// `route`'s mirror, when it has one and this request is in its share. The
+/// copy goes on its own connection, marked `x-dwarpal-mirror: 1`; its
+/// answer is read and dropped.
+pub(crate) fn mirror(rt: &Runtime, route: usize, request: &[u8]) {
+    let Some(m) = &rt.cfg.routes[route].mirror else {
+        return;
+    };
+    if !crate::balance::to_mirror(m) {
+        return;
+    }
+    let (Some(u), Some(addr)) = (
+        rt.cfg.upstream(&m.upstream),
+        rt.balancers.get(&m.upstream).and_then(|b| b.pick(b"")),
+    ) else {
+        return;
+    };
+    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return;
+    };
+    if MIRRORS.fetch_add(1, Ordering::Relaxed) >= MAX_MIRRORS {
+        MIRRORS.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
+    // The same head, but this connection closes after one answer.
+    let mut bytes = Vec::with_capacity(request.len() + 48);
+    for line in request[..end + 2].split_inclusive(|&b| b == b'\n') {
+        let name = line.split(|&b| b == b':').next().unwrap_or(b"");
+        if !eq_ic(name, "connection") && !eq_ic(name, "x-dwarpal-mirror") {
+            bytes.extend_from_slice(line);
+        }
+    }
+    bytes.extend_from_slice(b"connection: close\r\nx-dwarpal-mirror: 1\r\n\r\n");
+    bytes.extend_from_slice(&request[end + 4..]);
+    let sni = u.tls.then(|| u.sni.clone());
+    let within = u.connect_timeout();
+    tokio::spawn(async move {
+        let _ = timeout(MIRROR_TIMEOUT, async {
+            let mut conn = connect(addr, sni.as_deref(), within).await?;
+            conn.write_all(&bytes).await?;
+            let mut sink = [0u8; 4096];
+            while conn.read(&mut sink).await? > 0 {}
+            Ok::<_, io::Error>(())
+        })
+        .await;
+        MIRRORS.fetch_sub(1, Ordering::Relaxed);
+    });
 }
 
 /// Reads a request body whole. `None` when it is larger than `max`.
@@ -2565,12 +2677,7 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
         let Some(u) = rt.cfg.upstream(name) else {
             return Err(Answer::bad_upstream());
         };
-        let Some(addr) = rt
-            .balancers
-            .get(name)
-            .and_then(|lb| lb.select(b"", 256))
-            .and_then(|b| b.addr.as_inet().copied())
-        else {
+        let Some(addr) = rt.balancers.get(name).and_then(|lb| lb.pick(b"")) else {
             return Err(Answer::Error {
                 status: 503,
                 error: "no_healthy_upstream",
@@ -2683,8 +2790,16 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         }
         f => f,
     };
+    // Only a request held whole is mirrored: a streamed body can't be read
+    // twice.
+    if body_now == Framing::None
+        && upgrade_to.is_none()
+        && let Some(i) = log.route
+    {
+        mirror(rt, i, &c.out);
+    }
 
-    let (mut upstream, resp, target_addr) = match exchange(
+    let (mut upstream, resp, target_addr, _in_flight) = match exchange(
         worker,
         rt,
         up,
@@ -3493,7 +3608,12 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             Err(a) => return answer_mux(&mut respond, log, &a).await,
         }
     }
-    let (mut upstream, resp, target) = match exchange(
+    if f.framing == Framing::None
+        && let Some(i) = log.route
+    {
+        mirror(rt, i, &c.out);
+    }
+    let (mut upstream, resp, target, _in_flight) = match exchange(
         worker,
         rt,
         f.up,

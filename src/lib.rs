@@ -15,6 +15,7 @@ pub mod admin;
 pub mod alerts;
 pub mod attacks;
 pub mod auth;
+pub mod balance;
 pub mod certs;
 pub mod config;
 pub mod dns;

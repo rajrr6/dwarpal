@@ -219,6 +219,68 @@ out and pass `health_check_successes` in a row to come back. A target out
 of service gets no requests and no retries; when every target is out the
 route answers 503. Both engines share the same checker.
 
+### Picking a target
+
+Each upstream keeps one Pingora `LoadBalancer`, which owns the resolved
+targets, their weights and their health checks. `balance = "round_robin"`
+(the default) is that balancer's weighted round robin, unchanged.
+`least_connections` and `hash` pick from the same targets and health in
+`src/balance.rs`:
+
+- `least_connections` counts requests in flight per target, from the first
+  byte sent until the answer has been passed on, and picks the lowest
+  count for the target's weight. The scan starts one place further on for
+  each request, so ties spread out. Only these upstreams pay for the count.
+- `hash` places each target on a ring, 160 points for the heaviest target
+  and fewer in proportion for lighter ones, with FNV-1a, so every gateway
+  sends a key to the same target. A request goes to the first point at or
+  after its key's hash, or on round the ring past targets that are down.
+  Losing a target moves only the keys it had. A request with no key (the
+  header or cookie is missing) goes round robin.
+
+Retries pick another target the same way, skipping the ones this request
+tried; a retried hash request is not sticky.
+
+### Circuit breaker
+
+Health checks find a dead target every few seconds; the circuit breaker
+reacts to the requests themselves, like Envoy's outlier detection. Each
+target counts failed requests in a row: a connection error, a timeout or
+an answer in `failure_statuses`. At `failures` its circuit opens and it is
+passed over for `open_secs`, and a `circuit_open` line goes to stdout. When
+it comes back it is on probation: one failure opens it again, for
+`open_secs` times the number of openings in a row (at most ten), and one
+success closes it for good. Answers to requests that were already in flight
+when it opened are ignored.
+
+The breaker never opens more than `max_open_percent` of the targets, so an
+upstream with one target is never opened, and when every closed target is
+down or tried, an open one is used rather than answering 503. The fast core
+counts in `exchange` for every try; the Pingora engine counts in
+`fail_to_connect`, `error_while_proxy` (not when Pingora only replaces a
+pooled connection the target had closed) and `upstream_response_filter`.
+An upstream without `circuit_breaker` pays nothing.
+
+### Canary releases and mirroring
+
+A route's `canary` is decided once per request, before a target is
+picked: a forcing header wins; then a `sticky_on` key's FNV-1a hash mod
+100, or, without one, a turn counter (turn × 37 mod 100, so 10% is every
+tenth request rather than ten in a row). The rest of the request, signing,
+`sign_body`, retries, the circuit breaker, runs against the upstream
+chosen. A canary with no healthy target is skipped, so a broken release
+never takes traffic down. LLM routes pick upstreams by model and refuse
+`canary` and `mirror`.
+
+`mirror` copies the request as sent upstream, head and body, rewritten to
+`connection: close` and marked `x-dwarpal-mirror: 1`, to a target of the
+mirror upstream on a spawned task with a 30 s limit; the answer is read and
+dropped. A global cap of 256 copies in flight means a slow mirror sheds
+copies instead of holding memory. Only bytes the gateway already holds can
+be copied: on the fast core the coalesced head and body (64 KiB), and the
+whole body of signed requests; on the Pingora engine, requests
+without a body. A copy is made once per request, not per retry.
+
 ### Upstream timeouts and retries
 
 Each upstream sets `connect_timeout_ms` (TCP and TLS together) and

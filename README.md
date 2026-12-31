@@ -29,9 +29,16 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   underscore spelling too (`x_consumer_name`), which many upstreams read as
   the same header. Chunked request trailers are not passed on, and a chunked
   body on HTTP/1.0 is refused.
-- **Load balancing** round robin across targets, with **TCP or HTTP health
-  checks**, connect and read timeouts, and retries on another target for
+- **Load balancing** across targets by weighted round robin, least
+  connections, or a consistent hash of the client address, a header, a
+  cookie, the path or the consumer (sticky sessions), with **TCP or HTTP
+  health checks**, a **circuit breaker** that takes a failing target out
+  at once, connect and read timeouts, and retries on another target for
   safe methods.
+- **Canary releases and request mirroring** per route: send a share of the
+  traffic to a new release, optionally keeping each client on one side or
+  letting a header choose, and copy a share of requests to a shadow
+  upstream whose answers are dropped.
 - **HTTPS, HTTP/2 and HTTP/3 for clients** on a second listener, with your
   certificate and key (`[server.tls]`). HTTP/2 works on both engines,
   HTTP/3 (QUIC, over UDP on the same port) on the core engine. Upstreams
@@ -685,6 +692,10 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `headers` | extra headers to the collector, such as an API key |
 | `[server.tls.client_auth]` | `ca_file`, `required` | ask HTTPS clients for a certificate signed by these CAs; `required = true` refuses the handshake without one (default `false`: only `mtls` routes need one) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
+| | `weights` | each target's share of the traffic, in the order of `targets`, 1 to 1000 (default: all the same) |
+| | `balance` | how a target is picked: `"round_robin"` (default, by weight), `"least_connections"` (fewest requests in flight for the weight) or `"hash"` (the same key always reaches the same target while it is healthy) |
+| | `circuit_breaker` | `{ failures = 5, open_secs = 30, failure_statuses = [502, 503, 504], max_open_percent = 50 }` (these are the defaults of each field): after `failures` failed requests in a row (connection errors, timeouts, those statuses) a target gets no requests for `open_secs`. Back, one more failure takes it out again, for longer each time (up to 10 × `open_secs`); a success clears it. At most `max_open_percent` of the targets are out at once, and an open target is still used when no other is left. Off when absent |
+| | `hash_on` | for `balance = "hash"`: `"client_ip"` (default, read past `trusted_proxies`), `"path"`, `"consumer"`, `"header:<name>"` or `"cookie:<name>"`; a request without the header or cookie goes round robin |
 | | `sign_secret_file` | sign every request to this upstream with the secret in this file (32 bytes or more) |
 | | `sign_body`, `sign_body_max_bytes` | also sign the body: each request body is read whole (up to `sign_body_max_bytes`, default 1 MiB, 413 past it), sent with `content-digest`, and signed as `v2` alongside `v1` |
 | | `tls`, `sni` | connect to targets over TLS |
@@ -697,6 +708,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `host`, `methods` | optional extra match rules |
 | | `strip_prefix` | remove `path_prefix` before forwarding |
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
+| | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
+| | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. The fast core copies requests whose body it holds whole (up to 64 KiB, or a signed body); the Pingora engine copies GET, HEAD and OPTIONS without a body. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
 | | `ip_rate_limit` | a limit for each client address, checked before the API key, token or certificate, so failed sign-ins count too |

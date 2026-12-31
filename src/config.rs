@@ -962,8 +962,25 @@ fn default_consumer_header() -> String {
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     pub name: String,
-    /// `host:port` targets, load balanced round robin.
+    /// `host:port` targets.
     pub targets: Vec<String>,
+    /// How a target is picked for each request: `round_robin` (the
+    /// default), `least_connections` or `hash`.
+    #[serde(default, skip_serializing_if = "Balance::is_default")]
+    pub balance: Balance,
+    /// For `balance = "hash"`, what requests are keyed on: `client_ip` (the
+    /// default), `path`, `consumer`, `header:<name>` or `cookie:<name>`. A
+    /// request without the header or cookie is sent round robin.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash_on: String,
+    /// Each target's share of the traffic, in the order of `targets`, 1 to
+    /// 1000. Empty: all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<u16>,
+    /// Takes a target out for a while after it fails requests in a row,
+    /// before the health checks would notice. Off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker: Option<CircuitBreaker>,
     /// Connect to the targets over TLS.
     #[serde(default)]
     pub tls: bool,
@@ -1052,6 +1069,65 @@ fn default_check_timeout() -> u64 {
 fn default_check_count() -> u8 {
     1
 }
+
+/// How an upstream picks a target for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Balance {
+    /// In turn, by weight.
+    #[default]
+    RoundRobin,
+    /// The target with the fewest requests in flight for its weight.
+    LeastConnections,
+    /// The same key to the same target, on a consistent hash ring.
+    Hash,
+}
+
+impl Balance {
+    fn is_default(&self) -> bool {
+        *self == Balance::RoundRobin
+    }
+}
+
+/// When to take a failing target out of an upstream, and for how long.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreaker {
+    /// Failed requests in a row that open the circuit: connection errors,
+    /// timeouts, and answers with one of `failure_statuses`.
+    #[serde(default = "default_breaker_failures")]
+    pub failures: u32,
+    /// Seconds the target stays out. Each time it fails again straight
+    /// after coming back, the wait grows by this much, up to ten times.
+    #[serde(default = "default_breaker_open")]
+    pub open_secs: u64,
+    /// Answers that count as failures.
+    #[serde(default = "default_breaker_statuses")]
+    pub failure_statuses: Vec<u16>,
+    /// Most of the targets, in percent, the breaker may have out at once.
+    /// Past it, open targets are used rather than none.
+    #[serde(default = "default_breaker_max_open")]
+    pub max_open_percent: u8,
+}
+
+fn default_breaker_failures() -> u32 {
+    5
+}
+
+fn default_breaker_open() -> u64 {
+    30
+}
+
+fn default_breaker_statuses() -> Vec<u16> {
+    vec![502, 503, 504]
+}
+
+fn default_breaker_max_open() -> u8 {
+    50
+}
+
+/// Largest weight a target may have.
+pub const MAX_WEIGHT: u16 = 1000;
 
 /// Most checks in a row an upstream may ask for before a change.
 const MAX_CHECK_COUNT: u8 = 10;
@@ -1187,6 +1263,48 @@ pub struct RouteConfig {
     /// filters by. Empty means no project.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
+    /// Sends a share of the route's requests to another upstream, such as
+    /// a new release, instead of `upstream`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary: Option<Canary>,
+    /// Sends a copy of a share of the route's requests to another upstream
+    /// and ignores its answers, to try a new release on real traffic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<Mirror>,
+}
+
+/// A canary release: part of a route's traffic to another upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Canary {
+    pub upstream: String,
+    /// Share of requests, 0 to 100.
+    pub percent: u8,
+    /// A request header that picks for itself: `1`, `true`, `yes` or
+    /// `always` to the canary, `0`, `false`, `no` or `never` to the main
+    /// upstream. Empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub header: String,
+    /// Keep each client on one side, by the same keys as an upstream's
+    /// `hash_on`: `client_ip`, `path`, `consumer`, `header:<name>` or
+    /// `cookie:<name>`. Empty: requests are split one by one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sticky_on: String,
+}
+
+/// Request mirroring: copies of part of a route's traffic to an upstream
+/// whose answers are dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mirror {
+    pub upstream: String,
+    /// Share of requests copied, 1 to 100.
+    #[serde(default = "default_mirror_percent")]
+    pub percent: u8,
+}
+
+fn default_mirror_percent() -> u8 {
+    100
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -2020,6 +2138,57 @@ impl Config {
                     ));
                 }
             }
+            if !u.weights.is_empty() && u.weights.len() != u.targets.len() {
+                return err(format!(
+                    "upstream '{}' has {} weights for {} targets; give one per target or none",
+                    u.name,
+                    u.weights.len(),
+                    u.targets.len()
+                ));
+            }
+            if u.weights.iter().any(|w| !(1..=MAX_WEIGHT).contains(w)) {
+                return err(format!(
+                    "upstream '{}' weights must be 1 to {MAX_WEIGHT}",
+                    u.name
+                ));
+            }
+            if let Some(cb) = &u.circuit_breaker {
+                if !(1..=1000).contains(&cb.failures) {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.failures must be 1 to 1000",
+                        u.name
+                    ));
+                }
+                if !(1..=3600).contains(&cb.open_secs) {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.open_secs must be 1 to 3600",
+                        u.name
+                    ));
+                }
+                if cb.failure_statuses.len() > 100
+                    || cb.failure_statuses.iter().any(|s| !(100..=599).contains(s))
+                {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.failure_statuses must be HTTP statuses, 100 to 599",
+                        u.name
+                    ));
+                }
+                if !(1..=100).contains(&cb.max_open_percent) {
+                    return err(format!(
+                        "upstream '{}' circuit_breaker.max_open_percent must be 1 to 100",
+                        u.name
+                    ));
+                }
+            }
+            if !u.hash_on.is_empty() && u.balance != Balance::Hash {
+                return err(format!(
+                    "upstream '{}' hash_on is only for balance = \"hash\"",
+                    u.name
+                ));
+            }
+            if let Err(e) = crate::balance::HashOn::parse(&u.hash_on) {
+                return err(format!("upstream '{}' {e}", u.name));
+            }
             if u.tls && u.sni.is_empty() {
                 return err(format!("upstream '{}' uses tls, so it needs sni", u.name));
             }
@@ -2210,6 +2379,79 @@ impl Config {
                     "route '{}' uses unknown upstream '{}'",
                     r.name, r.upstream
                 ));
+            }
+            let llm_route = self
+                .llm
+                .as_ref()
+                .is_some_and(|l| l.routes.iter().any(|lr| lr.route == r.name));
+            if let Some(c) = &r.canary {
+                if self.upstream(&c.upstream).is_none() {
+                    return err(format!(
+                        "route '{}' canary uses unknown upstream '{}'",
+                        r.name, c.upstream
+                    ));
+                }
+                if c.upstream == r.upstream {
+                    return err(format!(
+                        "route '{}' canary upstream is the route's own upstream",
+                        r.name
+                    ));
+                }
+                if c.percent > 100 {
+                    return err(format!(
+                        "route '{}' canary percent must be 0 to 100",
+                        r.name
+                    ));
+                }
+                if !c.header.is_empty()
+                    && http::HeaderName::from_bytes(c.header.as_bytes()).is_err()
+                {
+                    return err(format!(
+                        "route '{}' canary header '{}' is not a header name",
+                        r.name, c.header
+                    ));
+                }
+                if crate::balance::HashOn::parse(&c.sticky_on).is_err() {
+                    return err(format!(
+                        "route '{}' canary sticky_on '{}' must be client_ip, path, consumer, \
+                         header:<name> or cookie:<name>",
+                        r.name, c.sticky_on
+                    ));
+                }
+                if llm_route {
+                    return err(format!(
+                        "route '{}' is an LLM route, which picks upstreams by model; it can't have a canary",
+                        r.name
+                    ));
+                }
+            }
+            if let Some(m) = &r.mirror {
+                if self.upstream(&m.upstream).is_none() {
+                    return err(format!(
+                        "route '{}' mirror uses unknown upstream '{}'",
+                        r.name, m.upstream
+                    ));
+                }
+                if m.upstream == r.upstream
+                    || r.canary.as_ref().is_some_and(|c| c.upstream == m.upstream)
+                {
+                    return err(format!(
+                        "route '{}' mirror upstream must not take the route's real traffic",
+                        r.name
+                    ));
+                }
+                if !(1..=100).contains(&m.percent) {
+                    return err(format!(
+                        "route '{}' mirror percent must be 1 to 100",
+                        r.name
+                    ));
+                }
+                if llm_route {
+                    return err(format!(
+                        "route '{}' is an LLM route; its requests are not mirrored",
+                        r.name
+                    ));
+                }
             }
             if let Some(h) = &r.host
                 && (h.is_empty() || h.contains('/') || (h.contains('*') && !h.starts_with("*.")))
@@ -3311,6 +3553,112 @@ listen = "127.0.0.1:8080"
         assert!(Config::from_toml(&t).unwrap_err().0.contains("host:port"));
         let t = base().replace("burst = 10", "burst = 0");
         assert!(Config::from_toml(&t).unwrap_err().0.contains("burst"));
+    }
+
+    #[test]
+    fn balance_settings_are_checked() {
+        let up = |extra: &str| {
+            base().replace(
+                "targets = [\"127.0.0.1:3000\"]",
+                &format!("targets = [\"127.0.0.1:3000\", \"127.0.0.1:3001\"]\n{extra}"),
+            )
+        };
+        let cfg = Config::from_toml(&up(
+            "balance = \"hash\"\nhash_on = \"cookie:sid\"\nweights = [3, 1]",
+        ))
+        .unwrap();
+        assert_eq!(cfg.upstreams[0].balance, Balance::Hash);
+        assert_eq!(cfg.upstreams[0].weights, vec![3, 1]);
+        let again = Config::from_toml(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(cfg, again);
+        assert!(Config::from_toml(&up("balance = \"least_connections\"")).is_ok());
+        let cb = Config::from_toml(&up("circuit_breaker = { failures = 3 }")).unwrap();
+        let cb = cb.upstreams[0].circuit_breaker.clone().unwrap();
+        assert_eq!(
+            (cb.failures, cb.open_secs, cb.max_open_percent),
+            (3, 30, 50)
+        );
+        assert_eq!(cb.failure_statuses, vec![502, 503, 504]);
+        for (extra, says) in [
+            ("weights = [1]", "one per target"),
+            ("weights = [0, 1]", "1 to 1000"),
+            ("weights = [1, 1001]", "1 to 1000"),
+            ("hash_on = \"path\"", "only for balance"),
+            ("balance = \"hash\"\nhash_on = \"ip\"", "hash_on 'ip'"),
+            ("balance = \"random\"", "balance"),
+            ("circuit_breaker = { failures = 0 }", "failures must be"),
+            ("circuit_breaker = { open_secs = 0 }", "open_secs must be"),
+            (
+                "circuit_breaker = { failure_statuses = [99] }",
+                "failure_statuses",
+            ),
+            (
+                "circuit_breaker = { max_open_percent = 0 }",
+                "max_open_percent",
+            ),
+            ("circuit_breaker = { trips = 1 }", "unknown field"),
+        ] {
+            let e = Config::from_toml(&up(extra)).unwrap_err().0;
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+    }
+
+    #[test]
+    fn canary_and_mirror_are_checked() {
+        let with = |route_extra: &str| {
+            format!(
+                "{}\n[[upstream]]\nname = \"v2\"\ntargets = [\"127.0.0.1:3001\"]\n",
+                base()
+            )
+            .replacen(
+                "upstream = \"users\"\n",
+                &format!("upstream = \"users\"\n{route_extra}\n"),
+                1,
+            )
+        };
+        let ok = with(
+            "canary = { upstream = \"v2\", percent = 10, header = \"x-canary\", sticky_on = \"cookie:sid\" }",
+        );
+        let cfg = Config::from_toml(&ok).unwrap();
+        assert!(cfg.routes.iter().any(|r| r.canary.is_some()), "{ok}");
+        assert_eq!(Config::from_toml(&cfg.to_toml().unwrap()).unwrap(), cfg);
+        let m = Config::from_toml(&with("mirror = { upstream = \"v2\" }")).unwrap();
+        assert_eq!(
+            m.routes
+                .iter()
+                .find_map(|r| r.mirror.as_ref())
+                .unwrap()
+                .percent,
+            100
+        );
+        for (extra, says) in [
+            (
+                "canary = { upstream = \"nope\", percent = 1 }",
+                "unknown upstream 'nope'",
+            ),
+            (
+                "canary = { upstream = \"users\", percent = 1 }",
+                "own upstream",
+            ),
+            ("canary = { upstream = \"v2\", percent = 101 }", "0 to 100"),
+            (
+                "canary = { upstream = \"v2\", percent = 1, header = \"a b\" }",
+                "not a header name",
+            ),
+            (
+                "canary = { upstream = \"v2\", percent = 1, sticky_on = \"ip\" }",
+                "sticky_on 'ip'",
+            ),
+            (
+                "mirror = { upstream = \"nope\" }",
+                "unknown upstream 'nope'",
+            ),
+            ("mirror = { upstream = \"users\" }", "real traffic"),
+            ("mirror = { upstream = \"v2\", percent = 0 }", "1 to 100"),
+        ] {
+            let e = Config::from_toml(&with(extra)).unwrap_err().0;
+            assert!(e.contains(says), "{extra}: {e}");
+        }
     }
 
     #[test]
