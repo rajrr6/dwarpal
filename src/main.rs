@@ -297,6 +297,12 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
             shared: Arc::clone(&shared),
         },
     ));
+    server.add_service(background_service(
+        "attack reports",
+        dwarpal::attacks::AttackService {
+            shared: Arc::clone(&shared),
+        },
+    ));
     if shared.current().cfg.rate_limit_store.is_some() {
         server.add_service(background_service(
             "rate limit store",

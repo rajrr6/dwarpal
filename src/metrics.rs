@@ -39,6 +39,23 @@ fn header(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# TYPE {name} {kind}");
 }
 
+/// Adds how many requests looked like each kind of attack.
+fn render_attacks(out: &mut String, totals: &[(crate::attacks::Attack, u64)]) {
+    header(
+        out,
+        "dwarpal_attack_requests_total",
+        "counter",
+        "Requests that attack detection counted as part of an attack, by kind.",
+    );
+    for (attack, n) in totals {
+        let _ = writeln!(
+            out,
+            "dwarpal_attack_requests_total{{attack=\"{}\"}} {n}",
+            attack.as_str()
+        );
+    }
+}
+
 /// Adds whether each alert rule is firing. Nothing without rules.
 fn render_alerts(out: &mut String, rules: &[(String, bool)]) {
     if rules.is_empty() {
@@ -232,6 +249,9 @@ impl ServeHttp for MetricsApp {
                 let snap = self.shared.stats.snapshot();
                 let mut text = render(&rt, &snap, self.engine, self.in_flight.map(|f| f()));
                 render_alerts(&mut text, &self.shared.alerts.firing());
+                if rt.cfg.alerts.as_ref().is_some_and(|a| a.attacks.is_some()) {
+                    render_attacks(&mut text, &self.shared.attacks.totals());
+                }
                 (200, CONTENT_TYPE, text.into_bytes())
             } else {
                 (404, "text/plain", b"not found\n".to_vec())

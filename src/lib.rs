@@ -12,6 +12,7 @@
 pub mod access_log;
 pub mod admin;
 pub mod alerts;
+pub mod attacks;
 pub mod auth;
 pub mod certs;
 pub mod config;

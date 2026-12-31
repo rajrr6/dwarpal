@@ -127,3 +127,7 @@ rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route'
 # metric = "error_rate"                 # percent of requests answered 5xx
 # above = 5
 # window_secs = 300
+#
+# Attack detection, emailed through [alerts.email]. Also on the Security tab.
+# [alerts.attacks]
+# brute_force = 20                      # auth failures from one client per minute

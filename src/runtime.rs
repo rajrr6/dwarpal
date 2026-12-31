@@ -51,6 +51,8 @@ pub struct Runtime {
     /// Each route's client address lists, by route index; `None` for a
     /// route without lists.
     pub ip_rules: Vec<Option<crate::iplist::IpRules>>,
+    /// Clients that attack detection never reports.
+    pub attack_ignore: Vec<crate::iplist::Block>,
 }
 
 impl fmt::Debug for Runtime {
@@ -130,8 +132,21 @@ impl Runtime {
             .map(|r| crate::iplist::IpRules::new(&r.allow_ips, &r.deny_ips))
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
+        let attack_ignore = cfg
+            .alerts
+            .as_ref()
+            .and_then(|a| a.attacks.as_ref())
+            .map(|a| {
+                a.ignore_ips
+                    .iter()
+                    .map(|b| crate::iplist::Block::parse(b))
+                    .collect()
+            })
+            .unwrap_or(Ok(Vec::new()))
+            .map_err(std::io::Error::other)?;
         let rt = Runtime {
             ip_rules,
+            attack_ignore,
             llm,
             plugins,
             router: Router::new(&cfg.routes),
@@ -294,6 +309,8 @@ pub struct Shared {
     pub stats: Stats,
     /// Alert rules' state and recent alerts, for the dashboard.
     pub alerts: crate::alerts::Board,
+    /// Attacks seen in the traffic, for email and the dashboard.
+    pub attacks: crate::attacks::Detector,
     /// Where admin changes are saved. `None` keeps changes in memory only.
     pub config_path: Option<PathBuf>,
     /// One config change at a time, so no change is lost.
@@ -315,6 +332,7 @@ impl Shared {
             limiter: RateLimiter::new(MAX_BUCKETS),
             stats: Stats::new(),
             alerts: crate::alerts::Board::default(),
+            attacks: crate::attacks::Detector::default(),
             config_path,
             write_lock: tokio::sync::Mutex::new(()),
             file_hash: std::sync::Mutex::new(file_hash),
