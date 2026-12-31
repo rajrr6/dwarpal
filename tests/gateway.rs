@@ -3602,6 +3602,277 @@ email_every_secs = 10
     assert!(v.contains("\"enabled\":false"), "{v}");
 }
 
+/// Answers every request with `name` as the body; a path ending in `/slow`
+/// waits a second first. A backend named `down` answers 503.
+fn start_tagged_backend(name: &'static str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || serve_tagged(stream, name));
+        }
+    });
+    port
+}
+
+fn serve_tagged(mut s: TcpStream, name: &str) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head: Vec<u8> = buf.drain(..end).collect();
+        let line = String::from_utf8_lossy(&head);
+        let path = line.split_whitespace().nth(1).unwrap_or("");
+        if path.ends_with("/slow") {
+            thread::sleep(Duration::from_secs(1));
+        }
+        // A backend named "down" answers 503, as an overloaded one would.
+        let status = if name == "down" {
+            "503 Service Unavailable"
+        } else {
+            "200 OK"
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{name}",
+            name.len()
+        );
+        if s.write_all(resp.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn load_balancing_core() {
+    load_balancing("core");
+}
+
+#[test]
+fn load_balancing_pingora() {
+    load_balancing("pingora");
+}
+
+fn load_balancing(engine: &str) {
+    let (a, b) = (start_tagged_backend("a"), start_tagged_backend("b"));
+    let gw = start_gateway(engine, a, free_port());
+    let targets = format!(r#"["127.0.0.1:{a}","127.0.0.1:{b}"]"#);
+    let who = |path: &str, headers: &[(&str, &str)]| {
+        let r = request(gw.port, "GET", path, headers).unwrap();
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+        r.body
+    };
+
+    // Weighted round robin: three to a for each one to b.
+    add_route(
+        &gw,
+        "weighted",
+        &format!(
+            r#"{{"name":"weighted","targets":{targets},"weights":[3,1],"health_check_interval_secs":0}}"#
+        ),
+    );
+    let to_a = (0..40).filter(|_| who("/weighted/x", &[]) == "a").count();
+    assert_eq!(to_a, 30, "{engine}");
+
+    // Hash on a header: a user always reaches the same target, and users
+    // spread over both.
+    add_route(
+        &gw,
+        "sticky",
+        &format!(
+            r#"{{"name":"sticky","targets":{targets},"balance":"hash","hash_on":"header:x-user","health_check_interval_secs":0}}"#
+        ),
+    );
+    let mut seen = std::collections::HashSet::new();
+    for user in 0..20 {
+        let user = format!("user-{user}");
+        let first = who("/sticky/x", &[("x-user", &user)]);
+        for _ in 0..3 {
+            assert_eq!(
+                who("/sticky/x", &[("x-user", &user)]),
+                first,
+                "{engine} {user}"
+            );
+        }
+        seen.insert(first);
+    }
+    assert_eq!(seen.len(), 2, "{engine}: users all hashed to one target");
+
+    // Least connections: while one target holds a slow request, the next
+    // requests all go to the other.
+    add_route(
+        &gw,
+        "least",
+        &format!(
+            r#"{{"name":"least","targets":{targets},"balance":"least_connections","health_check_interval_secs":0}}"#
+        ),
+    );
+    let port = gw.port;
+    let slow = thread::spawn(move || request(port, "GET", "/least/slow", &[]).unwrap().body);
+    thread::sleep(Duration::from_millis(300));
+    let during: Vec<String> = (0..6).map(|_| who("/least/x", &[])).collect();
+    let busy = slow.join().unwrap();
+    assert!(
+        during.iter().all(|t| *t != busy),
+        "{engine}: a request went to the busy target {busy}: {during:?}"
+    );
+    // With nothing in flight, both take turns again.
+    let after: std::collections::HashSet<String> = (0..6).map(|_| who("/least/x", &[])).collect();
+    assert_eq!(after.len(), 2, "{engine}");
+}
+
+#[test]
+fn circuit_breaker_core() {
+    circuit_breaker("core");
+}
+
+#[test]
+fn circuit_breaker_pingora() {
+    circuit_breaker("pingora");
+}
+
+fn circuit_breaker(engine: &str) {
+    let (good, down) = (start_tagged_backend("good"), start_tagged_backend("down"));
+    let gw = start_gateway(engine, good, free_port());
+    add_route(
+        &gw,
+        "breaker",
+        &format!(
+            r#"{{"name":"breaker","targets":["127.0.0.1:{good}","127.0.0.1:{down}"],"health_check_interval_secs":0,"circuit_breaker":{{"failures":2,"open_secs":60}}}}"#
+        ),
+    );
+    // Round robin reaches the failing target twice, then the breaker takes
+    // it out and every request after lands on the good one.
+    let mut failed = 0;
+    for _ in 0..4 {
+        if request(gw.port, "GET", "/breaker/x", &[]).unwrap().status == 503 {
+            failed += 1;
+        }
+    }
+    assert_eq!(failed, 2, "{engine}");
+    for _ in 0..10 {
+        let r = request(gw.port, "GET", "/breaker/x", &[]).unwrap();
+        assert_eq!((r.status, r.body.as_str()), (200, "good"), "{engine}");
+    }
+    // The dashboard shows it.
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = request(gw.admin, "GET", "/api/health", &[("authorization", &auth)]).unwrap();
+    assert!(
+        h.body.contains(&format!(
+            r#""address":"127.0.0.1:{down}","circuit_open":true"#
+        )),
+        "{}",
+        h.body
+    );
+}
+
+/// Counts the requests it gets that carry `x-dwarpal-mirror: 1`, and
+/// answers each with "shadow".
+fn start_mirror_backend() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&seen);
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let count = Arc::clone(&count);
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                if head.contains("\r\nx-dwarpal-mirror: 1\r\n")
+                    && head.contains("connection: close")
+                {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nshadow");
+            });
+        }
+    });
+    (port, seen)
+}
+
+#[test]
+fn canary_and_mirror_core() {
+    canary_and_mirror("core");
+}
+
+#[test]
+fn canary_and_mirror_pingora() {
+    canary_and_mirror("pingora");
+}
+
+fn canary_and_mirror(engine: &str) {
+    let (stable, next) = (start_tagged_backend("stable"), start_tagged_backend("next"));
+    let (shadow, mirrored) = start_mirror_backend();
+    let gw = start_gateway(engine, stable, free_port());
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    for (name, port) in [("stable", stable), ("next", next), ("shadow", shadow)] {
+        let up = format!(
+            r#"{{"name":"{name}","targets":["127.0.0.1:{port}"],"health_check_interval_secs":0}}"#
+        );
+        let r =
+            request_with_body(gw.admin, "PUT", &format!("/api/upstreams/{name}"), &h, &up).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let route = r#"{"name":"rel","path_prefix":"/rel","upstream":"stable",
+        "canary":{"upstream":"next","percent":20,"header":"x-canary"},
+        "mirror":{"upstream":"shadow","percent":50}}"#;
+    let r = request_with_body(gw.admin, "PUT", "/api/routes/rel", &h, route).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let who = |headers: &[(&str, &str)]| request(gw.port, "GET", "/rel/x", headers).unwrap().body;
+    let to_next = (0..100).filter(|_| who(&[]) == "next").count();
+    assert_eq!(to_next, 20, "{engine}");
+    assert!(
+        (0..5).all(|_| who(&[("x-canary", "always")]) == "next"),
+        "{engine}"
+    );
+    assert!(
+        (0..5).all(|_| who(&[("x-canary", "never")]) == "stable"),
+        "{engine}"
+    );
+
+    // About half of the 110 requests were copied to the shadow (exactly 50
+    // of each 100 in turn), whose answers never reached the client.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirrored.load(Ordering::SeqCst) < 50 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(200));
+    let n = mirrored.load(Ordering::SeqCst);
+    assert!((50..=60).contains(&n), "{engine}: {n} mirrored");
+
+    // Sticky: each client stays on one side.
+    let route = r#"{"name":"rel","path_prefix":"/rel","upstream":"stable",
+        "canary":{"upstream":"next","percent":50,"sticky_on":"header:x-user"}}"#;
+    let r = request_with_body(gw.admin, "PUT", "/api/routes/rel", &h, route).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let mut sides = std::collections::HashSet::new();
+    for u in 0..20 {
+        let user = format!("u{u}");
+        let side = who(&[("x-user", &user)]);
+        assert!(
+            (0..3).all(|_| who(&[("x-user", &user)]) == side),
+            "{engine} {user}"
+        );
+        sides.insert(side);
+    }
+    assert_eq!(sides.len(), 2, "{engine}");
+}
+
 #[test]
 fn attackers_are_blocked_core() {
     attackers_are_blocked("core");

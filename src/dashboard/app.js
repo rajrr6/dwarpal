@@ -232,11 +232,12 @@ async function refresh() {
   });
   const targets = [];
   const ups = state.config ? projectUpstreams() : null;
-  for (const u of health) if (!ups || ups.has(u.upstream)) for (const t of u.targets) targets.push({ u: u.upstream, t: t.address, ok: t.healthy, checks: u.checks_enabled });
+  for (const u of health) if (!ups || ups.has(u.upstream)) for (const t of u.targets) targets.push({ u: u.upstream, t: t.address, ok: t.healthy, checks: u.checks_enabled, open: t.circuit_open });
   fill($("#t-health tbody"), targets, (tr, r) => {
     cell(tr, r.u);
     cell(tr, r.t);
-    cell(tr, r.checks ? (r.ok ? "healthy" : "down") : "not checked", r.checks ? (r.ok ? "ok" : "bad") : "muted");
+    if (r.open) cell(tr, "circuit open", "bad");
+    else cell(tr, r.checks ? (r.ok ? "healthy" : "down") : "not checked", r.checks ? (r.ok ? "ok" : "bad") : "muted");
   });
   fill($("#t-recent tbody"), stats.recent.filter((r) => !state.project || (r.route && inProject(r.route))).slice(0, 50), (tr, r) => {
     cell(tr, r.ts.slice(11, 23));
@@ -267,7 +268,7 @@ async function loadConfig() {
     cell(tr, r.host || "any");
     cell(tr, r.path_prefix + (r.strip_prefix ? " (stripped)" : ""));
     cell(tr, r.methods.length ? r.methods.join(", ") : "any");
-    cell(tr, r.upstream);
+    cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : ""));
     cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : ""));
     cell(tr, limitText(r.rate_limit));
     const td = cell(tr, "");
@@ -292,11 +293,25 @@ async function loadConfig() {
     o.textContent = u.name;
     sel.appendChild(o);
   }
+  for (const k of ["canary_upstream", "mirror_upstream"]) {
+    const s = el($("#route-form"), k);
+    const keep = s.value;
+    s.replaceChildren();
+    for (const name of ["", ...c.upstreams.map((u) => u.name)]) {
+      const o = document.createElement("option");
+      o.value = name;
+      o.textContent = name || "none";
+      s.appendChild(o);
+    }
+    s.value = keep;
+  }
 
   const ups = projectUpstreams();
   fill($("#t-up-list tbody"), c.upstreams.filter((u) => !ups || ups.has(u.name)), (tr, u) => {
     cell(tr, u.name);
-    cell(tr, u.targets.join(", "));
+    const how = { least_connections: "least connections", hash: "sticky on " + (u.hash_on || "client_ip") }[u.balance] || "round robin";
+    const cb = u.circuit_breaker ? " · breaker after " + u.circuit_breaker.failures + " failures" : "";
+    cell(tr, u.targets.map((t, i) => u.weights && u.weights.length ? t + " ×" + u.weights[i] : t).join(", ") + " · " + how + cb);
     cell(tr, u.tls ? "on (" + u.sni + ")" : "off");
     cell(tr, u.health_check_interval_secs
       ? (u.health_check_path ? "HTTP " + u.health_check_path : "TCP") + " every " + u.health_check_interval_secs + "s"
@@ -341,6 +356,13 @@ function editRoute(r) {
   el(f, "jwt_issuers").value = (r.jwt_issuers || []).join(", ");
   el(f, "allow_ips").value = (r.allow_ips || []).join(", ");
   el(f, "deny_ips").value = (r.deny_ips || []).join(", ");
+  const cn = r.canary || {};
+  el(f, "canary_upstream").value = cn.upstream || "";
+  el(f, "canary_percent").value = cn.upstream ? cn.percent : "";
+  el(f, "canary_header").value = cn.header || "";
+  el(f, "canary_sticky_on").value = cn.sticky_on || "";
+  el(f, "mirror_upstream").value = r.mirror ? r.mirror.upstream : "";
+  el(f, "mirror_percent").value = r.mirror ? r.mirror.percent : "";
   // Settings the form has no field for are kept when the same route is
   // saved again.
   f._orig = r;
@@ -352,7 +374,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  for (const k of ["host", "rate_limit", "jwt_issuers", "allow_ips", "deny_ips", "project"]) delete orig[k];
+  for (const k of ["host", "rate_limit", "jwt_issuers", "allow_ips", "deny_ips", "project", "canary", "mirror"]) delete orig[k];
   const route = {
     ...orig,
     name,
@@ -370,6 +392,15 @@ $("#route-form").addEventListener("submit", async (e) => {
   }
   const l = limitFrom(f);
   if (l) route.rate_limit = l;
+  if (el(f, "canary_upstream").value) {
+    route.canary = { upstream: el(f, "canary_upstream").value, percent: Number(el(f, "canary_percent").value || 0) };
+    if (el(f, "canary_header").value.trim()) route.canary.header = el(f, "canary_header").value.trim();
+    if (el(f, "canary_sticky_on").value.trim()) route.canary.sticky_on = el(f, "canary_sticky_on").value.trim();
+  }
+  if (el(f, "mirror_upstream").value) {
+    route.mirror = { upstream: el(f, "mirror_upstream").value };
+    if (el(f, "mirror_percent").value !== "") route.mirror.percent = Number(el(f, "mirror_percent").value);
+  }
   try {
     await api("PUT", "routes/" + encodeURIComponent(route.name), route);
     toast("Saved route " + route.name + ". It is live now.");
@@ -387,6 +418,11 @@ function editUpstream(u) {
   el(f, "name").value = u.name;
   el(f, "targets").value = u.targets.join(", ");
   el(f, "interval").value = u.health_check_interval_secs;
+  el(f, "weights").value = (u.weights || []).join(", ");
+  el(f, "balance").value = u.balance || "round_robin";
+  el(f, "hash_on").value = u.hash_on || "";
+  el(f, "cb_failures").value = u.circuit_breaker ? u.circuit_breaker.failures : "";
+  el(f, "cb_open_secs").value = u.circuit_breaker ? u.circuit_breaker.open_secs : "";
   el(f, "sni").value = u.sni;
   el(f, "tls").checked = u.tls;
   for (const k of UP_NUMBERS) el(f, k).value = u[k];
@@ -405,7 +441,9 @@ $("#up-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  for (const k of ["health_check_path", "health_check_host", "sign_secret_file", "sign_body"]) delete orig[k];
+  for (const k of ["health_check_path", "health_check_host", "sign_secret_file", "sign_body", "weights", "balance", "hash_on"]) delete orig[k];
+  const origBreaker = orig.circuit_breaker;
+  delete orig.circuit_breaker;
   const up = {
     ...orig,
     name,
@@ -420,6 +458,15 @@ $("#up-form").addEventListener("submit", async (e) => {
     if (v) up[k] = v;
   }
   if (el(f, "sign_body").checked) up.sign_body = true;
+  const weights = list(el(f, "weights").value).map(Number);
+  if (weights.length) up.weights = weights;
+  if (el(f, "balance").value !== "round_robin") up.balance = el(f, "balance").value;
+  if (up.balance === "hash" && el(f, "hash_on").value.trim()) up.hash_on = el(f, "hash_on").value.trim();
+  if (el(f, "cb_failures").value !== "") {
+    // Settings the form has no field for, such as failure_statuses, stay.
+    up.circuit_breaker = { ...(origBreaker || {}), failures: Number(el(f, "cb_failures").value) };
+    if (el(f, "cb_open_secs").value !== "") up.circuit_breaker.open_secs = Number(el(f, "cb_open_secs").value);
+  }
   try {
     await api("PUT", "upstreams/" + encodeURIComponent(up.name), up);
     toast("Saved upstream " + up.name + ".");
