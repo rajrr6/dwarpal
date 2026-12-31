@@ -125,13 +125,13 @@ impl Runtime {
             };
             balancers.insert(u.name.clone(), lb);
         }
-        let llm = cfg
-            .llm
-            .as_ref()
-            .map(|l| match previous.and_then(|p| p.llm.as_ref()) {
-                Some(old) => old.rebuild(l),
-                None => Llm::new(l),
-            });
+        let llm = (cfg.llm.is_some() || cfg.mcp.is_some()).then(|| {
+            Llm::build(
+                cfg.llm.as_ref(),
+                cfg.mcp.as_ref(),
+                previous.and_then(|p| p.llm.as_ref()),
+            )
+        });
         let mut signers = HashMap::new();
         for u in &cfg.upstreams {
             if let Some(path) = &u.sign_secret_file {

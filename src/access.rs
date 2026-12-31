@@ -489,6 +489,9 @@ pub fn filter(id: &Identity, cfg: &Config, segments: &[&str], v: &mut Value) {
             if let Some(llm) = v.get_mut("llm").filter(|l| l.is_object()) {
                 retain(llm, "routes", |x| str_in(&x["route"], &routes));
             }
+            if let Some(mcp) = v.get_mut("mcp").filter(|m| m.is_object()) {
+                retain(mcp, "routes", |x| str_in(&x["route"], &routes));
+            }
         }
         ["health"] => retain_top(v, |x| str_in(&x["upstream"], &upstreams)),
         ["users"] => retain_top(v, |x| {

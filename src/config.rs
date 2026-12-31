@@ -29,6 +29,10 @@ pub struct Config {
     /// Token limits and provider routing for LLM APIs. Off when missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmConfig>,
+    /// Tool rules and limits for routes that front MCP servers. Off when
+    /// missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpConfig>,
     #[serde(default, rename = "upstream")]
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default, rename = "route")]
@@ -479,10 +483,6 @@ fn default_alert_window() -> u64 {
 
 fn default_min_requests() -> u64 {
     20
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
 }
 
 /// Most alert rules in one config.
@@ -1573,6 +1573,148 @@ pub struct LlmConfig {
     pub max_buffered_bytes: usize,
     #[serde(default, rename = "route", skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<LlmRouteConfig>,
+    /// What each model costs, for spend budgets and the cost shown in the
+    /// dashboard. The first entry whose `model` matches is used.
+    #[serde(default, rename = "price", skip_serializing_if = "Vec::is_empty")]
+    pub prices: Vec<LlmPriceConfig>,
+}
+
+/// The price of one model, or of every model a `*` pattern matches, in US
+/// dollars per million tokens.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmPriceConfig {
+    /// A model name, with `*` matching any text (`gpt-4o*`).
+    pub model: String,
+    /// Prompt tokens.
+    pub input: f64,
+    /// Completion tokens.
+    pub output: f64,
+    /// Prompt tokens the provider served from its own prompt cache. Default:
+    /// the `input` price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input: Option<f64>,
+}
+
+/// Spend limits in US dollars, per UTC calendar day and month. Spend is
+/// counted from the token counts the provider reports and `[[llm.price]]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmBudgetConfig {
+    /// Each key (each client IP on an open route), per day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_per_day: Option<f64>,
+    /// Each key (each client IP on an open route), per month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_per_month: Option<f64>,
+    /// Everyone on the route together, per day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_per_day: Option<f64>,
+    /// Everyone on the route together, per month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_per_month: Option<f64>,
+}
+
+impl LlmBudgetConfig {
+    pub fn limits(&self) -> [Option<f64>; 4] {
+        [
+            self.key_per_day,
+            self.key_per_month,
+            self.route_per_day,
+            self.route_per_month,
+        ]
+    }
+}
+
+/// Answers kept for repeated prompts: the same body on the same route gets
+/// the first answer again, without going to the provider or using budget.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmCacheConfig {
+    /// How long an answer is kept. Default 300.
+    #[serde(default = "default_cache_ttl")]
+    pub ttl_secs: u64,
+    /// Most answers kept for the route. Default 1000.
+    #[serde(default = "default_cache_entries")]
+    pub max_entries: usize,
+    /// Most bytes kept for the route. Default 64 MiB.
+    #[serde(default = "default_cache_bytes")]
+    pub max_bytes: usize,
+    /// Share answers between keys. Off: each key (or client IP) only gets
+    /// answers to its own prompts back.
+    #[serde(default)]
+    pub shared: bool,
+}
+
+fn default_cache_ttl() -> u64 {
+    300
+}
+
+fn default_cache_entries() -> usize {
+    1000
+}
+
+fn default_cache_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+/// Checks on what a prompt says, run before anything is redacted or sent.
+/// They read the text the user sends: messages other than the `system` and
+/// `developer` ones, or `prompt` / `input`, or the whole body when it isn't
+/// a chat request.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmGuardConfig {
+    /// Refuse a prompt that matches any of these regular expressions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+    /// When set, refuse a prompt that matches none of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// Refuse a prompt holding personal data of these kinds, instead of
+    /// redacting it: any of `email`, `card`, `phone`, `ipv4`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block: Vec<String>,
+    /// Refuse common prompt-injection phrases ("ignore previous
+    /// instructions", "reveal your system prompt", ...).
+    #[serde(default)]
+    pub injection: bool,
+}
+
+/// Tool rules for routes that front MCP (Model Context Protocol) servers.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    #[serde(default, rename = "route", skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<McpRouteConfig>,
+}
+
+/// What callers may do on one MCP route. JSON-RPC requests posted to it are
+/// read whole (up to `llm.max_body_bytes`, 1 MiB by default) and each
+/// `tools/call` is checked before it goes on.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpRouteConfig {
+    /// The `[[route]]` this applies to.
+    pub route: String,
+    /// Tools anyone may call, with `*` matching any text. Empty: every tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_tools: Vec<String>,
+    /// Tools nobody may call. Wins over `allow_tools` and `keys`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_tools: Vec<String>,
+    /// Per key: the only tools it may call (within `allow_tools`). Keys not
+    /// listed follow `allow_tools` alone.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub keys: std::collections::BTreeMap<String, Vec<String>>,
+    /// Tool calls each key (each client IP on an open route) may make per
+    /// minute. 0: no limit.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub calls_per_minute: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn default_llm_body() -> usize {
@@ -1590,7 +1732,9 @@ pub struct LlmRouteConfig {
     /// The `[[route]]` this applies to.
     pub route: String,
     /// Tokens each key may use per minute (each client IP on an open
-    /// route), counting prompt and completion.
+    /// route), counting prompt and completion. 0 or left out: no token
+    /// limit (a `budget` may still limit spend).
+    #[serde(default)]
     pub tokens_per_minute: u64,
     /// Refuse a request that asks for more output tokens than this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1607,6 +1751,16 @@ pub struct LlmRouteConfig {
     /// Regular expressions of the route's own to redact, as `[redacted]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redact_patterns: Vec<String>,
+    /// Spend limits in US dollars. Needs a `[[llm.price]]` for every model
+    /// the route serves; a request for a model with no price is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<LlmBudgetConfig>,
+    /// Answer repeated prompts from a cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<LlmCacheConfig>,
+    /// Refuse prompts by what they say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<LlmGuardConfig>,
 }
 
 /// One LLM provider: which models go to it and how to sign in.
@@ -2760,6 +2914,9 @@ impl Config {
         if let Some(l) = &self.llm {
             self.validate_llm(l, &route_names)?;
         }
+        if let Some(m) = &self.mcp {
+            self.validate_mcp(m, &route_names)?;
+        }
         if let Some(p) = &self.portal {
             self.validate_portal(p, &route_names, &key_names, &hashes)?;
         }
@@ -2875,11 +3032,33 @@ impl Config {
             if !seen.insert(r.route.as_str()) {
                 return err(format!("llm route '{}' is set twice", r.route));
             }
-            if r.tokens_per_minute == 0 {
+            if let Some(b) = &r.budget {
+                if b.limits().iter().all(Option::is_none) {
+                    return err(format!("llm route '{}' budget sets no limit", r.route));
+                }
+                if b.limits()
+                    .iter()
+                    .flatten()
+                    .any(|v| !v.is_finite() || *v <= 0.0)
+                {
+                    return err(format!(
+                        "llm route '{}' budget limits must be more than 0",
+                        r.route
+                    ));
+                }
+            }
+            if let Some(c) = &r.cache
+                && (c.ttl_secs == 0 || c.max_entries == 0 || c.max_bytes == 0)
+            {
                 return err(format!(
-                    "llm route '{}' tokens_per_minute must be at least 1",
+                    "llm route '{}' cache ttl_secs, max_entries and max_bytes must be at least 1",
                     r.route
                 ));
+            }
+            if let Some(g) = &r.guard
+                && let Err(e) = crate::llm::Guard::new(g)
+            {
+                return err(format!("llm route '{}' guard: {e}", r.route));
             }
             if r.max_tokens_per_request == Some(0) {
                 return err(format!(
@@ -2922,6 +3101,51 @@ impl Config {
                         "llm route '{}' provider '{}' key_header is not a header name",
                         r.route, p.upstream
                     ));
+                }
+            }
+        }
+        for p in &l.prices {
+            if p.model.is_empty() {
+                return err("llm price has an empty model name");
+            }
+            let prices = [Some(p.input), Some(p.output), p.cached_input];
+            if prices.iter().flatten().any(|v| !v.is_finite() || *v < 0.0) {
+                return err(format!(
+                    "llm price for '{}' must be 0 or more dollars per million tokens",
+                    p.model
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_mcp(&self, m: &McpConfig, route_names: &HashSet<&str>) -> Result<(), ConfigError> {
+        let mut seen = HashSet::new();
+        for r in &m.routes {
+            if !route_names.contains(r.route.as_str()) {
+                return err(format!("mcp route '{}' is not a [[route]]", r.route));
+            }
+            if !seen.insert(r.route.as_str()) {
+                return err(format!("mcp route '{}' is set twice", r.route));
+            }
+            if self
+                .llm
+                .as_ref()
+                .is_some_and(|l| l.routes.iter().any(|x| x.route == r.route))
+            {
+                return err(format!(
+                    "route '{}' can't be both an llm and an mcp route",
+                    r.route
+                ));
+            }
+            let names = r
+                .allow_tools
+                .iter()
+                .chain(&r.deny_tools)
+                .chain(r.keys.values().flatten());
+            for t in names {
+                if t.is_empty() {
+                    return err(format!("mcp route '{}' has an empty tool name", r.route));
                 }
             }
         }

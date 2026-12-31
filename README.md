@@ -176,7 +176,7 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Upstreams | list, add, edit and delete upstreams (in-use upstreams are protected), with timeouts, retries, HTTP health checks and request signing |
 | API keys | create keys (shown once, stored as a hash), scope them to routes, delete them |
 | Portal | invite API users (the link is shown once), list open invites, revoke them |
-| LLM | each LLM route's token limits, providers (and whether each key variable is set) and redaction, plus tokens used per route and key |
+| AI | each LLM route's token limits, spend budget, prompt cache, prompt checks, providers (and whether each key variable is set) and redaction; model prices; spend today and this month against each budget; tokens, cost, cache hits and money saved per route and key; each MCP route's tool rules and calls per tool |
 | Plugins | each plugin's routes, hooks, fuel and timeout, with calls, failures and timeouts |
 | Observability | live charts of failed requests by cause (click a bar or a cause to list its requests), error rate, requests per second and latency (p50, p95, p99), for all routes or one, over the last 1, 5 or 15 minutes; failing endpoints grouped by path with ids folded, and a searchable list of failed requests with their request ids |
 | Alerts | email settings with a test button, add, edit and delete alert rules, each rule's value and state now, and the last 100 alerts with how their email went |
@@ -285,7 +285,9 @@ Security notes:
 | `GET /api/config` | current config (without key hashes or other secrets) |
 | `GET /api/stats` | counters and latency buckets per route, and the last 200 requests |
 | `GET /api/health` | health of every upstream target |
-| `GET /api/llm/usage` | tokens, requests and refusals per LLM route and consumer |
+| `GET /api/llm/usage` | tokens, requests, cost (`cost_usd`), cache hits and money they saved (`saved_usd`), guard refusals (`blocked`) and all refusals per LLM route and consumer |
+| `GET /api/llm/spend` | each budget's spend this UTC day and month next to its limits (per key, and `*` for the whole route), and the size of each route's prompt cache |
+| `GET /api/mcp/usage` | calls, rule refusals (`denied`) and limit refusals (`limited`) per MCP route and tool |
 | `GET /api/plugins` | each plugin with its calls and failures, and the total of plugin timeouts |
 | `PUT /api/projects/{name}` / `DELETE` | create or replace a project: `{"name", "description"?}` / remove one that has no routes left |
 | `GET /api/policies` | the global and project policies, as written and in effect (with where each setting comes from), and every template |
@@ -588,6 +590,92 @@ key_header = "x-api-key"          # default `authorization`, with `Bearer `
   its own key in place of the client's, and its own request signature
   when it has `sign_secret_file`.
 
+### Spend budgets, prompt cache and prompt checks
+
+```toml
+[[llm.price]]                     # US dollars per million tokens; first match wins
+model = "gpt-5*"
+input = 1.25
+output = 10.0
+cached_input = 0.125              # prompt tokens the provider served from its own cache
+
+[[llm.route]]
+route = "chat"
+budget = { key_per_day = 5, key_per_month = 50, route_per_month = 2000 }
+cache = { ttl_secs = 300, max_entries = 1000, max_bytes = 67108864, shared = false }
+guard = { deny = ["(?i)internal use only"], block = ["card"], injection = true }
+```
+
+- `tokens_per_minute` may be left out (no token limit) when a route limits
+  money instead.
+- **Budgets** are in US dollars per UTC calendar day and month, for each
+  key (`key_per_day`, `key_per_month`; each client IP on an open route) and
+  for the whole route (`route_per_day`, `route_per_month`). A request
+  reserves its estimate's cost at the model's `[[llm.price]]`, and the real
+  cost, from the token counts the provider reports, replaces it at the end.
+  A request that would go past a budget gets 429 `budget_exceeded` with
+  `Retry-After` set to when the day or month starts again. On a route with a
+  budget, a model with no price gets 400 `unpriced_model`, so nothing is
+  spent uncounted. Cached prompt tokens are charged at `cached_input`
+  (OpenAI's `cached_tokens`, the Messages API's `cache_read_input_tokens`);
+  cache writes at `input`. Spend lives in each gateway's memory: it survives
+  config reloads but not a restart, and gateways don't share it yet.
+- **The prompt cache** answers a request whose method, path and body (after
+  redaction) are the same as an earlier one's, with that earlier answer and
+  `x-dwarpal-cache: hit`, without going to the provider and without using
+  tokens or budget. Only whole, unencoded 200 JSON answers are kept; streams
+  (`"stream": true`) and errors never are. Answers are per key unless
+  `shared = true`. A request with `cache-control: no-cache` skips the
+  lookup; with `no-store` it is not kept either. The cache is in memory,
+  per gateway, bounded by `max_entries` and `max_bytes`, oldest out first.
+- **Prompt checks** (`guard`) run first, before redaction, on the text a
+  person sent: chat messages other than `system` and `developer` ones,
+  `prompt` and `input`, or the whole body when it isn't a chat request. A
+  prompt is refused with 400 `prompt_blocked` when it matches a `deny`
+  pattern, holds personal data of a `block` kind (`email`, `card`, `phone`,
+  `ipv4`; refused instead of redacted), looks like a prompt injection
+  (`injection = true`: "ignore previous instructions", "reveal your system
+  prompt", "developer mode" and similar), or, when `allow` is set, matches
+  none of its patterns. The refusal names the rule, never the text. These
+  checks stop plain mistakes and the commonest attacks; they are not proof
+  against a determined attacker.
+
+## MCP gateway
+
+`[mcp]` puts rules in front of MCP (Model Context Protocol) servers that use
+the Streamable HTTP transport. Every JSON-RPC message or batch posted to an
+MCP route is read whole (up to `llm.max_body_bytes`, 1 MiB by default; 64
+KiB on the Pingora engine) and each `tools/call` in it is checked before
+anything goes on. Auth, rate limits, IP rules and the rest of the route's
+settings apply as on any route.
+
+```toml
+[[route]]
+name = "tools"
+path_prefix = "/mcp"
+upstream = "mcp-server"
+auth = "api_key"
+
+[mcp]
+[[mcp.route]]
+route = "tools"
+allow_tools = ["search_*", "read_*"]   # empty: every tool
+deny_tools = ["*_delete", "run_shell"] # wins over everything else
+keys = { reporting = ["search_*"] }    # a key's own, narrower list
+calls_per_minute = 60                  # tool calls per key (per client IP on an open route)
+```
+
+- A refused call gets 403 with a JSON-RPC error (code -32003) for its id,
+  so an MCP client shows the agent a clear error. A batch with any refused
+  call is refused whole, with an error for each request in it.
+- Past `calls_per_minute` the answer is 429 `tool_call_limit` with
+  `Retry-After`.
+- `initialize`, `tools/list`, notifications, answers to the server's own
+  requests, and the `GET` event stream pass untouched. `tools/list` is not
+  filtered, so a client may still see a tool it can't call.
+- A body that isn't JSON-RPC gets 400. A route can't be both an LLM and an
+  MCP route.
+
 ## WebAssembly plugins
 
 `[[plugin]]` loads a `.wasm` module that can look at each request and
@@ -667,8 +755,11 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |
 | | `server_certificate` | `true` to use `[server.tls]`'s certificate (files or ACME) instead |
 | `[llm]` | `max_body_bytes` | LLM limits (optional): the largest request body read on an LLM route (default 1 MiB) |
-| `[[llm.route]]` | `route`, `tokens_per_minute`, `max_tokens_per_request` | token budget per key (or client IP) on one route, and the most output tokens one request may ask for |
+| `[[llm.route]]` | `route`, `tokens_per_minute`, `max_tokens_per_request` | token budget per key (or client IP) on one route (left out: none), and the most output tokens one request may ask for |
 | `[[llm.route.provider]]` | `upstream`, `models`, `key_env`, `key_header`, `key_prefix` | send matching models to this upstream, signed in with the key from this environment variable |
+| `[[llm.route]]` | `budget`, `cache`, `guard` | spend limits in dollars per day and month, the prompt cache, and prompt checks (see [Spend budgets, prompt cache and prompt checks](#spend-budgets-prompt-cache-and-prompt-checks)) |
+| `[[llm.price]]` | `model`, `input`, `output`, `cached_input` | what a model costs, in US dollars per million tokens |
+| `[[mcp.route]]` | `route`, `allow_tools`, `deny_tools`, `keys`, `calls_per_minute` | tool rules and call limits for a route in front of an MCP server |
 | `[[plugin]]` | `name`, `file`, `routes` | a WebAssembly plugin, run on these routes (default: all) |
 | | `fail_open`, `fuel`, `max_memory_mb`, `timeout_ms` | what to do when it fails (default: answer 500), and its work, memory and time limits per call (default 10,000,000, 16 MiB and 1000 ms). Calls run on a thread pool of their own, so a slow plugin holds only its own request |
 | `[portal]` | `listen` | developer portal (optional); `listen` must be loopback unless `[portal.tls]` is set |

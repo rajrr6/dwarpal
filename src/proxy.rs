@@ -459,6 +459,25 @@ impl Gateway {
                 self.respond_json(session, ctx, status, error, &message, &extra)
                     .await
             }
+            crate::llm::Decision::Respond {
+                status,
+                headers,
+                body,
+                outcome,
+            } => {
+                ctx.outcome = outcome;
+                let mut h = ResponseHeader::build(status, Some(headers.len() + 2))?;
+                for (k, v) in headers {
+                    h.insert_header(k, v)?;
+                }
+                h.insert_header("content-length", body.len().to_string())?;
+                h.insert_header("x-request-id", ctx.request_id.as_str())?;
+                session.write_response_header(Box::new(h), false).await?;
+                session
+                    .write_response_body(Some(Bytes::from(body)), true)
+                    .await?;
+                Ok(true)
+            }
             crate::llm::Decision::Allow {
                 upstream,
                 set_headers,
@@ -942,7 +961,7 @@ impl ProxyHttp for Gateway {
             }
         }
         if let Some(llm) = &rt.llm
-            && llm.applies_to(&route.name)
+            && llm.applies(&route.name, session.req_header().method.as_str().as_bytes())
         {
             return self.llm_check(session, ctx, llm).await;
         }

@@ -25,6 +25,7 @@ pub mod idempotency;
 pub mod iplist;
 pub mod jwt;
 pub mod llm;
+pub mod mcp;
 pub mod metrics;
 pub mod otel;
 pub mod plugins;
