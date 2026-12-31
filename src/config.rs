@@ -852,8 +852,21 @@ fn default_consumer_header() -> String {
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     pub name: String,
-    /// `host:port` targets, load balanced round robin.
+    /// `host:port` targets.
     pub targets: Vec<String>,
+    /// How a target is picked for each request: `round_robin` (the
+    /// default), `least_connections` or `hash`.
+    #[serde(default, skip_serializing_if = "Balance::is_default")]
+    pub balance: Balance,
+    /// For `balance = "hash"`, what requests are keyed on: `client_ip` (the
+    /// default), `path`, `consumer`, `header:<name>` or `cookie:<name>`. A
+    /// request without the header or cookie is sent round robin.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash_on: String,
+    /// Each target's share of the traffic, in the order of `targets`, 1 to
+    /// 1000. Empty: all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<u16>,
     /// Connect to the targets over TLS.
     #[serde(default)]
     pub tls: bool,
@@ -942,6 +955,28 @@ fn default_check_timeout() -> u64 {
 fn default_check_count() -> u8 {
     1
 }
+
+/// How an upstream picks a target for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Balance {
+    /// In turn, by weight.
+    #[default]
+    RoundRobin,
+    /// The target with the fewest requests in flight for its weight.
+    LeastConnections,
+    /// The same key to the same target, on a consistent hash ring.
+    Hash,
+}
+
+impl Balance {
+    fn is_default(&self) -> bool {
+        *self == Balance::RoundRobin
+    }
+}
+
+/// Largest weight a target may have.
+pub const MAX_WEIGHT: u16 = 1000;
 
 /// Most checks in a row an upstream may ask for before a change.
 const MAX_CHECK_COUNT: u8 = 10;
@@ -1697,6 +1732,29 @@ impl Config {
                         u.name
                     ));
                 }
+            }
+            if !u.weights.is_empty() && u.weights.len() != u.targets.len() {
+                return err(format!(
+                    "upstream '{}' has {} weights for {} targets; give one per target or none",
+                    u.name,
+                    u.weights.len(),
+                    u.targets.len()
+                ));
+            }
+            if u.weights.iter().any(|w| !(1..=MAX_WEIGHT).contains(w)) {
+                return err(format!(
+                    "upstream '{}' weights must be 1 to {MAX_WEIGHT}",
+                    u.name
+                ));
+            }
+            if !u.hash_on.is_empty() && u.balance != Balance::Hash {
+                return err(format!(
+                    "upstream '{}' hash_on is only for balance = \"hash\"",
+                    u.name
+                ));
+            }
+            if let Err(e) = crate::balance::HashOn::parse(&u.hash_on) {
+                return err(format!("upstream '{}' {e}", u.name));
             }
             if u.tls && u.sni.is_empty() {
                 return err(format!("upstream '{}' uses tls, so it needs sni", u.name));
@@ -2973,6 +3031,36 @@ listen = "127.0.0.1:8080"
         assert!(Config::from_toml(&t).unwrap_err().0.contains("host:port"));
         let t = base().replace("burst = 10", "burst = 0");
         assert!(Config::from_toml(&t).unwrap_err().0.contains("burst"));
+    }
+
+    #[test]
+    fn balance_settings_are_checked() {
+        let up = |extra: &str| {
+            base().replace(
+                "targets = [\"127.0.0.1:3000\"]",
+                &format!("targets = [\"127.0.0.1:3000\", \"127.0.0.1:3001\"]\n{extra}"),
+            )
+        };
+        let cfg = Config::from_toml(&up(
+            "balance = \"hash\"\nhash_on = \"cookie:sid\"\nweights = [3, 1]",
+        ))
+        .unwrap();
+        assert_eq!(cfg.upstreams[0].balance, Balance::Hash);
+        assert_eq!(cfg.upstreams[0].weights, vec![3, 1]);
+        let again = Config::from_toml(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(cfg, again);
+        assert!(Config::from_toml(&up("balance = \"least_connections\"")).is_ok());
+        for (extra, says) in [
+            ("weights = [1]", "one per target"),
+            ("weights = [0, 1]", "1 to 1000"),
+            ("weights = [1, 1001]", "1 to 1000"),
+            ("hash_on = \"path\"", "only for balance"),
+            ("balance = \"hash\"\nhash_on = \"ip\"", "hash_on 'ip'"),
+            ("balance = \"random\"", "balance"),
+        ] {
+            let e = Config::from_toml(&up(extra)).unwrap_err().0;
+            assert!(e.contains(says), "{extra}: {e}");
+        }
     }
 
     #[test]

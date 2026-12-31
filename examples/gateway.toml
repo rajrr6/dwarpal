@@ -61,6 +61,8 @@ listen = "0.0.0.0:8080"
 name = "users"
 targets = ["127.0.0.1:3001", "127.0.0.1:3002"]   # round robin
 health_check_interval_secs = 5                     # TCP check; 0 turns it off
+# weights = [3, 1]                 # three requests to the first for each to the second
+# balance = "least_connections"    # or "hash", with hash_on = "cookie:session"
 
 [[upstream]]
 name = "payments"

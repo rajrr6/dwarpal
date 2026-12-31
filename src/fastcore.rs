@@ -19,6 +19,7 @@
 //! over HTTP/1.1.
 
 use crate::access_log::{self, AccessLog};
+use crate::balance::{HashOn, InFlight};
 use crate::config::{AuthMode, UpstreamConfig};
 use crate::otel;
 use crate::ratelimit::Decision;
@@ -1616,11 +1617,30 @@ async fn prepare<'r>(
     // An LLM route's answer is read for its token counts, so it must come
     // back unencoded.
     let llm = rt.llm.as_ref().is_some_and(|l| l.applies_to(&route.name));
-    let picked = rt
-        .balancers
-        .get(&route.upstream)
-        .and_then(|lb| lb.select(b"", 256))
-        .and_then(|backend| backend.addr.as_inet().copied());
+    let picked = rt.balancers.get(&route.upstream).and_then(|lb| {
+        let key = match lb.hash_on() {
+            None => Vec::new(),
+            Some(HashOn::ClientIp) => client_addr()
+                .map(|a| a.to_string().into_bytes())
+                .unwrap_or_default(),
+            Some(HashOn::Path) => log.path.as_bytes().to_vec(),
+            Some(HashOn::Consumer) => log.consumer.as_deref().unwrap_or("").as_bytes().to_vec(),
+            Some(HashOn::Header(n)) => head
+                .hdrs
+                .iter()
+                .find(|h| eq_ic(slice(b, h.name), n))
+                .map(|h| slice(b, h.value).to_vec())
+                .unwrap_or_default(),
+            Some(HashOn::Cookie(n)) => head
+                .hdrs
+                .iter()
+                .filter(|h| eq_ic(slice(b, h.name), "cookie"))
+                .find_map(|h| crate::balance::cookie(slice(b, h.value), n))
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default(),
+        };
+        lb.pick(&key)
+    });
     let target_addr = match picked {
         Some(a) => a,
         // An LLM route may send the request to another provider's upstream:
@@ -2054,7 +2074,8 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
 /// whole are retried. When a target can't be connected to, or an idempotent
 /// request fails before any answer, another target of the same upstream is
 /// tried, up to the upstream's `retries`. Returns the connection, the
-/// response head, which is in `ubuf`, and the target that answered.
+/// response head, which is in `ubuf`, the target that answered, and its
+/// count of requests in flight, for `least_connections` upstreams.
 #[allow(clippy::too_many_arguments)]
 async fn exchange<R: AsyncRead + Unpin>(
     worker: &Worker,
@@ -2068,12 +2089,16 @@ async fn exchange<R: AsyncRead + Unpin>(
     src: &mut R,
     buf: &mut BytesMut,
     ubuf: &mut BytesMut,
-) -> io::Result<(Up, RespHead, SocketAddr)> {
+) -> io::Result<(Up, RespHead, SocketAddr, Option<InFlight>)> {
     let (connect_in, read_in) = up_times(up);
     let mut retries = up.map_or(0, |u| u.retries);
     let mut tried: Vec<SocketAddr> = Vec::new();
     let mut stale = 0;
+    let balancer = up.and_then(|u| rt.balancers.get(&u.name));
     loop {
+        // Counted from the first byte sent until the caller drops it, once
+        // the answer is through.
+        let in_flight = balancer.and_then(|b| b.start(target));
         let (mut conn, pooled) = match worker.take(target, sni) {
             Some(s) => (s, true),
             None => match connect(target, sni, connect_in).await {
@@ -2095,7 +2120,7 @@ async fn exchange<R: AsyncRead + Unpin>(
         }
         .await;
         match sent {
-            Ok(r) => return Ok((conn, r, target)),
+            Ok(r) => return Ok((conn, r, target, in_flight)),
             Err(_) if pooled && stale < 2 && body == Framing::None && ubuf.is_empty() => {
                 stale += 1;
             }
@@ -2128,15 +2153,7 @@ fn next_target(
     }
     let up = up?;
     tried.push(failed);
-    let next = rt
-        .balancers
-        .get(&up.name)?
-        .select_with(b"", 256, |b, healthy| {
-            healthy && b.addr.as_inet().is_some_and(|a| !tried.contains(a))
-        })?
-        .addr
-        .as_inet()
-        .copied()?;
+    let next = rt.balancers.get(&up.name)?.pick_except(b"", tried)?;
     *retries -= 1;
     Some(next)
 }
@@ -2290,9 +2307,7 @@ const NO_TARGET: SocketAddr =
 
 /// Whether an upstream has a healthy target now.
 pub(crate) fn upstream_available(rt: &Runtime, name: &str) -> bool {
-    rt.balancers
-        .get(name)
-        .is_some_and(|lb| lb.select_with(b"", 256, |_, healthy| healthy).is_some())
+    rt.balancers.get(name).is_some_and(|lb| lb.any_healthy())
 }
 
 /// Reads a request body whole. `None` when it is larger than `max`.
@@ -2500,12 +2515,7 @@ async fn llm_gate<'r, R: AsyncRead + Unpin>(
         let Some(u) = rt.cfg.upstream(name) else {
             return Err(Answer::bad_upstream());
         };
-        let Some(addr) = rt
-            .balancers
-            .get(name)
-            .and_then(|lb| lb.select(b"", 256))
-            .and_then(|b| b.addr.as_inet().copied())
-        else {
+        let Some(addr) = rt.balancers.get(name).and_then(|lb| lb.pick(b"")) else {
             return Err(Answer::Error {
                 status: 503,
                 error: "no_healthy_upstream",
@@ -2614,7 +2624,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         f => f,
     };
 
-    let (mut upstream, resp, target_addr) = match exchange(
+    let (mut upstream, resp, target_addr, _in_flight) = match exchange(
         worker,
         rt,
         up,
@@ -3421,7 +3431,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
     {
         return answer_mux(&mut respond, log, &a).await;
     }
-    let (mut upstream, resp, target) = match exchange(
+    let (mut upstream, resp, target, _in_flight) = match exchange(
         worker,
         rt,
         f.up,

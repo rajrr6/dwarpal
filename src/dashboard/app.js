@@ -271,7 +271,8 @@ async function loadConfig() {
   const ups = projectUpstreams();
   fill($("#t-up-list tbody"), c.upstreams.filter((u) => !ups || ups.has(u.name)), (tr, u) => {
     cell(tr, u.name);
-    cell(tr, u.targets.join(", "));
+    const how = { least_connections: "least connections", hash: "sticky on " + (u.hash_on || "client_ip") }[u.balance] || "round robin";
+    cell(tr, u.targets.map((t, i) => u.weights && u.weights.length ? t + " ×" + u.weights[i] : t).join(", ") + " · " + how);
     cell(tr, u.tls ? "on (" + u.sni + ")" : "off");
     cell(tr, u.health_check_interval_secs
       ? (u.health_check_path ? "HTTP " + u.health_check_path : "TCP") + " every " + u.health_check_interval_secs + "s"
@@ -362,6 +363,9 @@ function editUpstream(u) {
   el(f, "name").value = u.name;
   el(f, "targets").value = u.targets.join(", ");
   el(f, "interval").value = u.health_check_interval_secs;
+  el(f, "weights").value = (u.weights || []).join(", ");
+  el(f, "balance").value = u.balance || "round_robin";
+  el(f, "hash_on").value = u.hash_on || "";
   el(f, "sni").value = u.sni;
   el(f, "tls").checked = u.tls;
   for (const k of UP_NUMBERS) el(f, k).value = u[k];
@@ -380,7 +384,7 @@ $("#up-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  for (const k of ["health_check_path", "health_check_host", "sign_secret_file", "sign_body"]) delete orig[k];
+  for (const k of ["health_check_path", "health_check_host", "sign_secret_file", "sign_body", "weights", "balance", "hash_on"]) delete orig[k];
   const up = {
     ...orig,
     name,
@@ -395,6 +399,10 @@ $("#up-form").addEventListener("submit", async (e) => {
     if (v) up[k] = v;
   }
   if (el(f, "sign_body").checked) up.sign_body = true;
+  const weights = list(el(f, "weights").value).map(Number);
+  if (weights.length) up.weights = weights;
+  if (el(f, "balance").value !== "round_robin") up.balance = el(f, "balance").value;
+  if (up.balance === "hash" && el(f, "hash_on").value.trim()) up.hash_on = el(f, "hash_on").value.trim();
   try {
     await api("PUT", "upstreams/" + encodeURIComponent(up.name), up);
     toast("Saved upstream " + up.name + ".");

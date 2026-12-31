@@ -3592,3 +3592,121 @@ email_every_secs = 10
     let v = request(gw.admin, "GET", "/api/attacks", &h).unwrap().body;
     assert!(v.contains("\"enabled\":false"), "{v}");
 }
+
+/// Answers every request with `name` as the body; a path ending in `/slow`
+/// waits a second first.
+fn start_tagged_backend(name: &'static str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || serve_tagged(stream, name));
+        }
+    });
+    port
+}
+
+fn serve_tagged(mut s: TcpStream, name: &str) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head: Vec<u8> = buf.drain(..end).collect();
+        let line = String::from_utf8_lossy(&head);
+        let path = line.split_whitespace().nth(1).unwrap_or("");
+        if path.ends_with("/slow") {
+            thread::sleep(Duration::from_secs(1));
+        }
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{name}",
+            name.len()
+        );
+        if s.write_all(resp.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn load_balancing_core() {
+    load_balancing("core");
+}
+
+#[test]
+fn load_balancing_pingora() {
+    load_balancing("pingora");
+}
+
+fn load_balancing(engine: &str) {
+    let (a, b) = (start_tagged_backend("a"), start_tagged_backend("b"));
+    let gw = start_gateway(engine, a, free_port());
+    let targets = format!(r#"["127.0.0.1:{a}","127.0.0.1:{b}"]"#);
+    let who = |path: &str, headers: &[(&str, &str)]| {
+        let r = request(gw.port, "GET", path, headers).unwrap();
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+        r.body
+    };
+
+    // Weighted round robin: three to a for each one to b.
+    add_route(
+        &gw,
+        "weighted",
+        &format!(
+            r#"{{"name":"weighted","targets":{targets},"weights":[3,1],"health_check_interval_secs":0}}"#
+        ),
+    );
+    let to_a = (0..40).filter(|_| who("/weighted/x", &[]) == "a").count();
+    assert_eq!(to_a, 30, "{engine}");
+
+    // Hash on a header: a user always reaches the same target, and users
+    // spread over both.
+    add_route(
+        &gw,
+        "sticky",
+        &format!(
+            r#"{{"name":"sticky","targets":{targets},"balance":"hash","hash_on":"header:x-user","health_check_interval_secs":0}}"#
+        ),
+    );
+    let mut seen = std::collections::HashSet::new();
+    for user in 0..20 {
+        let user = format!("user-{user}");
+        let first = who("/sticky/x", &[("x-user", &user)]);
+        for _ in 0..3 {
+            assert_eq!(
+                who("/sticky/x", &[("x-user", &user)]),
+                first,
+                "{engine} {user}"
+            );
+        }
+        seen.insert(first);
+    }
+    assert_eq!(seen.len(), 2, "{engine}: users all hashed to one target");
+
+    // Least connections: while one target holds a slow request, the next
+    // requests all go to the other.
+    add_route(
+        &gw,
+        "least",
+        &format!(
+            r#"{{"name":"least","targets":{targets},"balance":"least_connections","health_check_interval_secs":0}}"#
+        ),
+    );
+    let port = gw.port;
+    let slow = thread::spawn(move || request(port, "GET", "/least/slow", &[]).unwrap().body);
+    thread::sleep(Duration::from_millis(300));
+    let during: Vec<String> = (0..6).map(|_| who("/least/x", &[])).collect();
+    let busy = slow.join().unwrap();
+    assert!(
+        during.iter().all(|t| *t != busy),
+        "{engine}: a request went to the busy target {busy}: {during:?}"
+    );
+    // With nothing in flight, both take turns again.
+    let after: std::collections::HashSet<String> = (0..6).map(|_| who("/least/x", &[])).collect();
+    assert_eq!(after.len(), 2, "{engine}");
+}

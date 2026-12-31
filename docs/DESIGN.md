@@ -219,6 +219,28 @@ out and pass `health_check_successes` in a row to come back. A target out
 of service gets no requests and no retries; when every target is out the
 route answers 503. Both engines share the same checker.
 
+### Picking a target
+
+Each upstream keeps one Pingora `LoadBalancer`, which owns the resolved
+targets, their weights and their health checks. `balance = "round_robin"`
+(the default) is that balancer's weighted round robin, unchanged.
+`least_connections` and `hash` pick from the same targets and health in
+`src/balance.rs`:
+
+- `least_connections` counts requests in flight per target, from the first
+  byte sent until the answer has been passed on, and picks the lowest
+  count for the target's weight. The scan starts one place further on for
+  each request, so ties spread out. Only these upstreams pay for the count.
+- `hash` places each target on a ring, 160 points for the heaviest target
+  and fewer in proportion for lighter ones, with FNV-1a, so every gateway
+  sends a key to the same target. A request goes to the first point at or
+  after its key's hash, or on round the ring past targets that are down.
+  Losing a target moves only the keys it had. A request with no key (the
+  header or cookie is missing) goes round robin.
+
+Retries pick another target the same way, skipping the ones this request
+tried; a retried hash request is not sticky.
+
 ### Upstream timeouts and retries
 
 Each upstream sets `connect_timeout_ms` (TCP and TLS together) and

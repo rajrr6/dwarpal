@@ -72,6 +72,11 @@ pub struct Ctx {
     /// upstream lets it try (set when the first target is picked).
     tried: Vec<SocketAddr>,
     retries_left: Option<u8>,
+    /// The client's address read past trusted proxies, for upstreams that
+    /// hash on it.
+    forwarded_ip: Option<IpAddr>,
+    /// This request in flight to its target, for `least_connections`.
+    in_flight: Option<crate::balance::InFlight>,
 }
 
 impl Ctx {
@@ -96,15 +101,8 @@ impl Ctx {
         let Some(lb) = self.upstream_name().and_then(|n| rt.balancers.get(n)) else {
             return false;
         };
-        let tried = &self.tried;
-        let other = lb
-            .select_with(b"", 256, |b, healthy| {
-                healthy
-                    && b.addr
-                        .as_inet()
-                        .is_some_and(|a| *a != failed && !tried.contains(a))
-            })
-            .is_some();
+        let tried = [&self.tried[..], &[failed]].concat();
+        let other = lb.pick_except(b"", &tried).is_some();
         if other {
             self.tried.push(failed);
             self.retries_left = self.retries_left.map(|n| n - 1);
@@ -143,6 +141,33 @@ fn request_host(req: &RequestHeader) -> &str {
         .and_then(|h| h.to_str().ok())
         .or_else(|| req.uri.authority().map(|a| a.as_str()))
         .unwrap_or("")
+}
+
+/// What a `hash` upstream keys this request on; empty for other upstreams,
+/// and when the request has no such header or cookie.
+fn balance_key(lb: &crate::balance::Balancer, req: &RequestHeader, ctx: &Ctx) -> Vec<u8> {
+    use crate::balance::HashOn;
+    match lb.hash_on() {
+        None => Vec::new(),
+        Some(HashOn::ClientIp) => ctx
+            .forwarded_ip
+            .map(|a| a.to_string().into_bytes())
+            .unwrap_or_default(),
+        Some(HashOn::Path) => req.uri.path().as_bytes().to_vec(),
+        Some(HashOn::Consumer) => ctx.consumer.as_deref().unwrap_or("").as_bytes().to_vec(),
+        Some(HashOn::Header(n)) => req
+            .headers
+            .get(n.as_str())
+            .map(|v| v.as_bytes().to_vec())
+            .unwrap_or_default(),
+        Some(HashOn::Cookie(n)) => req
+            .headers
+            .get_all("cookie")
+            .iter()
+            .find_map(|v| crate::balance::cookie(v.as_bytes(), n))
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default(),
+    }
 }
 
 fn client_ip(session: &Session) -> Option<IpAddr> {
@@ -355,6 +380,8 @@ impl ProxyHttp for Gateway {
             plugin: None,
             tried: Vec::new(),
             retries_left: None,
+            forwarded_ip: None,
+            in_flight: None,
         }
     }
 
@@ -467,6 +494,7 @@ impl ProxyHttp for Gateway {
                 &rt.trusted_proxies,
             )
         });
+        ctx.forwarded_ip = client;
         let limit_ip = client.map(crate::iplist::limit_ip).unwrap_or_default();
         if let Some(rules) = &rt.ip_rules[index]
             && !rules.admits(client)
@@ -725,7 +753,7 @@ impl ProxyHttp for Gateway {
         Ok(false)
     }
 
-    async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
+    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
         let rt = Arc::clone(&ctx.rt);
         let route = ctx
             .route()
@@ -742,20 +770,15 @@ impl ProxyHttp for Gateway {
         if ctx.retries_left.is_none() {
             ctx.retries_left = Some(upstream.retries);
         }
-        let backend = if ctx.tried.is_empty() {
-            lb.select(b"", 256)
-        } else {
-            let tried = &ctx.tried;
-            lb.select_with(b"", 256, |b, healthy| {
-                healthy && b.addr.as_inet().is_some_and(|a| !tried.contains(a))
-            })
-        };
-        let backend = backend.ok_or_else(|| {
+        let key = balance_key(lb, session.req_header(), ctx);
+        let addr = lb.pick_except(&key, &ctx.tried).ok_or_else(|| {
             ctx.outcome = "no_healthy_upstream";
             Error::explain(HTTPStatus(503), "no healthy upstream target")
         })?;
-        ctx.target = backend.addr.as_inet().copied();
-        let mut peer = HttpPeer::new(backend, upstream.tls, upstream.sni.clone());
+        ctx.target = Some(addr);
+        // A retry ends the count on the target before.
+        ctx.in_flight = lb.start(addr);
+        let mut peer = HttpPeer::new(addr, upstream.tls, upstream.sni.clone());
         peer.options.connection_timeout = Some(upstream.connect_timeout());
         peer.options.total_connection_timeout = Some(upstream.connect_timeout());
         peer.options.read_timeout = Some(upstream.read_timeout());
