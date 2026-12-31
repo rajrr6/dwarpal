@@ -1363,8 +1363,25 @@ async fn prepare<'r>(
     };
     log.route = Some(route_idx);
     let route = &rt.cfg.routes[route_idx];
+    // The client's address: the peer, or read past trusted proxies.
+    let client_addr = || {
+        let peer: std::net::IpAddr = c.client_ip.parse().ok()?;
+        Some(crate::iplist::client_ip(
+            peer,
+            head.hdrs
+                .iter()
+                .filter(|h| eq_ic(slice(b, h.name), "x-forwarded-for"))
+                .map(|h| slice(b, h.value)),
+            &rt.trusted_proxies,
+        ))
+    };
+    let limit_ip = || {
+        client_addr()
+            .map(crate::iplist::limit_ip)
+            .unwrap_or_default()
+    };
     if let Some(rules) = &rt.ip_rules[route_idx]
-        && !rules.admits(c.client_ip.parse().ok())
+        && !rules.admits(client_addr())
     {
         return Plan::Answer(Answer::Error {
             status: 403,
@@ -1373,6 +1390,21 @@ async fn prepare<'r>(
             extra: Vec::new(),
             reuse: can_reuse,
         });
+    }
+    // A limit per address before any sign-in, so failed ones count too.
+    if let Some(limit) = &route.ip_rate_limit {
+        let d = shared
+            .limiter
+            .check(&format!("{}|pre-ip:{}", route.name, limit_ip()), limit);
+        if !d.allowed {
+            return Plan::Answer(Answer::Error {
+                status: 429,
+                error: "rate_limited",
+                message: "too many requests",
+                extra: d.refusal_headers().to_vec(),
+                reuse: can_reuse,
+            });
+        }
     }
 
     // API key or token, and rate limit, as in the Pingora engine.
@@ -1486,28 +1518,30 @@ async fn prepare<'r>(
         }
     }
     let mut rate: Option<Decision> = None;
-    if let Some(limit) = consumer_limit.or(route.rate_limit) {
-        let key = match (&rate_who, &log.consumer) {
+    let caller_limit = consumer_limit.or(route.rate_limit);
+    if caller_limit.is_some() || route.total_rate_limit.is_some() {
+        let key = caller_limit.map(|_| match (&rate_who, &log.consumer) {
             (Some(who), _) => format!("{}|{who}", route.name),
             (None, Some(name)) => format!("{}|key:{name}", route.name),
-            (None, None) => format!("{}|ip:{}", route.name, c.client_ip),
-        };
-        let d = shared.limiter.check(&key, &limit);
-        if !d.allowed {
-            let extra = [
-                ("retry-after", d.retry_after_secs.to_string()),
-                ("ratelimit-limit", d.limit.to_string()),
-                ("ratelimit-remaining", "0".to_string()),
-            ];
-            return Plan::Answer(Answer::Error {
-                status: 429,
-                error: "rate_limited",
-                message: "too many requests",
-                extra: extra.to_vec(),
-                reuse: can_reuse,
-            });
+            (None, None) => format!("{}|ip:{}", route.name, limit_ip()),
+        });
+        match crate::ratelimit::check_route(
+            &shared.limiter,
+            key.as_deref().zip(caller_limit.as_ref()),
+            &route.name,
+            route.total_rate_limit.as_ref(),
+        ) {
+            Ok(d) => rate = d,
+            Err(d) => {
+                return Plan::Answer(Answer::Error {
+                    status: 429,
+                    error: "rate_limited",
+                    message: "too many requests",
+                    extra: d.refusal_headers().to_vec(),
+                    reuse: can_reuse,
+                });
+            }
         }
-        rate = Some(d);
     }
 
     // Plugins, after auth and rate limits: they may change the request
@@ -1762,6 +1796,7 @@ pub(crate) fn gateway_sets_response(name: &str) -> bool {
         "x-request-id",
         "ratelimit-limit",
         "ratelimit-remaining",
+        "ratelimit-reset",
         "alt-svc",
     ]
     .iter()
@@ -2736,8 +2771,10 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     if let Some(d) = rate {
         let _ = write!(
             out,
-            "ratelimit-limit: {}\r\nratelimit-remaining: {}\r\n",
-            d.limit, d.remaining
+            "ratelimit-limit: {}\r\nratelimit-remaining: {}\r\nratelimit-reset: {}\r\n",
+            d.limit,
+            d.remaining,
+            d.reset_secs()
         );
     }
     if !keepalive || STOPPING.load(Ordering::Relaxed) {
@@ -3481,6 +3518,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
         if let Some(d) = &f.rate {
             headers.insert("ratelimit-limit", d.limit.into());
             headers.insert("ratelimit-remaining", d.remaining.into());
+            headers.insert("ratelimit-reset", d.reset_secs().into());
         }
     }
     let out = out.body(()).map_err(io::Error::other)?;

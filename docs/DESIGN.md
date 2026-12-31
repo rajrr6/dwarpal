@@ -277,9 +277,17 @@ their `v2` has an empty digest line.
 ### Rate limiting
 
 A token bucket per `(route, consumer)`, or `(route, client IP)` for public
-routes. A consumer's own limit replaces the route's. Buckets live in memory per
-instance; when the map passes 100,000 entries, buckets idle for a minute are
-dropped.
+routes, with IPv6 counted by /64. A consumer's own limit replaces the
+route's. Two more can be set on a route: `ip_rate_limit`, per client address
+and checked before auth, and `total_rate_limit`, one bucket for the route on
+top of the caller's (a caller it refuses gets its own token back). The client
+address is the connection's peer, or, from a peer in
+`server.trusted_proxies`, the rightmost `X-Forwarded-For` entry not itself a
+trusted proxy. Buckets live in memory per instance; when the map passes
+100,000 entries, at most once a second, buckets idle for a minute that have
+refilled and have nothing left to report are dropped. A bucket still
+refilling is kept even past the bound, as dropping it would give its caller a
+full burst back.
 
 With `[rate_limit_store]`, instances share their limits through Redis
 (`src/sharedlimit.rs`). Requests are still decided from the local buckets,
@@ -291,7 +299,9 @@ taken out of its bucket, which may go down to minus its burst. A bucket
 then refills at its rate once across all instances. Between reports each
 instance can still let its own burst through, so with N instances a burst
 can reach about N times `burst`; the steady rate holds to within one
-report. When Redis is down, each instance limits alone, keeps its counts
+report. Counters are per 10-second wall-clock window; for the first
+2 seconds of a window the one before is still read, so an instance whose
+clock is a little behind still counts. When Redis is down, each instance limits alone, keeps its counts
 for the next report, and warns at most once a minute. The connection is
 plain TCP with an optional password (AUTH), so Redis belongs on a private
 network.

@@ -10,8 +10,9 @@
 //! total every instance has spent in that window, and takes the other
 //! instances' part out of the local bucket. Windows keep old spending from
 //! counting: a bucket first seen here is charged only what the others spent
-//! in the current window, and when a window ends its last few reports are
-//! still read. So across instances a bucket refills at its rate
+//! in the current window, and for the first seconds of a window the one
+//! before is still read, so reports from an instance whose clock runs a
+//! little behind still count. So across instances a bucket refills at its rate
 //! once, not once per instance, as Kong's `sync_rate` and similar designs
 //! do.
 //!
@@ -44,6 +45,12 @@ const KEY_TTL_MS: u64 = 30_000;
 /// Buckets used this recently are kept in step, even when they spent
 /// nothing here, so they learn what other instances spent.
 const ACTIVE: Duration = Duration::from_secs(60);
+
+/// For this many seconds after a window starts, the window before is still
+/// read: instances whose clocks are up to this far behind are still
+/// adding to it. Clocks further apart than this lose some of each other's
+/// spending; keep them in step with NTP.
+const SKEW_GRACE_SECS: u64 = 2;
 
 /// Longest wait for Redis to connect or answer one report.
 const STORE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -170,36 +177,49 @@ struct Planned {
     before: Option<(usize, i64)>,
 }
 
+/// What one instance knows of one shared bucket between reports.
+struct Seen {
+    /// The window of the last report.
+    window: u64,
+    /// The total every instance had spent in it then.
+    total: i64,
+    /// The last total read for the window before, when there is one.
+    before: Option<i64>,
+    at: Instant,
+}
+
 /// What one instance knows of each shared bucket between reports.
 #[derive(Default)]
 pub struct Tracker {
-    /// The window of the last report, the total every instance had spent in
-    /// it then, and when.
-    seen: HashMap<String, (u64, i64, Instant)>,
+    seen: HashMap<String, Seen>,
 }
 
 impl Tracker {
     /// The counters to add to: this window's, with what was spent here, and
     /// the window before's (adding nothing, to read it) for a bucket last
-    /// reported then.
+    /// reported then, or reported in it already while `grace` holds (the
+    /// first seconds of this window).
     fn plan(
         &self,
         prefix: &str,
         counts: &[(String, u64)],
         window: u64,
+        grace: bool,
     ) -> (Vec<(String, u64)>, Vec<Planned>) {
         let mut ops = Vec::with_capacity(counts.len());
         let mut plan = Vec::with_capacity(counts.len());
         for (key, n) in counts {
             let current = ops.len();
             ops.push((format!("{prefix}{key}:{window}"), *n));
-            let before = match self.seen.get(key) {
-                Some(&(w, total, _)) if w + 1 == window => {
-                    ops.push((format!("{prefix}{key}:{w}"), 0));
-                    Some((ops.len() - 1, total))
-                }
+            let base = match self.seen.get(key) {
+                Some(s) if s.window + 1 == window => Some(s.total),
+                Some(s) if s.window == window && grace => s.before,
                 _ => None,
             };
+            let before = base.map(|total| {
+                ops.push((format!("{prefix}{key}:{}", window - 1), 0));
+                (ops.len() - 1, total)
+            });
             plan.push(Planned { current, before });
         }
         (ops, plan)
@@ -218,32 +238,45 @@ impl Tracker {
         let mut out = Vec::new();
         for ((key, mine), p) in counts.iter().zip(plan) {
             let total = totals[p.current];
-            let last = match self.seen.get(key) {
-                Some(&(w, t, _)) if w == window => t,
+            let old = self.seen.get(key);
+            let last = match old {
+                Some(s) if s.window == window => s.total,
                 _ => 0,
             };
             // A total below what was seen means the counter expired and
             // started over: nothing to charge.
             let mut others = (total - last - *mine as i64).max(0);
+            let mut before = old.filter(|s| s.window == window).and_then(|s| s.before);
             if let Some((i, seen_then)) = p.before {
                 others += (totals[i] - seen_then).max(0);
+                before = Some(totals[i].max(seen_then));
             }
-            self.seen.insert(key.clone(), (window, total, now));
+            self.seen.insert(
+                key.clone(),
+                Seen {
+                    window,
+                    total,
+                    before,
+                    at: now,
+                },
+            );
             if others > 0 {
                 out.push((key.clone(), others as u64));
             }
         }
         self.seen
-            .retain(|_, (_, _, at)| now.saturating_duration_since(*at) < ACTIVE * 2);
+            .retain(|_, s| now.saturating_duration_since(s.at) < ACTIVE * 2);
         out
     }
 }
 
-fn unix_window() -> u64 {
-    std::time::SystemTime::now()
+/// The current window, and whether it began less than `SKEW_GRACE_SECS`
+/// ago.
+fn unix_window() -> (u64, bool) {
+    let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-        / WINDOW_SECS
+        .map_or(0, |d| d.as_secs());
+    (secs / WINDOW_SECS, secs % WINDOW_SECS < SKEW_GRACE_SECS)
 }
 
 /// One report: what this instance spent out, what the others spent in.
@@ -253,7 +286,8 @@ pub async fn sync_once(
     prefix: &str,
     tracker: &mut Tracker,
 ) -> io::Result<()> {
-    sync_at(limiter, store, prefix, tracker, unix_window()).await
+    let (window, grace) = unix_window();
+    sync_at(limiter, store, prefix, tracker, window, grace).await
 }
 
 async fn sync_at(
@@ -262,13 +296,14 @@ async fn sync_at(
     prefix: &str,
     tracker: &mut Tracker,
     window: u64,
+    grace: bool,
 ) -> io::Result<()> {
     let now = Instant::now();
     let counts = limiter.take_unsynced(now, ACTIVE);
     if counts.is_empty() {
         return Ok(());
     }
-    let (ops, plan) = tracker.plan(prefix, &counts, window);
+    let (ops, plan) = tracker.plan(prefix, &counts, window, grace);
     match store.add(&ops).await {
         Ok(totals) => {
             for (key, n) in tracker.settle(&counts, &plan, &totals, window, now) {
@@ -420,20 +455,20 @@ mod tests {
         let now = Instant::now();
         let k = |n: u64| vec![("a".to_string(), n)];
         // First report in a window: the others spent the rest of its total.
-        let (ops, plan) = t.plan("p:", &k(2), 7);
+        let (ops, plan) = t.plan("p:", &k(2), 7, false);
         assert_eq!(ops, vec![("p:a:7".to_string(), 2)]);
         assert_eq!(
             t.settle(&k(2), &plan, &[5], 7, now),
             vec![("a".to_string(), 3)]
         );
         // We spent 1, the total rose by 4: the others spent 3.
-        let (_, plan) = t.plan("p:", &k(1), 7);
+        let (_, plan) = t.plan("p:", &k(1), 7, false);
         assert_eq!(
             t.settle(&k(1), &plan, &[9], 7, now),
             vec![("a".to_string(), 3)]
         );
         // A new window reads the end of the last one too.
-        let (ops, plan) = t.plan("p:", &k(1), 8);
+        let (ops, plan) = t.plan("p:", &k(1), 8, false);
         assert_eq!(
             ops,
             vec![("p:a:8".to_string(), 1), ("p:a:7".to_string(), 0)]
@@ -443,8 +478,34 @@ mod tests {
             vec![("a".to_string(), 2)]
         );
         // A counter that expired and started over charges nothing.
-        let (_, plan) = t.plan("p:", &k(1), 8);
+        let (_, plan) = t.plan("p:", &k(1), 8, false);
         assert!(t.settle(&k(1), &plan, &[1], 8, now).is_empty());
+    }
+
+    #[test]
+    fn late_reports_to_the_window_before_still_count() {
+        let mut t = Tracker::default();
+        let now = Instant::now();
+        let k = |n: u64| vec![("a".to_string(), n)];
+        let (_, plan) = t.plan("p:", &k(1), 7, false);
+        t.settle(&k(1), &plan, &[1], 7, now);
+        // Window 8 starts here: window 7 is read once more, at 3.
+        let (_, plan) = t.plan("p:", &k(1), 8, true);
+        assert_eq!(
+            t.settle(&k(1), &plan, &[1, 3], 8, now),
+            vec![("a".to_string(), 2)]
+        );
+        // An instance whose clock is behind still adds to window 7; while
+        // the grace lasts, that counts.
+        let (ops, plan) = t.plan("p:", &k(0), 8, true);
+        assert_eq!(ops[1], ("p:a:7".to_string(), 0));
+        assert_eq!(
+            t.settle(&k(0), &plan, &[1, 7], 8, now),
+            vec![("a".to_string(), 4)]
+        );
+        // After it, window 7 is no longer read.
+        let (ops, _) = t.plan("p:", &k(0), 8, false);
+        assert_eq!(ops.len(), 1);
     }
 
     #[tokio::test]
@@ -462,20 +523,20 @@ mod tests {
         // Both learn of the bucket before spending.
         assert!(a.check("route|k", &limit).allowed);
         assert!(b.check("route|k", &limit).allowed);
-        sync_at(&a, &mut sa, "t:", &mut ta, 1).await.unwrap();
-        sync_at(&b, &mut sb, "t:", &mut tb, 1).await.unwrap();
-        sync_at(&a, &mut sa, "t:", &mut ta, 1).await.unwrap();
+        sync_at(&a, &mut sa, "t:", &mut ta, 1, false).await.unwrap();
+        sync_at(&b, &mut sb, "t:", &mut tb, 1, false).await.unwrap();
+        sync_at(&a, &mut sa, "t:", &mut ta, 1, false).await.unwrap();
         // 2 spent of 10. Instance b spends 6 more, the last 3 after a new
         // window starts; once a hears of it, a has only 2 left, not 9.
         for _ in 0..3 {
             assert!(b.check("route|k", &limit).allowed);
         }
-        sync_at(&b, &mut sb, "t:", &mut tb, 1).await.unwrap();
+        sync_at(&b, &mut sb, "t:", &mut tb, 1, false).await.unwrap();
         for _ in 0..3 {
             assert!(b.check("route|k", &limit).allowed);
         }
-        sync_at(&b, &mut sb, "t:", &mut tb, 2).await.unwrap();
-        sync_at(&a, &mut sa, "t:", &mut ta, 2).await.unwrap();
+        sync_at(&b, &mut sb, "t:", &mut tb, 2, false).await.unwrap();
+        sync_at(&a, &mut sa, "t:", &mut ta, 2, false).await.unwrap();
         let allowed = (0..5)
             .filter(|_| a.check("route|k", &limit).allowed)
             .count();
@@ -502,7 +563,7 @@ mod tests {
         let counts = rl.take_unsynced(Instant::now(), ACTIVE);
         assert_eq!(counts, vec![("k".to_string(), 2)]);
         rl.restore_unsynced("k", 2);
-        sync_at(&rl, &mut s, "t:", &mut Tracker::default(), 1)
+        sync_at(&rl, &mut s, "t:", &mut Tracker::default(), 1, false)
             .await
             .unwrap();
         assert_eq!(
