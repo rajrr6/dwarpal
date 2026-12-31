@@ -75,6 +75,37 @@
   const when = (ts) => (ts ? ts.slice(0, 19).replace("T", " ") + " UTC" : "");
   const metricName = (m) => (METRICS[m] ? METRICS[m].name : m);
 
+  // ---- project picker -------------------------------------------------------
+
+  // The picked project's route names, or null for all projects (also when
+  // the dashboard has no project picker).
+  const projectRoutes = () => (window.dwarpalProject ? window.dwarpalProject.routeNames() : null);
+
+  // Whether a route or an upstream is part of the picked project. An
+  // upstream is when one of the project's routes uses it. An empty name
+  // means all of them, which belongs to no single project.
+  function inProject(route, upstream) {
+    const routes = projectRoutes();
+    if (!routes) return true;
+    if (upstream) return state.config.routes.some((r) => r.upstream === upstream && routes.has(r.name));
+    return Boolean(route) && routes.has(route);
+  }
+
+  function eventInProject(h) {
+    const [kind, name] = h.scope.split(" ");
+    return inProject(kind === "route" ? name : "", kind === "upstream" ? name : "");
+  }
+
+  // Says what the picked project leaves out, so a firing rule that covers
+  // everything is not missed.
+  function hiddenNote(rules) {
+    const hidden = rules.filter((r) => !inProject(r.route, r.upstream));
+    if (!hidden.length) return [];
+    const firing = hidden.filter((r) => r.state === "firing").length;
+    const text = hidden.length + (hidden.length === 1 ? " rule" : " rules") + " outside this project not shown" + (firing ? ", " + firing + " firing" : "") + ". Pick all projects to see " + (hidden.length === 1 ? "it." : "them.");
+    return [make("p", text, firing ? "error" : "muted")];
+  }
+
   // The parts of the tab that refresh on their own. The form is built once,
   // so a refresh never clears what someone is typing.
   let ui = null;
@@ -128,15 +159,22 @@
       upLabel.hidden = !m.upstream;
       winLabel.hidden = Boolean(m.upstream);
       minLabel.hidden = !m.min;
+      // In a project, a rule must name one of its routes or upstreams.
+      const one = Boolean(projectRoutes());
+      route.required = one && !m.upstream;
+      upstream.required = one && Boolean(m.upstream);
     }
     function names() {
       const c = state.config;
       const keep = [route.value, upstream.value];
-      const options = (sel, all, list) => sel.replaceChildren(...select([["", all], ...list.map((x) => [x.name, x.name])]).children);
-      options(route, "all routes", c.routes);
-      options(upstream, "all upstreams", c.upstreams);
-      route.value = keep[0] || "";
-      upstream.value = keep[1] || "";
+      const options = (sel, all, list, kept) => {
+        const every = projectRoutes() ? [] : [["", all]];
+        sel.replaceChildren(...select([...every, ...list.map((x) => [x.name, x.name])]).children);
+        if (list.some((x) => x.name === kept)) sel.value = kept;
+      };
+      options(route, "all routes", c.routes.filter((r) => inProject(r.name, "")), keep[0]);
+      options(upstream, "all upstreams", c.upstreams.filter((u) => inProject("", u.name)), keep[1]);
+      sync();
     }
     metric.addEventListener("change", sync);
     form.addEventListener("reset", () => setTimeout(sync));
@@ -209,9 +247,11 @@
   }
 
   function drawRules(box, d) {
-    if (!d.rules.length) { box.replaceChildren(make("p", "No rules yet. Add one below.", "muted")); return; }
+    const shown = d.rules.filter((r) => inProject(r.route, r.upstream));
+    const note = hiddenNote(d.rules);
+    if (!shown.length) { box.replaceChildren(make("p", (note.length ? "No rules for this project yet." : "No rules yet.") + " Add one below.", "muted"), ...note); return; }
     const { wrap, tbody } = table(["Name", "Watches", "Fires when", "Now", "State", ""]);
-    fill(tbody, d.rules, (tr, r) => {
+    fill(tbody, shown, (tr, r) => {
       const m = METRICS[r.metric] || {};
       cell(tr, r.name);
       cell(tr, metricName(r.metric) + ", " + (m.upstream ? r.upstream || "all upstreams" : r.route || "all routes"));
@@ -231,13 +271,14 @@
         } catch (e) { toast(e.message, true); }
       });
     });
-    box.replaceChildren(wrap);
+    box.replaceChildren(wrap, ...note);
   }
 
   function drawHistory(box, d) {
-    if (!d.history.length) { box.replaceChildren(make("p", "Nothing has fired since the gateway started.", "muted")); return; }
+    const shown = d.history.filter(eventInProject);
+    if (!shown.length) { box.replaceChildren(make("p", "Nothing has fired" + (projectRoutes() ? " for this project" : "") + " since the gateway started.", "muted")); return; }
     const { wrap, tbody } = table(["Time", "Rule", "What", "Value", "Email"]);
-    fill(tbody, d.history, (tr, h) => {
+    fill(tbody, shown, (tr, h) => {
       cell(tr, when(h.ts));
       cell(tr, h.kind === "test" ? "" : h.rule);
       const [text, cls] = KINDS[h.kind] || [h.kind, ""];
@@ -251,9 +292,11 @@
   async function refresh() {
     if (!ui) return;
     const d = await api("GET", "alerts");
-    // Redraw a part only when its data changed, so buttons keep focus.
+    // Redraw a part only when its data or the picked project changed, so
+    // buttons keep focus.
+    const picked = projectRoutes();
     for (const [part, data, draw] of [["email", d.email, drawEmail], ["rules", d.rules, drawRules], ["history", d.history, drawHistory]]) {
-      const key = JSON.stringify(data);
+      const key = JSON.stringify([picked && [...picked], data]);
       if (ui[part].dataset.key === key) continue;
       draw(ui[part], d);
       ui[part].dataset.key = key;
