@@ -454,8 +454,22 @@ impl ProxyHttp for Gateway {
         };
         ctx.route = Some(index);
         let route = &rt.cfg.routes[index];
+        // The client's address: the peer, or read past trusted proxies.
+        let client = ctx.client_ip.map(|peer| {
+            crate::iplist::client_ip(
+                peer,
+                session
+                    .req_header()
+                    .headers
+                    .get_all("x-forwarded-for")
+                    .iter()
+                    .map(|v| v.as_bytes()),
+                &rt.trusted_proxies,
+            )
+        });
+        let limit_ip = client.map(crate::iplist::limit_ip).unwrap_or_default();
         if let Some(rules) = &rt.ip_rules[index]
-            && !rules.admits(ctx.client_ip)
+            && !rules.admits(client)
         {
             return self
                 .respond_json(
@@ -467,6 +481,25 @@ impl ProxyHttp for Gateway {
                     &[],
                 )
                 .await;
+        }
+        // A limit per address before any sign-in, so failed ones count too.
+        if let Some(limit) = &route.ip_rate_limit {
+            let d = self
+                .shared
+                .limiter
+                .check(&format!("{}|pre-ip:{limit_ip}", route.name), limit);
+            if !d.allowed {
+                return self
+                    .respond_json(
+                        session,
+                        ctx,
+                        429,
+                        "rate_limited",
+                        "too many requests",
+                        &d.refusal_headers(),
+                    )
+                    .await;
+            }
         }
 
         let mut consumer_limit = None;
@@ -603,36 +636,35 @@ impl ProxyHttp for Gateway {
             }
         }
 
-        if let Some(limit) = consumer_limit.or(route.rate_limit) {
-            let who = match (&rate_who, &ctx.consumer) {
-                (Some(w), _) => w.clone(),
-                (None, Some(c)) => format!("key:{c}"),
-                (None, None) => match ctx.client_ip {
-                    Some(ip) => format!("ip:{ip}"),
-                    None => "ip:".to_string(),
-                },
-            };
-            let d = self
-                .shared
-                .limiter
-                .check(&format!("{}|{who}", route.name), &limit);
-            ctx.rate = Some(d);
-            if !d.allowed {
-                let extra = [
-                    ("retry-after", d.retry_after_secs.to_string()),
-                    ("ratelimit-limit", d.limit.to_string()),
-                    ("ratelimit-remaining", "0".to_string()),
-                ];
-                return self
-                    .respond_json(
-                        session,
-                        ctx,
-                        429,
-                        "rate_limited",
-                        "too many requests",
-                        &extra,
-                    )
-                    .await;
+        let caller_limit = consumer_limit.or(route.rate_limit);
+        if caller_limit.is_some() || route.total_rate_limit.is_some() {
+            let key = caller_limit.map(|_| {
+                let who = match (&rate_who, &ctx.consumer) {
+                    (Some(w), _) => w.clone(),
+                    (None, Some(c)) => format!("key:{c}"),
+                    (None, None) => format!("ip:{limit_ip}"),
+                };
+                format!("{}|{who}", route.name)
+            });
+            match crate::ratelimit::check_route(
+                &self.shared.limiter,
+                key.as_deref().zip(caller_limit.as_ref()),
+                &route.name,
+                route.total_rate_limit.as_ref(),
+            ) {
+                Ok(d) => ctx.rate = d,
+                Err(d) => {
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            429,
+                            "rate_limited",
+                            "too many requests",
+                            &d.refusal_headers(),
+                        )
+                        .await;
+                }
             }
         }
         if rt.plugins.applies_to(&route.name) {
@@ -1010,6 +1042,7 @@ impl ProxyHttp for Gateway {
         if let Some(d) = ctx.rate {
             upstream_response.insert_header("ratelimit-limit", d.limit.to_string())?;
             upstream_response.insert_header("ratelimit-remaining", d.remaining.to_string())?;
+            upstream_response.insert_header("ratelimit-reset", d.reset_secs().to_string())?;
         }
         if let (Some(t), Some(llm)) = (ctx.llm.as_mut(), ctx.rt.llm.as_ref()) {
             let headers: Vec<(&str, &str)> = upstream_response
@@ -1157,9 +1190,17 @@ impl ProxyHttp for Gateway {
             });
         }
         if let Some(cfg) = ctx.rt.cfg.alerts.as_ref().and_then(|a| a.attacks.as_ref())
-            && let Some(ip) = ctx.client_ip
+            && let Some(peer) = ctx.client_ip
             && !matches!(outcome, "health" | "acme_challenge")
         {
+            let ip = crate::iplist::client_ip(
+                peer,
+                req.headers
+                    .get_all("x-forwarded-for")
+                    .iter()
+                    .map(|v| v.as_bytes()),
+                &ctx.rt.trusted_proxies,
+            );
             let header = |n: &str| {
                 req.headers
                     .get(n)

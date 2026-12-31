@@ -53,6 +53,8 @@ pub struct Runtime {
     pub ip_rules: Vec<Option<crate::iplist::IpRules>>,
     /// Clients that attack detection never reports.
     pub attack_ignore: Vec<crate::iplist::Block>,
+    /// `server.trusted_proxies`, parsed. Empty: the peer is the client.
+    pub trusted_proxies: Vec<crate::iplist::Block>,
 }
 
 impl fmt::Debug for Runtime {
@@ -144,9 +146,17 @@ impl Runtime {
             })
             .unwrap_or(Ok(Vec::new()))
             .map_err(std::io::Error::other)?;
+        let trusted_proxies = cfg
+            .server
+            .trusted_proxies
+            .iter()
+            .map(|p| crate::iplist::Block::parse(p))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)?;
         let rt = Runtime {
             ip_rules,
             attack_ignore,
+            trusted_proxies,
             llm,
             plugins,
             router: Router::new(&cfg.routes),

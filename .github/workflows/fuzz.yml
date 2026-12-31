@@ -34,7 +34,11 @@ jobs:
         target: [request_head, chunked, upstream_head, router, config, admin]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      # Pinned: the nightly of 2026-12-28 fails to build asn1-rs 0.6.2
+      # (E0308 in oid.rs). Move the date forward once a newer one builds.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-27
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz

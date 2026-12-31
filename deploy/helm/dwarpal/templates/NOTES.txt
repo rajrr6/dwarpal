@@ -1,0 +1,13 @@
+Dwarpal is running as {{ include "dwarpal.fullname" . }} in {{ .Release.Namespace }}.
+
+Send a request through it:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "dwarpal.fullname" . }} 8080:{{ .Values.ports.http }}
+  curl http://127.0.0.1:8080{{ .Values.healthPath }}
+
+{{- if .Values.ports.admin }}
+
+Open the admin dashboard (it listens on the pod's loopback):
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "dwarpal.fullname" . }} 9901:{{ .Values.ports.admin }}
+  then browse to http://127.0.0.1:9901/
+Changes made there last until the pod restarts; the chart's `config` value is the source of truth.
+{{- end }}
