@@ -90,6 +90,12 @@
       <label>Refused addresses (checked first)<input name="deny_ips" placeholder="203.0.113.0/24"></label>
       <label>Requests per second (empty = no limit)<input name="rps" type="number" step="any" min="0"></label>
       <label>Burst<input name="burst" type="number" min="1"></label>
+      <label>Canary upstream (a new release; empty = none)<select name="canary_upstream"></select></label>
+      <label>Canary share, percent<input name="canary_percent" type="number" min="0" max="100" placeholder="10"></label>
+      <label>Canary header (1/always or 0/never picks a side)<input name="canary_header" placeholder="x-canary"></label>
+      <label>Keep clients on one side by (empty = per request)<input name="canary_sticky_on" placeholder="client_ip, header:x-user, cookie:sid"></label>
+      <label>Mirror upstream (gets copies, answers dropped)<select name="mirror_upstream"></select></label>
+      <label>Mirror share, percent<input name="mirror_percent" type="number" min="1" max="100" placeholder="100"></label>
       <label class="check"><input name="strip_prefix" type="checkbox"> Strip prefix before forwarding</label>
       <div class="actions"><button type="submit">Save route</button><button type="reset" class="secondary">Clear</button></div>
     </form>

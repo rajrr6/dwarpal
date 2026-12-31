@@ -261,6 +261,26 @@ counts in `exchange` for every try; the Pingora engine counts in
 pooled connection the target had closed) and `upstream_response_filter`.
 An upstream without `circuit_breaker` pays nothing.
 
+### Canary releases and mirroring
+
+A route's `canary` is decided once per request, before a target is
+picked: a forcing header wins; then a `sticky_on` key's FNV-1a hash mod
+100, or, without one, a turn counter (turn × 37 mod 100, so 10% is every
+tenth request rather than ten in a row). The rest of the request, signing,
+`sign_body`, retries, the circuit breaker, runs against the upstream
+chosen. A canary with no healthy target is skipped, so a broken release
+never takes traffic down. LLM routes pick upstreams by model and refuse
+`canary` and `mirror`.
+
+`mirror` copies the request as sent upstream, head and body, rewritten to
+`connection: close` and marked `x-dwarpal-mirror: 1`, to a target of the
+mirror upstream on a spawned task with a 30 s limit; the answer is read and
+dropped. A global cap of 256 copies in flight means a slow mirror sheds
+copies instead of holding memory. Only bytes the gateway already holds can
+be copied: on the fast core the coalesced head and body (64 KiB), and the
+whole body of signed requests; on the Pingora engine, requests
+without a body. A copy is made once per request, not per retry.
+
 ### Upstream timeouts and retries
 
 Each upstream sets `connect_timeout_ms` (TCP and TLS together) and

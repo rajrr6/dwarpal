@@ -79,6 +79,48 @@ impl HashOn {
     }
 }
 
+/// Whether a request goes to a route's canary. `header` is the value of
+/// the canary's header, when it has one and the request sent it; `key` is
+/// the `sticky_on` key, empty to split requests one by one. A canary with
+/// no healthy target is skipped by the caller.
+pub fn to_canary(c: &crate::config::Canary, header: Option<&[u8]>, key: &[u8]) -> bool {
+    static SPLIT: AtomicU64 = AtomicU64::new(0);
+    match header
+        .map(|v| v.trim_ascii().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(b"1" | b"true" | b"yes" | b"always") => return true,
+        Some(b"0" | b"false" | b"no" | b"never") => return false,
+        _ => {}
+    }
+    share(c.percent, key, &SPLIT)
+}
+
+/// Whether a request is copied to a route's mirror.
+pub fn to_mirror(m: &crate::config::Mirror) -> bool {
+    static SPLIT: AtomicU64 = AtomicU64::new(0);
+    share(m.percent, b"", &SPLIT)
+}
+
+/// `percent` of requests: by the key's hash when there is one, else
+/// every request in turn, so 10 is exactly 10 of each 100.
+fn share(percent: u8, key: &[u8], turn: &AtomicU64) -> bool {
+    if percent == 0 {
+        return false;
+    }
+    if percent >= 100 {
+        return true;
+    }
+    let roll = if key.is_empty() {
+        // Spread the chosen turns out: 10% is every tenth, not the first
+        // ten of each hundred.
+        (turn.fetch_add(1, Relaxed) * 37) % 100
+    } else {
+        fnv1a(key) % 100
+    };
+    roll < u64::from(percent)
+}
+
 /// The value of cookie `name` in a `cookie` header, if it is there.
 pub fn cookie<'a>(header: &'a [u8], name: &str) -> Option<&'a [u8]> {
     header.split(|&b| b == b';').find_map(|pair| {
@@ -658,6 +700,42 @@ mod tests {
         b.record(a, false);
         assert!(b.open_targets().is_empty());
         assert_eq!(b.pick(b""), Some(a));
+    }
+
+    #[test]
+    fn canary_shares_follow_percent_header_and_key() {
+        let c = |percent, header: &str, sticky: &str| crate::config::Canary {
+            upstream: "v2".into(),
+            percent,
+            header: header.into(),
+            sticky_on: sticky.into(),
+        };
+        let ten = c(10, "", "");
+        let n = (0..1000).filter(|_| to_canary(&ten, None, b"")).count();
+        assert_eq!(n, 100);
+        // Spread out, not ten in a row.
+        let first: Vec<bool> = (0..10).map(|_| to_canary(&ten, None, b"")).collect();
+        assert_eq!(first.iter().filter(|x| **x).count(), 1, "{first:?}");
+        assert!(!(0..50).any(|_| to_canary(&c(0, "", ""), None, b"")));
+        assert!((0..50).all(|_| to_canary(&c(100, "", ""), None, b"")));
+        assert!(to_canary(&c(0, "x-canary", ""), Some(b"always"), b""));
+        assert!(to_canary(&c(0, "x-canary", ""), Some(b" True "), b""));
+        assert!(!to_canary(&c(100, "x-canary", ""), Some(b"never"), b""));
+        assert!(to_canary(&c(100, "x-canary", ""), Some(b"maybe"), b""));
+        let half = c(50, "", "client_ip");
+        let mut both = std::collections::HashSet::new();
+        for i in 0..100 {
+            let k = format!("10.0.0.{i}");
+            let side = to_canary(&half, None, k.as_bytes());
+            assert!((0..5).all(|_| to_canary(&half, None, k.as_bytes()) == side));
+            both.insert(side);
+        }
+        assert_eq!(both.len(), 2);
+        let m = crate::config::Mirror {
+            upstream: "shadow".into(),
+            percent: 25,
+        };
+        assert_eq!((0..400).filter(|_| to_mirror(&m)).count(), 100);
     }
 
     #[test]

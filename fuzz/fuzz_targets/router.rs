@@ -28,6 +28,8 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         allow_ips: Vec::new(),
         deny_ips: Vec::new(),
         project: String::new(),
+        canary: None,
+        mirror: None,
     }
 }
 

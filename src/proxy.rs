@@ -79,15 +79,23 @@ pub struct Ctx {
     in_flight: Option<crate::balance::InFlight>,
     /// The target's response head arrived.
     answered: bool,
+    /// This request goes to the route's canary upstream.
+    canary: bool,
+    /// A copy of this request went to the route's mirror.
+    mirrored: bool,
 }
 
 impl Ctx {
     /// The upstream this request goes to: the one an LLM check picked by
     /// model, or the route's.
     fn upstream_name(&self) -> Option<&str> {
-        self.llm_upstream
-            .as_deref()
-            .or_else(|| self.route().map(|r| r.upstream.as_str()))
+        self.llm_upstream.as_deref().or_else(|| {
+            let r = self.route()?;
+            match &r.canary {
+                Some(c) if self.canary => Some(c.upstream.as_str()),
+                _ => Some(r.upstream.as_str()),
+            }
+        })
     }
 
     /// Tells the circuit breaker how the current target did: `None` for a
@@ -159,9 +167,9 @@ fn request_host(req: &RequestHeader) -> &str {
 
 /// What a `hash` upstream keys this request on; empty for other upstreams,
 /// and when the request has no such header or cookie.
-fn balance_key(lb: &crate::balance::Balancer, req: &RequestHeader, ctx: &Ctx) -> Vec<u8> {
+fn balance_key(on: Option<&crate::balance::HashOn>, req: &RequestHeader, ctx: &Ctx) -> Vec<u8> {
     use crate::balance::HashOn;
-    match lb.hash_on() {
+    match on {
         None => Vec::new(),
         Some(HashOn::ClientIp) => ctx
             .forwarded_ip
@@ -397,6 +405,8 @@ impl ProxyHttp for Gateway {
             forwarded_ip: None,
             in_flight: None,
             answered: false,
+            canary: false,
+            mirrored: false,
         }
     }
 
@@ -752,12 +762,25 @@ impl ProxyHttp for Gateway {
             }
             ctx.plugin = Some(action);
         }
+        if let Some(c) = &route.canary
+            && crate::fastcore::upstream_available(&rt, &c.upstream)
+        {
+            let req = session.req_header();
+            let header = (!c.header.is_empty())
+                .then(|| req.headers.get(c.header.as_str()).map(|v| v.as_bytes()))
+                .flatten();
+            let sticky = (!c.sticky_on.is_empty())
+                .then(|| crate::balance::HashOn::parse(&c.sticky_on).ok())
+                .flatten();
+            let key = balance_key(sticky.as_ref(), req, ctx);
+            ctx.canary = crate::balance::to_canary(c, header, &key);
+        }
         if let Some(llm) = &rt.llm
             && llm.applies_to(&route.name)
         {
             return self.llm_check(session, ctx, llm).await;
         }
-        if let Some(u) = rt.cfg.upstream(&route.upstream)
+        if let Some(u) = ctx.upstream_name().and_then(|n| rt.cfg.upstream(n))
             && u.sign_body
             && !session.is_upgrade_req()
         {
@@ -773,7 +796,7 @@ impl ProxyHttp for Gateway {
         let route = ctx
             .route()
             .ok_or_else(|| Error::explain(InternalError, "no route in context"))?;
-        let name = ctx.llm_upstream.as_deref().unwrap_or(&route.upstream);
+        let name = ctx.upstream_name().unwrap_or(&route.upstream);
         let upstream = rt
             .cfg
             .upstream(name)
@@ -785,7 +808,7 @@ impl ProxyHttp for Gateway {
         if ctx.retries_left.is_none() {
             ctx.retries_left = Some(upstream.retries);
         }
-        let key = balance_key(lb, session.req_header(), ctx);
+        let key = balance_key(lb.hash_on(), session.req_header(), ctx);
         let addr = lb.pick_except(&key, &ctx.tried).ok_or_else(|| {
             ctx.outcome = "no_healthy_upstream";
             Error::explain(HTTPStatus(503), "no healthy upstream target")
@@ -1009,10 +1032,7 @@ impl ProxyHttp for Gateway {
                 host = u.sni.clone();
             }
         }
-        let sign_with = ctx
-            .llm_upstream
-            .clone()
-            .or_else(|| ctx.route().map(|r| r.upstream.clone()));
+        let sign_with = ctx.upstream_name().map(str::to_string);
         if let Some(name) = sign_with
             && let Some(secret) = ctx.rt.signers.get(&name)
         {
@@ -1036,6 +1056,35 @@ impl ProxyHttp for Gateway {
                 digest,
             );
             upstream_request.insert_header(crate::signing::HEADER, sig)?;
+        }
+        // A request with no body is copied to the route's mirror, once
+        // however many targets it tries.
+        if !ctx.mirrored
+            && let Some(i) = ctx.route
+            && ctx.rt.cfg.routes[i].mirror.is_some()
+            && safe_to_resend(session.req_header())
+        {
+            ctx.mirrored = true;
+            let mut bytes = Vec::with_capacity(512);
+            bytes.extend_from_slice(upstream_request.method.as_str().as_bytes());
+            bytes.push(b' ');
+            let pq = upstream_request
+                .uri
+                .path_and_query()
+                .map_or("/", |p| p.as_str());
+            bytes.extend_from_slice(pq.as_bytes());
+            bytes.extend_from_slice(b" HTTP/1.1\r\n");
+            if upstream_request.headers.get("host").is_none() {
+                bytes.extend_from_slice(format!("host: {host}\r\n").as_bytes());
+            }
+            for (n, v) in upstream_request.headers.iter() {
+                bytes.extend_from_slice(n.as_str().as_bytes());
+                bytes.extend_from_slice(b": ");
+                bytes.extend_from_slice(v.as_bytes());
+                bytes.extend_from_slice(b"\r\n");
+            }
+            bytes.extend_from_slice(b"\r\n");
+            crate::fastcore::mirror(&ctx.rt, i, &bytes);
         }
         Ok(())
     }

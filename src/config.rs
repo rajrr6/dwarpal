@@ -1153,6 +1153,48 @@ pub struct RouteConfig {
     /// filters by. Empty means no project.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
+    /// Sends a share of the route's requests to another upstream, such as
+    /// a new release, instead of `upstream`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary: Option<Canary>,
+    /// Sends a copy of a share of the route's requests to another upstream
+    /// and ignores its answers, to try a new release on real traffic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<Mirror>,
+}
+
+/// A canary release: part of a route's traffic to another upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Canary {
+    pub upstream: String,
+    /// Share of requests, 0 to 100.
+    pub percent: u8,
+    /// A request header that picks for itself: `1`, `true`, `yes` or
+    /// `always` to the canary, `0`, `false`, `no` or `never` to the main
+    /// upstream. Empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub header: String,
+    /// Keep each client on one side, by the same keys as an upstream's
+    /// `hash_on`: `client_ip`, `path`, `consumer`, `header:<name>` or
+    /// `cookie:<name>`. Empty: requests are split one by one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sticky_on: String,
+}
+
+/// Request mirroring: copies of part of a route's traffic to an upstream
+/// whose answers are dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mirror {
+    pub upstream: String,
+    /// Share of requests copied, 1 to 100.
+    #[serde(default = "default_mirror_percent")]
+    pub percent: u8,
+}
+
+fn default_mirror_percent() -> u8 {
+    100
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -2015,6 +2057,79 @@ impl Config {
                     "route '{}' uses unknown upstream '{}'",
                     r.name, r.upstream
                 ));
+            }
+            let llm_route = self
+                .llm
+                .as_ref()
+                .is_some_and(|l| l.routes.iter().any(|lr| lr.route == r.name));
+            if let Some(c) = &r.canary {
+                if self.upstream(&c.upstream).is_none() {
+                    return err(format!(
+                        "route '{}' canary uses unknown upstream '{}'",
+                        r.name, c.upstream
+                    ));
+                }
+                if c.upstream == r.upstream {
+                    return err(format!(
+                        "route '{}' canary upstream is the route's own upstream",
+                        r.name
+                    ));
+                }
+                if c.percent > 100 {
+                    return err(format!(
+                        "route '{}' canary percent must be 0 to 100",
+                        r.name
+                    ));
+                }
+                if !c.header.is_empty()
+                    && http::HeaderName::from_bytes(c.header.as_bytes()).is_err()
+                {
+                    return err(format!(
+                        "route '{}' canary header '{}' is not a header name",
+                        r.name, c.header
+                    ));
+                }
+                if crate::balance::HashOn::parse(&c.sticky_on).is_err() {
+                    return err(format!(
+                        "route '{}' canary sticky_on '{}' must be client_ip, path, consumer, \
+                         header:<name> or cookie:<name>",
+                        r.name, c.sticky_on
+                    ));
+                }
+                if llm_route {
+                    return err(format!(
+                        "route '{}' is an LLM route, which picks upstreams by model; it can't have a canary",
+                        r.name
+                    ));
+                }
+            }
+            if let Some(m) = &r.mirror {
+                if self.upstream(&m.upstream).is_none() {
+                    return err(format!(
+                        "route '{}' mirror uses unknown upstream '{}'",
+                        r.name, m.upstream
+                    ));
+                }
+                if m.upstream == r.upstream
+                    || r.canary.as_ref().is_some_and(|c| c.upstream == m.upstream)
+                {
+                    return err(format!(
+                        "route '{}' mirror upstream must not take the route's real traffic",
+                        r.name
+                    ));
+                }
+                if !(1..=100).contains(&m.percent) {
+                    return err(format!(
+                        "route '{}' mirror percent must be 1 to 100",
+                        r.name
+                    ));
+                }
+                if llm_route {
+                    return err(format!(
+                        "route '{}' is an LLM route; its requests are not mirrored",
+                        r.name
+                    ));
+                }
             }
             if let Some(h) = &r.host
                 && (h.is_empty() || h.contains('/') || (h.contains('*') && !h.starts_with("*.")))
@@ -3146,6 +3261,64 @@ listen = "127.0.0.1:8080"
             ("circuit_breaker = { trips = 1 }", "unknown field"),
         ] {
             let e = Config::from_toml(&up(extra)).unwrap_err().0;
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+    }
+
+    #[test]
+    fn canary_and_mirror_are_checked() {
+        let with = |route_extra: &str| {
+            format!(
+                "{}\n[[upstream]]\nname = \"v2\"\ntargets = [\"127.0.0.1:3001\"]\n",
+                base()
+            )
+            .replacen(
+                "upstream = \"users\"\n",
+                &format!("upstream = \"users\"\n{route_extra}\n"),
+                1,
+            )
+        };
+        let ok = with(
+            "canary = { upstream = \"v2\", percent = 10, header = \"x-canary\", sticky_on = \"cookie:sid\" }",
+        );
+        let cfg = Config::from_toml(&ok).unwrap();
+        assert!(cfg.routes.iter().any(|r| r.canary.is_some()), "{ok}");
+        assert_eq!(Config::from_toml(&cfg.to_toml().unwrap()).unwrap(), cfg);
+        let m = Config::from_toml(&with("mirror = { upstream = \"v2\" }")).unwrap();
+        assert_eq!(
+            m.routes
+                .iter()
+                .find_map(|r| r.mirror.as_ref())
+                .unwrap()
+                .percent,
+            100
+        );
+        for (extra, says) in [
+            (
+                "canary = { upstream = \"nope\", percent = 1 }",
+                "unknown upstream 'nope'",
+            ),
+            (
+                "canary = { upstream = \"users\", percent = 1 }",
+                "own upstream",
+            ),
+            ("canary = { upstream = \"v2\", percent = 101 }", "0 to 100"),
+            (
+                "canary = { upstream = \"v2\", percent = 1, header = \"a b\" }",
+                "not a header name",
+            ),
+            (
+                "canary = { upstream = \"v2\", percent = 1, sticky_on = \"ip\" }",
+                "sticky_on 'ip'",
+            ),
+            (
+                "mirror = { upstream = \"nope\" }",
+                "unknown upstream 'nope'",
+            ),
+            ("mirror = { upstream = \"users\" }", "real traffic"),
+            ("mirror = { upstream = \"v2\", percent = 0 }", "1 to 100"),
+        ] {
+            let e = Config::from_toml(&with(extra)).unwrap_err().0;
             assert!(e.contains(says), "{extra}: {e}");
         }
     }

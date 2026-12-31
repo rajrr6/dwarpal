@@ -3761,3 +3761,105 @@ fn circuit_breaker(engine: &str) {
         h.body
     );
 }
+
+/// Counts the requests it gets that carry `x-dwarpal-mirror: 1`, and
+/// answers each with "shadow".
+fn start_mirror_backend() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&seen);
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let count = Arc::clone(&count);
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                if head.contains("\r\nx-dwarpal-mirror: 1\r\n")
+                    && head.contains("connection: close")
+                {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nshadow");
+            });
+        }
+    });
+    (port, seen)
+}
+
+#[test]
+fn canary_and_mirror_core() {
+    canary_and_mirror("core");
+}
+
+#[test]
+fn canary_and_mirror_pingora() {
+    canary_and_mirror("pingora");
+}
+
+fn canary_and_mirror(engine: &str) {
+    let (stable, next) = (start_tagged_backend("stable"), start_tagged_backend("next"));
+    let (shadow, mirrored) = start_mirror_backend();
+    let gw = start_gateway(engine, stable, free_port());
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    for (name, port) in [("stable", stable), ("next", next), ("shadow", shadow)] {
+        let up = format!(
+            r#"{{"name":"{name}","targets":["127.0.0.1:{port}"],"health_check_interval_secs":0}}"#
+        );
+        let r =
+            request_with_body(gw.admin, "PUT", &format!("/api/upstreams/{name}"), &h, &up).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let route = r#"{"name":"rel","path_prefix":"/rel","upstream":"stable",
+        "canary":{"upstream":"next","percent":20,"header":"x-canary"},
+        "mirror":{"upstream":"shadow","percent":50}}"#;
+    let r = request_with_body(gw.admin, "PUT", "/api/routes/rel", &h, route).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let who = |headers: &[(&str, &str)]| request(gw.port, "GET", "/rel/x", headers).unwrap().body;
+    let to_next = (0..100).filter(|_| who(&[]) == "next").count();
+    assert_eq!(to_next, 20, "{engine}");
+    assert!(
+        (0..5).all(|_| who(&[("x-canary", "always")]) == "next"),
+        "{engine}"
+    );
+    assert!(
+        (0..5).all(|_| who(&[("x-canary", "never")]) == "stable"),
+        "{engine}"
+    );
+
+    // About half of the 110 requests were copied to the shadow (exactly 50
+    // of each 100 in turn), whose answers never reached the client.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirrored.load(Ordering::SeqCst) < 50 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(200));
+    let n = mirrored.load(Ordering::SeqCst);
+    assert!((50..=60).contains(&n), "{engine}: {n} mirrored");
+
+    // Sticky: each client stays on one side.
+    let route = r#"{"name":"rel","path_prefix":"/rel","upstream":"stable",
+        "canary":{"upstream":"next","percent":50,"sticky_on":"header:x-user"}}"#;
+    let r = request_with_body(gw.admin, "PUT", "/api/routes/rel", &h, route).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let mut sides = std::collections::HashSet::new();
+    for u in 0..20 {
+        let user = format!("u{u}");
+        let side = who(&[("x-user", &user)]);
+        assert!(
+            (0..3).all(|_| who(&[("x-user", &user)]) == side),
+            "{engine} {user}"
+        );
+        sides.insert(side);
+    }
+    assert_eq!(sides.len(), 2, "{engine}");
+}
