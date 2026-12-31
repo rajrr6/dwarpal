@@ -130,6 +130,7 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Tab | What it does |
 |---|---|
 | Overview | request totals, requests per second, 5xx rate, rate-limit and auth failures, per-route table, upstream health, live list of recent requests |
+| Projects | add, edit and delete projects (modules), choose the routes in each, and see each one's requests per second, error rate and recent failures. The project picker in the header makes every tab show one project or all of them |
 | Routes | list, add, edit and delete routes, with auth (`api_key`, `jwt` and its issuers, `mtls`) and allowed or refused addresses |
 | Upstreams | list, add, edit and delete upstreams (in-use upstreams are protected), with timeouts, retries, HTTP health checks and request signing |
 | API keys | create keys (shown once, stored as a hash), scope them to routes, delete them |
@@ -175,6 +176,7 @@ Security notes:
 | `GET /api/health` | health of every upstream target |
 | `GET /api/llm/usage` | tokens, requests and refusals per LLM route and consumer |
 | `GET /api/plugins` | each plugin with its calls and failures, and the total of plugin timeouts |
+| `PUT /api/projects/{name}` / `DELETE` | create or replace a project: `{"name", "description"?}` / remove one that has no routes left |
 | `GET /api/errors` / `GET /api/errors/{since_ms}` | the last 2000 failed requests (status 400 or above, at most 200 a second), newest first; with a time in Unix milliseconds, only those after it |
 | `GET /api/certificates` | every certificate in use: listener, names, `not_before`, `not_after` (Unix seconds) and whether it renews soon |
 | `PUT /api/routes/{name}` / `DELETE` | create or replace / remove a route |
@@ -402,6 +404,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }` |
 | | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer |
+| | `project` | the project (module) the route belongs to, one of the `[[project]]` names; empty means none |
+| `[[project]]` | `name`, `description` | a project, such as one module of a product: a group of routes the dashboard tracks and configures on its own or together with the others. A project that still has routes can't be deleted from the dashboard API |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
 | | `routes` | routes this key may call (empty = all) |
 | | `rate_limit` | replaces the route's limit for this consumer |
