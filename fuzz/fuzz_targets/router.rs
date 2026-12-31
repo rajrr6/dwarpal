@@ -30,6 +30,7 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         project: String::new(),
         canary: None,
         mirror: None,
+        idempotency: None,
     }
 }
 

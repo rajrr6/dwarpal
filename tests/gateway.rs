@@ -3979,6 +3979,187 @@ fn attackers_are_blocked(engine: &str) {
     );
 }
 
+/// A payments service: each request it gets is a new charge, answered with
+/// `charge-<n>`. A path ending in `/slow` waits a second first.
+fn start_charging_backend() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let charges = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&charges);
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let count = Arc::clone(&count);
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    while buf.len() < end + 4 + len {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    buf.drain(..end + 4 + len);
+                    if head.lines().next().is_some_and(|l| l.contains("/slow ")) {
+                        thread::sleep(Duration::from_secs(1));
+                    }
+                    let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = format!("charge-{n}");
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nX-Charge: {n}\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if s.write_all(resp.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, charges)
+}
+
+#[test]
+fn idempotency_keys_core() {
+    idempotency_keys("core");
+}
+
+#[test]
+fn idempotency_keys_pingora() {
+    idempotency_keys("pingora");
+}
+
+fn idempotency_keys(engine: &str) {
+    let (pay, charges) = start_charging_backend();
+    let dead = free_port();
+    let gw = start_gateway(engine, pay, dead);
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    let up =
+        format!(r#"{{"name":"pay","targets":["127.0.0.1:{pay}"],"health_check_interval_secs":0}}"#);
+    let r = request_with_body(gw.admin, "PUT", "/api/upstreams/pay", &h, &up).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    for (name, upstream, extra) in [
+        ("pay", "pay", ""),
+        ("strict", "pay", r#","required":true"#),
+        ("down", "dead", ""),
+    ] {
+        let route = format!(
+            r#"{{"name":"{name}","path_prefix":"/{name}","upstream":"{upstream}","idempotency":{{"ttl_secs":60{extra}}}}}"#
+        );
+        let r =
+            request_with_body(gw.admin, "PUT", &format!("/api/routes/{name}"), &h, &route).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let post = |path: &str, key: Option<&str>, body: &str| {
+        let headers: Vec<(&str, &str)> = key.map(|k| ("idempotency-key", k)).into_iter().collect();
+        request_with_body(gw.port, "POST", path, &headers, body).unwrap()
+    };
+    let header = |r: &Response, name: &str| {
+        r.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+
+    // The first request charges; its retry gets the same answer and
+    // charges nothing.
+    let first = post("/pay/charge", Some("k1"), r#"{"amount":5}"#);
+    assert_eq!(
+        (first.status, first.body.as_str()),
+        (201, "charge-1"),
+        "{engine}"
+    );
+    assert_eq!(header(&first, "idempotent-replayed"), None, "{engine}");
+    for _ in 0..3 {
+        let again = post("/pay/charge", Some("k1"), r#"{"amount":5}"#);
+        assert_eq!(
+            (again.status, again.body.as_str()),
+            (201, "charge-1"),
+            "{engine}"
+        );
+        assert_eq!(
+            header(&again, "idempotent-replayed").as_deref(),
+            Some("true"),
+            "{engine}"
+        );
+        assert_eq!(header(&again, "x-charge").as_deref(), Some("1"), "{engine}");
+        assert_eq!(
+            header(&again, "content-type").as_deref(),
+            Some("text/plain"),
+            "{engine}"
+        );
+    }
+    assert_eq!(charges.load(Ordering::SeqCst), 1, "{engine}");
+
+    // The same key for another request is refused; a new key charges.
+    let other = post("/pay/charge", Some("k1"), r#"{"amount":6}"#);
+    assert_eq!(other.status, 422, "{engine}: {}", other.body);
+    assert!(other.body.contains("idempotency_key_reused"), "{engine}");
+    assert_eq!(
+        post("/pay/charge", Some("k2"), r#"{"amount":6}"#).body,
+        "charge-2",
+        "{engine}"
+    );
+    // Without a key, every request goes through.
+    assert_eq!(post("/pay/charge", None, "{}").body, "charge-3", "{engine}");
+
+    // While the first is in progress, a retry is told to wait.
+    let port = gw.port;
+    let slow = thread::spawn(move || {
+        request_with_body(
+            port,
+            "POST",
+            "/pay/slow",
+            &[("idempotency-key", "k3")],
+            "{}",
+        )
+        .unwrap()
+    });
+    thread::sleep(Duration::from_millis(300));
+    let busy = post("/pay/slow", Some("k3"), "{}");
+    assert_eq!(busy.status, 409, "{engine}: {}", busy.body);
+    assert!(busy.body.contains("idempotency_key_in_use"), "{engine}");
+    assert_eq!(slow.join().unwrap().body, "charge-4", "{engine}");
+    assert_eq!(
+        post("/pay/slow", Some("k3"), "{}").body,
+        "charge-4",
+        "{engine}"
+    );
+
+    // A route that needs keys refuses requests without one.
+    let r = post("/strict/charge", None, "{}");
+    assert_eq!(r.status, 400, "{engine}: {}", r.body);
+    assert!(r.body.contains("idempotency_key_required"), "{engine}");
+    let r = post("/strict/charge", Some("has space"), "{}");
+    assert_eq!(r.status, 400, "{engine}: {}", r.body);
+
+    // A request that never reached a target frees its key for a retry.
+    for _ in 0..2 {
+        let r = post("/down/charge", Some("k4"), "{}");
+        assert!(
+            r.status == 502 || r.status == 503,
+            "{engine}: {} {}",
+            r.status,
+            r.body
+        );
+    }
+    assert_eq!(charges.load(Ordering::SeqCst), 4, "{engine}");
+}
+
 /// A keep-alive backend that answers its first request at once and then
 /// never answers, counting the request heads it reads.
 fn start_answers_once_backend() -> (u16, Arc<AtomicUsize>) {

@@ -85,6 +85,8 @@ pub struct Ctx {
     canary: bool,
     /// A copy of this request went to the route's mirror.
     mirrored: bool,
+    /// The answer to keep for this request's idempotency key.
+    idem: Option<crate::idempotency::Recorder>,
 }
 
 impl Ctx {
@@ -288,6 +290,99 @@ impl Gateway {
         Ok(false)
     }
 
+    /// A request with an idempotency key: reads its body whole, then sends
+    /// it on as a first request, answers it from the first one, or refuses
+    /// it. Also does `read_for_signing`'s work, as the body is read once.
+    async fn idempotency(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        i: &crate::config::Idempotency,
+        key: &str,
+    ) -> Result<bool> {
+        use crate::idempotency::Begin;
+        let rt = Arc::clone(&ctx.rt);
+        let sign = ctx
+            .upstream_name()
+            .and_then(|n| rt.cfg.upstream(n))
+            .filter(|u| u.sign_body);
+        let max = sign
+            .map_or(i.max_body_bytes, |u| {
+                u.sign_body_max_bytes.min(i.max_body_bytes)
+            })
+            .min(PINGORA_LLM_BODY);
+        session.enable_retry_buffering();
+        let mut body = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > max {
+                let message = format!("the request body is larger than {max} bytes");
+                return self
+                    .respond_json(session, ctx, 413, "body_too_large", &message, &[])
+                    .await;
+            }
+        }
+        if sign.is_some() {
+            ctx.body_digest = Some(crate::signing::content_digest(&body));
+            ctx.signed_body_len = Some(body.len());
+        }
+        let req = session.req_header();
+        let target = req.uri.path_and_query().map_or("/", |p| p.as_str());
+        let fp = crate::idempotency::fingerprint(req.method.as_str(), target, &body);
+        let route = ctx.route().map_or("", |r| r.name.as_str());
+        let scope = match (&ctx.consumer, &ctx.consumer_auth) {
+            (Some(c), Some(how)) => format!("{route}|{how}:{c}"),
+            (Some(c), None) => format!("{route}|{c}"),
+            _ => format!(
+                "{route}|ip:{}",
+                ctx.client_ip.map(|ip| ip.to_string()).unwrap_or_default()
+            ),
+        };
+        let ttl = std::time::Duration::from_secs(i.ttl_secs);
+        let (status, error, message) = match self.shared.idempotency.begin(&scope, key, fp, ttl) {
+            Begin::Go(t) => {
+                ctx.idem = Some(crate::idempotency::Recorder::new(t, i.max_body_bytes));
+                return Ok(false);
+            }
+            Begin::Replay(a) => {
+                ctx.outcome = "idempotent_replay";
+                let mut h = ResponseHeader::build(a.status, Some(a.headers.len() + 3))?;
+                for (k, v) in &a.headers {
+                    h.append_header(k.clone(), v.as_str())?;
+                }
+                h.insert_header(crate::idempotency::REPLAYED, "true")?;
+                h.insert_header("content-length", a.body.len().to_string())?;
+                h.insert_header("x-request-id", ctx.request_id.as_str())?;
+                let end = a.body.is_empty();
+                session.write_response_header(Box::new(h), end).await?;
+                if !end {
+                    session
+                        .write_response_body(Some(Bytes::from(a.body.clone())), true)
+                        .await?;
+                }
+                return Ok(true);
+            }
+            Begin::InProgress => (
+                409,
+                "idempotency_key_in_use",
+                "a request with this idempotency key is still in progress; retry later",
+            ),
+            Begin::Unknown => (
+                409,
+                "idempotency_outcome_unknown",
+                "a request with this idempotency key reached the upstream but its answer was lost, \
+                 so it may have been carried out; check before retrying with a new key",
+            ),
+            Begin::Mismatch => (
+                422,
+                "idempotency_key_reused",
+                "this idempotency key was used for a different request",
+            ),
+        };
+        self.respond_json(session, ctx, status, error, message, &[])
+            .await
+    }
+
     async fn llm_check(
         &self,
         session: &mut Session,
@@ -423,6 +518,7 @@ impl ProxyHttp for Gateway {
             answered: false,
             canary: false,
             mirrored: false,
+            idem: None,
         }
     }
 
@@ -816,6 +912,37 @@ impl ProxyHttp for Gateway {
             let key = balance_key(sticky.as_ref(), req, ctx);
             ctx.canary = crate::balance::to_canary(c, header, &key);
         }
+        if let Some(i) = &route.idempotency
+            && i.methods
+                .iter()
+                .any(|m| m == session.req_header().method.as_str())
+            && !session.is_upgrade_req()
+        {
+            let sent = session
+                .req_header()
+                .headers
+                .get(i.header.as_str())
+                .map(|v| v.as_bytes().trim_ascii().to_vec());
+            match sent {
+                Some(k) if crate::idempotency::valid_key(&k) => {
+                    let key = String::from_utf8_lossy(&k).into_owned();
+                    return self.idempotency(session, ctx, i, &key).await;
+                }
+                Some(_) => {
+                    let message = format!("{} must be 1 to 255 visible ASCII characters", i.header);
+                    return self
+                        .respond_json(session, ctx, 400, "bad_idempotency_key", &message, &[])
+                        .await;
+                }
+                None if i.required => {
+                    let message = format!("this route needs an {} header", i.header);
+                    return self
+                        .respond_json(session, ctx, 400, "idempotency_key_required", &message, &[])
+                        .await;
+                }
+                None => {}
+            }
+        }
         if let Some(llm) = &rt.llm
             && llm.applies_to(&route.name)
         {
@@ -1138,7 +1265,28 @@ impl ProxyHttp for Gateway {
     ) -> Result<()> {
         ctx.answered = true;
         ctx.record_target(Some(upstream_response.status.as_u16()));
+        if let Some(r) = &mut ctx.idem {
+            r.head(
+                upstream_response.status.as_u16(),
+                upstream_response.headers.iter().filter_map(|(n, v)| {
+                    Some((n.as_str().to_string(), v.to_str().ok()?.to_string()))
+                }),
+            );
+        }
         Ok(())
+    }
+
+    fn upstream_response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Ctx,
+    ) -> Result<Option<std::time::Duration>> {
+        if let (Some(r), Some(b)) = (&mut ctx.idem, body.as_ref()) {
+            r.feed(b);
+        }
+        Ok(None)
     }
 
     async fn response_filter(
@@ -1266,6 +1414,27 @@ impl ProxyHttp for Gateway {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
+        if let Some(mut r) = ctx.idem.take() {
+            match e {
+                None if ctx.answered => r.finish(),
+                // Nothing reached a target: the key is free again.
+                Some(e)
+                    if !ctx.answered
+                        && matches!(
+                            e.etype(),
+                            pingora::ErrorType::ConnectRefused
+                                | pingora::ErrorType::ConnectTimedout
+                                | pingora::ErrorType::HTTPStatus(503)
+                        ) =>
+                {
+                    if let Some(t) = r.ticket.take() {
+                        t.release();
+                    }
+                }
+                // Dropped: the outcome is unknown.
+                _ => {}
+            }
+        }
         if let (Some(t), Some(llm)) = (ctx.llm.take(), ctx.rt.llm.as_ref()) {
             llm.finish(t);
         }

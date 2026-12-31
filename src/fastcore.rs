@@ -1635,6 +1635,7 @@ async fn prepare<'r>(
                 headers: a.headers,
                 body: a.body,
                 reuse: can_reuse,
+                outcome: "plugin",
             });
         }
         plugin = Some(action);
@@ -1651,6 +1652,42 @@ async fn prepare<'r>(
             });
     let target_str = plugin_target.as_deref().unwrap_or(target_str);
 
+    // An idempotency key, on a route that takes them.
+    let mut idem_key = None;
+    if let Some(i) = &route.idempotency
+        && i.methods.iter().any(|m| m.as_bytes() == method)
+        && upgrade_to.is_none()
+    {
+        let sent = head
+            .hdrs
+            .iter()
+            .find(|h| eq_ic(slice(b, h.name), &i.header))
+            .map(|h| slice(b, h.value).trim_ascii());
+        match sent {
+            Some(k) if crate::idempotency::valid_key(k) => {
+                idem_key = Some(String::from_utf8_lossy(k).into_owned());
+            }
+            Some(_) => {
+                return Plan::Answer(Answer::Refused {
+                    status: 400,
+                    error: "bad_idempotency_key",
+                    message: format!("{} must be 1 to 255 visible ASCII characters", i.header),
+                    extra: Vec::new(),
+                    reuse: false,
+                });
+            }
+            None if i.required => {
+                return Plan::Answer(Answer::Refused {
+                    status: 400,
+                    error: "idempotency_key_required",
+                    message: format!("this route needs an {} header", i.header),
+                    extra: Vec::new(),
+                    reuse: false,
+                });
+            }
+            None => {}
+        }
+    }
     // What a hash upstream or a sticky canary keys this request on.
     let key_for = |on: Option<&HashOn>| -> Vec<u8> {
         match on {
@@ -1809,7 +1846,10 @@ async fn prepare<'r>(
         t.write_headers(out);
     }
     // A route whose upstream signs bodies is signed once the body is read.
-    let whole_body = !llm && upgrade_to.is_none() && up_cfg.is_some_and(|u| u.sign_body);
+    // A request with an idempotency key is read whole too, to tell it
+    // apart from another request with the same key.
+    let whole_body =
+        !llm && upgrade_to.is_none() && (up_cfg.is_some_and(|u| u.sign_body) || idem_key.is_some());
     if let Some(secret) = rt.signers.get(up_name)
         && !whole_body
     {
@@ -1852,6 +1892,7 @@ async fn prepare<'r>(
         llm,
         whole_body,
         plugins,
+        idem_key,
     })
 }
 
@@ -1968,12 +2009,14 @@ enum Answer {
         extra: Vec<(&'static str, String)>,
         reuse: bool,
     },
-    /// A plugin's own answer.
+    /// A plugin's own answer, or a kept idempotent answer, as `outcome`
+    /// says.
     Plugin {
         status: u16,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
         reuse: bool,
+        outcome: &'static str,
     },
     /// An error whose message is made for this request, such as an LLM
     /// token limit's.
@@ -2049,6 +2092,8 @@ struct Forward<'r> {
     whole_body: bool,
     /// Plugins run on this route's responses.
     plugins: bool,
+    /// The request's idempotency key, on a route that takes them.
+    idem_key: Option<String>,
 }
 
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
@@ -2105,9 +2150,10 @@ async fn answer_h1<C: AsyncWrite + Unpin>(
             headers,
             body,
             reuse,
+            outcome,
         } => {
             log.status = *status;
-            log.outcome = "plugin";
+            log.outcome = outcome;
             let mut out = Vec::with_capacity(256 + body.len());
             let _ = write!(
                 out,
@@ -2350,9 +2396,22 @@ async fn body_gate<R: AsyncRead + Unpin>(
     src: &mut R,
     log: &mut ReqLog,
     rt: &Runtime,
-) -> Result<crate::signing::BodyPermit, Answer> {
+    shared: &Shared,
+) -> Result<
+    (
+        crate::signing::BodyPermit,
+        Option<crate::idempotency::Recorder>,
+    ),
+    Answer,
+> {
     let route = &rt.cfg.routes[log.route.expect("a forwarded request has a route")];
-    let max = f.up.map_or(0, |u| u.sign_body_max_bytes);
+    let idem = route.idempotency.as_ref().filter(|_| f.idem_key.is_some());
+    let max = match (f.up.filter(|u| u.sign_body), idem) {
+        (Some(u), Some(i)) => u.sign_body_max_bytes.min(i.max_body_bytes),
+        (Some(u), None) => u.sign_body_max_bytes,
+        (None, Some(i)) => i.max_body_bytes,
+        (None, None) => f.up.map_or(0, |u| u.sign_body_max_bytes),
+    };
     let room = match f.framing {
         Framing::None => 0,
         Framing::Length(n) => usize::try_from(n).unwrap_or(usize::MAX).min(max),
@@ -2401,7 +2460,87 @@ async fn body_gate<R: AsyncRead + Unpin>(
         f.framing != Framing::None,
     );
     f.framing = Framing::None;
-    Ok(permit)
+    let (Some(i), Some(key)) = (idem, f.idem_key.as_deref()) else {
+        return Ok((permit, None));
+    };
+    // The request as the upstream gets it: method, path and query, body.
+    let line = c.out.split(|&b| b == b'\r').next().unwrap_or(b"");
+    let target = String::from_utf8_lossy(line.split(|&b| b == b' ').nth(1).unwrap_or(b"/"));
+    let fp = crate::idempotency::fingerprint(method, &target, &body);
+    let scope = idem_scope(&route.name, log, &c.client_ip);
+    idem_begin(shared, &scope, key, fp, i).map(|r| (permit, r))
+}
+
+/// An idempotent request whose exchange failed: a key whose request never
+/// reached a target (every connection refused or timed out) is free again;
+/// any other failure leaves its outcome unknown.
+fn idem_failed(idem: Option<crate::idempotency::Recorder>, e: &io::Error) {
+    if let Some(mut r) = idem
+        && let Some(t) = r.ticket.take()
+        && (e.kind() == io::ErrorKind::ConnectionRefused || e.to_string() == "connect timed out")
+    {
+        t.release();
+    }
+}
+
+/// Whose keys a request's key is among: the route and the consumer, or the
+/// client address on a route without sign-in.
+fn idem_scope(route: &str, log: &ReqLog, client_ip: &str) -> String {
+    match (&log.consumer, &log.consumer_auth) {
+        (Some(c), Some(how)) => format!("{route}|{how}:{c}"),
+        (Some(c), None) => format!("{route}|{c}"),
+        _ => format!("{route}|ip:{client_ip}"),
+    }
+}
+
+/// Looks a key up: a recorder for a first request, or the answer for one
+/// seen before.
+fn idem_begin(
+    shared: &Shared,
+    scope: &str,
+    key: &str,
+    fp: [u8; 32],
+    i: &crate::config::Idempotency,
+) -> Result<Option<crate::idempotency::Recorder>, Answer> {
+    use crate::idempotency::Begin;
+    let ttl = Duration::from_secs(i.ttl_secs);
+    let conflict = |status, error, message: &str| Answer::Refused {
+        status,
+        error,
+        message: message.to_string(),
+        extra: Vec::new(),
+        reuse: false,
+    };
+    match shared.idempotency.begin(scope, key, fp, ttl) {
+        Begin::Go(t) => Ok(Some(crate::idempotency::Recorder::new(t, i.max_body_bytes))),
+        Begin::Replay(a) => {
+            let mut headers = a.headers.clone();
+            headers.push((crate::idempotency::REPLAYED.to_string(), "true".to_string()));
+            Err(Answer::Plugin {
+                status: a.status,
+                headers,
+                body: a.body.clone(),
+                reuse: false,
+                outcome: "idempotent_replay",
+            })
+        }
+        Begin::InProgress => Err(conflict(
+            409,
+            "idempotency_key_in_use",
+            "a request with this idempotency key is still in progress; retry later",
+        )),
+        Begin::Unknown => Err(conflict(
+            409,
+            "idempotency_outcome_unknown",
+            "a request with this idempotency key reached the upstream but its answer was lost, \
+             so it may have been carried out; check before retrying with a new key",
+        )),
+        Begin::Mismatch => Err(conflict(
+            422,
+            "idempotency_key_reused",
+            "this idempotency key was used for a different request",
+        )),
+    }
 }
 
 /// The target of an LLM request whose route's own upstream had no healthy
@@ -2732,6 +2871,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     };
     let client_minor = head.minor;
     let mut llm_guard = None;
+    let mut idem = None;
     // Room held for a signed body until the request is done.
     let mut _sign_permit = None;
     if f.llm {
@@ -2757,8 +2897,11 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             .unwrap_or("")
             .to_string();
         c.buf.advance(head.len);
-        match body_gate(c, &mut f, &method, client, log, rt).await {
-            Ok(p) => _sign_permit = Some(p),
+        match body_gate(c, &mut f, &method, client, log, rt, shared).await {
+            Ok((p, r)) => {
+                _sign_permit = Some(p);
+                idem = r;
+            }
             Err(a) => {
                 answer_h1(client, log, &a).await?;
                 return Ok(Next::Close);
@@ -2820,6 +2963,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         }
         Err(e) => {
             log.error = Some(e.to_string());
+            idem_failed(idem, &e);
             answer_h1(client, log, &Answer::upstream_failure(&e)).await?;
             return Ok(Next::Close);
         }
@@ -2882,6 +3026,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     log.status = resp.status;
     if let Some(g) = &mut llm_guard {
         g.observe(resp.status, ub, &resp.hdrs);
+    }
+    if let Some(r) = &mut idem {
+        r.head(resp.status, owned_headers(ub, &resp.hdrs).into_iter());
     }
     let mut plugin = None;
     if plugins && resp.status != 101 {
@@ -2989,6 +3136,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             if let Some(g) = &mut llm_guard {
                 g.feed(&c.ubuf[..n as usize]);
             }
+            if let Some(r) = &mut idem {
+                r.feed(&c.ubuf[..n as usize]);
+            }
             c.out.extend_from_slice(&c.ubuf[..n as usize]);
             c.ubuf.advance(n as usize);
             Framing::None
@@ -2996,9 +3146,13 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         f => f,
     };
     client.write_all(&c.out).await?;
+    let tap = f_llm || idem.is_some();
     let mut feed = |d: &[u8]| {
         if let Some(g) = &mut llm_guard {
             g.feed(d);
+        }
+        if let Some(r) = &mut idem {
+            r.feed(d);
         }
     };
     copy_body(
@@ -3009,9 +3163,12 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         up_times(up).1,
         rechunk,
         false,
-        if f_llm { Some(&mut feed) } else { None },
+        if tap { Some(&mut feed) } else { None },
     )
     .await?;
+    if let Some(r) = idem {
+        r.finish();
+    }
 
     // Return the upstream connection only when it is clean.
     if up_keepalive && c.ubuf.is_empty() {
@@ -3285,11 +3442,12 @@ async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> 
         status,
         headers,
         body,
+        outcome,
         ..
     } = a
     {
         log.status = *status;
-        log.outcome = "plugin";
+        log.outcome = outcome;
         let mut resp = http::Response::builder().status(*status);
         for (k, v) in headers {
             if k != "x-request-id" {
@@ -3368,12 +3526,12 @@ async fn mux_body<R: Responder>(
     upstream: &mut Up,
     ubuf: &mut BytesMut,
     out: &mut R,
-    mut llm: Option<&mut LlmGuard<'_>>,
+    mut tap: Tap<'_>,
     read_in: Duration,
 ) -> io::Result<()> {
     let mut feed = |d: &[u8]| {
-        if let Some(g) = llm.as_mut() {
-            g.feed(d);
+        if let Some(t) = tap.as_mut() {
+            t(d);
         }
     };
     match framing {
@@ -3584,6 +3742,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
         finished: false,
     };
     let mut llm_guard = None;
+    let mut idem = None;
     let mut _sign_permit = None;
     if f.llm {
         let path = log.path.clone();
@@ -3603,8 +3762,21 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             Err(a) => return answer_mux(&mut respond, log, &a).await,
         }
     } else if f.whole_body {
-        match body_gate(&mut c, &mut f, parts.method.as_str(), &mut src, log, rt).await {
-            Ok(p) => _sign_permit = Some(p),
+        match body_gate(
+            &mut c,
+            &mut f,
+            parts.method.as_str(),
+            &mut src,
+            log,
+            rt,
+            shared,
+        )
+        .await
+        {
+            Ok((p, r)) => {
+                _sign_permit = Some(p);
+                idem = r;
+            }
             Err(a) => return answer_mux(&mut respond, log, &a).await,
         }
     }
@@ -3634,6 +3806,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
         }
         Err(e) => {
             log.error = Some(e.to_string());
+            idem_failed(idem, &e);
             return answer_mux(&mut respond, log, &Answer::upstream_failure(&e)).await;
         }
     };
@@ -3675,6 +3848,9 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
     log.status = resp.status;
     if let Some(g) = &mut llm_guard {
         g.observe(resp.status, ub, &resp.hdrs);
+    }
+    if let Some(r) = &mut idem {
+        r.head(resp.status, owned_headers(ub, &resp.hdrs).into_iter());
     }
     let mut plugin = None;
     if f.plugins {
@@ -3733,19 +3909,31 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
     let end = matches!(rframing, Framing::None | Framing::Length(0));
     respond.head(out, end).await?;
     c.ubuf.advance(resp.len);
+    let tap = llm_guard.is_some() || idem.is_some();
+    let mut feed = |d: &[u8]| {
+        if let Some(g) = &mut llm_guard {
+            g.feed(d);
+        }
+        if let Some(r) = &mut idem {
+            r.feed(d);
+        }
+    };
     if !end
         && let Err(e) = mux_body(
             rframing,
             &mut upstream,
             &mut c.ubuf,
             &mut respond,
-            llm_guard.as_mut(),
+            if tap { Some(&mut feed) } else { None },
             up_times(f.up).1,
         )
         .await
     {
         respond.abort();
         return Err(e);
+    }
+    if let Some(r) = idem {
+        r.finish();
     }
     if up_keepalive && c.ubuf.is_empty() {
         worker.give_back(target, f.sni, upstream);
