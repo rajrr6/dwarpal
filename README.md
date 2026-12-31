@@ -314,7 +314,7 @@ Security notes:
 | `POST /api/reload` | re-read the config file |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
 | `GET /api/users` / `PUT /api/users/{email}` / `DELETE` | list / add or change (`{"name"?, "role"?, "projects"?}`) / remove dashboard users |
-| `GET /api/audit` | who changed what, newest first (Auditor, Security, Admin and Owner) |
+| `GET /api/audit` | who changed what, newest first (Auditor, Security, Admin and Owner). Kept in memory (the last 2,000) and printed to stdout; set `[admin] audit_file = "/var/lib/dwarpal/audit.jsonl"` to also append each entry to a file (owner-only) that is read back at start, so history outlives a restart |
 | `POST /api/logout` | end a sign-in session |
 
 A call the caller's role doesn't allow gets `403` with the permission it

@@ -65,6 +65,15 @@ pub struct AdminApp {
 
 impl AdminApp {
     pub fn new(shared: Arc<Shared>) -> AdminApp {
+        if let Some(path) = shared
+            .current()
+            .cfg
+            .admin
+            .as_ref()
+            .and_then(|a| a.audit_file.clone())
+        {
+            open_audit_file(&path);
+        }
         AdminApp {
             shared,
             sso: crate::sso::Sso::default(),
@@ -86,6 +95,44 @@ struct Actor {
 
 tokio::task_local! {
     static ACTOR: Actor;
+}
+
+/// The file history is appended to, when `admin.audit_file` is set.
+fn audit_file() -> &'static Mutex<Option<std::fs::File>> {
+    static FILE: std::sync::OnceLock<Mutex<Option<std::fs::File>>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| Mutex::new(None))
+}
+
+/// Opens the history file for appending (owner-only when new) and loads
+/// its last entries into the History tab. A file that can't be opened is
+/// reported on stderr; history then stays in memory.
+fn open_audit_file(path: &str) {
+    use std::io::BufRead;
+    if let Ok(f) = std::fs::File::open(path) {
+        let mut kept = VecDeque::new();
+        for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if kept.len() >= AUDIT_KEEP {
+                    kept.pop_front();
+                }
+                kept.push_back(v);
+            }
+        }
+        *audit_log().lock().unwrap() = kept;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(f) => *audit_file().lock().unwrap() = Some(f),
+        Err(e) => {
+            eprintln!("dwarpal: cannot open admin.audit_file {path}: {e}; history stays in memory")
+        }
+    }
 }
 
 fn audit_log() -> &'static Mutex<VecDeque<Value>> {
@@ -326,6 +373,9 @@ fn audit_as(
     entry["projects"] = json!(actor.map(|a| a.projects.clone()).unwrap_or_default());
     if let Value::Object(m) = &mut entry {
         m.remove("kind");
+    }
+    if let Some(f) = audit_file().lock().unwrap().as_mut() {
+        let _ = writeln!(f, "{entry}");
     }
     let mut log = audit_log().lock().unwrap();
     if log.len() >= AUDIT_KEEP {

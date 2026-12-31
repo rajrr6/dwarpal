@@ -1435,6 +1435,11 @@ pub struct AdminConfig {
     /// Entra ID, Okta, Keycloak or Auth0. Off when missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sso: Option<SsoConfig>,
+    /// A file the change history (who changed what, sign-ins, refusals) is
+    /// appended to, one JSON line each, so it outlives a restart; the
+    /// History tab reads its last 2,000 lines at start. Read at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_file: Option<String>,
     /// How long a dashboard sign-in lasts, in hours.
     #[serde(
         default = "default_session_hours",
