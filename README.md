@@ -24,6 +24,10 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   differently (`..`, `//`, `;`, `%2F`, needless `%` escapes) is refused with
   400, so a route's key check can't be stepped around. Two routes whose
   prefixes differ only by case (`/Api` and `/api`) are refused in config.
+- **Request shaping per route:** CORS with preflights answered before
+  sign-in, headers set, removed or renamed both ways, regex path rewrites,
+  redirects (including HTTP to HTTPS), a request body size limit and
+  brotli or gzip compression of answers.
 - **Headers the gateway sets can't be forged.** A client's copy of the key,
   consumer, request id and forwarding headers is dropped, under the
   underscore spelling too (`x_consumer_name`), which many upstreams read as
@@ -721,6 +725,13 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `total_rate_limit` | one limit for the whole route, shared by every caller, on top of each caller's own; a caller it refuses keeps its own token |
 | | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer, or read past `server.trusted_proxies` |
 | | `project` | the project (module) the route belongs to, one of the `[[project]]` names; empty means none |
+| | `cors` | browser cross-origin access: `allow_origins` (exact, `https://*.example.com`, or `"*"` without credentials), `allow_methods`, `allow_headers`, `expose_headers`, `allow_credentials`, `max_age_secs` (default `600`). Preflights are answered by the gateway before any sign-in, and the gateway's own errors (401, 429) carry the CORS headers so a browser's script can read them. The upstream's own `access-control-*` headers are replaced |
+| | `request_headers`, `response_headers` | `set = { name = "value" }`, `remove = [..]`, `rename = { old = "new" }`. Request values may use `$consumer`, `$client_ip`, `$request_id` and `$route`. Headers the gateway writes itself (the key, consumer, request id, forwarding, framing and `host`) can't be changed. A plugin on the same route runs after and wins |
+| | `rewrite` | `{ from = "regex", to = "/path/$1" }`: rewrites the path sent upstream (after `strip_prefix`); the query stays. A path that doesn't match goes as it is, and a result the router would refuse (such as `//`) gets 400 |
+| | `redirect` | `{ to = "https://new.example.com$rest", status = 308 }`: answer every request with a redirect. `$host`, `$path` and `$rest` (the path after `path_prefix`) are filled in and the query is kept. Status 301, 302, 303, 307 or 308 (default) |
+| | `https_only` | redirect plain HTTP requests to the same URL over HTTPS with 308, which keeps the method and body |
+| | `compress` | `{ min_bytes = 1024, types = [] }`: compress answers for clients that accept it, brotli or gzip on the core engine (gzip on Pingora). Only uncompressed bodies of the listed types (default text, JSON, JavaScript, XML, SVG, `+json`, `+xml`) at least `min_bytes` long, never a `206`, a `no-transform` answer or an HTTP/1.0 client. The body goes chunked, `vary: accept-encoding` is added and a strong ETag turns weak. Each piece is flushed, so streamed answers still stream |
+| | `max_body_bytes` | largest request body the route takes; past it, 413. A chunked body is counted before any of it goes upstream (the core engine reads it whole, up to the limit) |
 | `[[project]]` | `name`, `description` | a project, such as one module of a product: a group of routes the dashboard tracks and configures on its own or together with the others. A project that still has routes can't be deleted from the dashboard API |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
 | | `routes` | routes this key may call (empty = all) |

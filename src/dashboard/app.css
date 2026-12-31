@@ -265,6 +265,17 @@ button:disabled { opacity: .6; cursor: default; }
   .toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
 }
 
+/* ---- request shaping, in the route form --------------------------------- */
+details.shaping { grid-column: 1 / -1; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 14px; }
+details.shaping > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--fg); padding: 4px 0; }
+details.shaping[open] > summary { margin-bottom: 8px; }
+.shaping-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px 16px; }
+.shaping-grid h4 { grid-column: 1 / -1; margin: 8px 0 0; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.grid textarea {
+  font: inherit; font-family: var(--mono); font-size: 13px; font-weight: 400; padding: 8px 10px; resize: vertical;
+  border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--card); color: var(--fg); width: 100%;
+}
+.grid textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 /* Policies tab */
 .policy-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; margin-top: 8px; align-items: start; }
 .policy-card .grid { grid-template-columns: 1fr 1fr; border: none; padding: 0; box-shadow: none; background: none; }
