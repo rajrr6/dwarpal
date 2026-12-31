@@ -128,6 +128,14 @@ rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route'
 # above = 5
 # window_secs = 300
 #
-# Attack detection, emailed through [alerts.email]. Also on the Security tab.
+# How often attacks are emailed through [alerts.email].
 # [alerts.attacks]
+# email_every_secs = 300
+
+# Policies: settings for every route ([policy]) or a project's routes
+# ([project.policy]), from a template (open, standard, strict, internal or
+# your own [[policy_template]]). Also on the dashboard's Policies tab.
+# [policy]
+# template = "standard"                 # block high-severity attacks, 100 req/s per client
+# [policy.attacks]
 # brute_force = 20                      # auth failures from one client per minute
