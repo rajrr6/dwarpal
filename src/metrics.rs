@@ -39,6 +39,27 @@ fn header(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# TYPE {name} {kind}");
 }
 
+/// Adds whether each alert rule is firing. Nothing without rules.
+fn render_alerts(out: &mut String, rules: &[(String, bool)]) {
+    if rules.is_empty() {
+        return;
+    }
+    header(
+        out,
+        "dwarpal_alert_firing",
+        "gauge",
+        "1 while the alert rule is firing, else 0.",
+    );
+    for (rule, firing) in rules {
+        let _ = writeln!(
+            out,
+            "dwarpal_alert_firing{{rule=\"{}\"}} {}",
+            label(rule),
+            u8::from(*firing)
+        );
+    }
+}
+
 /// Renders every metric. `engine` names the proxy engine; `in_flight` is
 /// the number of requests being served, where the engine counts them.
 pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64>) -> String {
@@ -209,7 +230,8 @@ impl ServeHttp for MetricsApp {
             if req.method == http::Method::GET && req.uri.path() == "/metrics" {
                 let rt = self.shared.current();
                 let snap = self.shared.stats.snapshot();
-                let text = render(&rt, &snap, self.engine, self.in_flight.map(|f| f()));
+                let mut text = render(&rt, &snap, self.engine, self.in_flight.map(|f| f()));
+                render_alerts(&mut text, &self.shared.alerts.firing());
                 (200, CONTENT_TYPE, text.into_bytes())
             } else {
                 (404, "text/plain", b"not found\n".to_vec())
@@ -226,6 +248,16 @@ impl ServeHttp for MetricsApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_rules_are_a_gauge() {
+        let mut out = String::new();
+        render_alerts(&mut out, &[]);
+        assert!(out.is_empty());
+        render_alerts(&mut out, &[("a".into(), true), ("b".into(), false)]);
+        assert!(out.contains("dwarpal_alert_firing{rule=\"a\"} 1\n"));
+        assert!(out.contains("dwarpal_alert_firing{rule=\"b\"} 0\n"));
+    }
     use crate::config::Config;
     use crate::stats::{Event, Stats};
 

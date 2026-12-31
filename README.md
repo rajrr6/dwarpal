@@ -72,6 +72,9 @@ controls and payments-grade security built in rather than bolted on.
   and hosted services). A caller's W3C `traceparent` is continued and the
   upstream gets the gateway's span as its parent, so a request shows as one
   trace from client to service.
+- **Alerts by email** (`[alerts]`): rules on error rate, latency, traffic,
+  refused requests and upstream health, sent over SMTP when they fire and
+  when they resolve. See [Alerts](#alerts).
 - **Structured access logs**, one JSON line per request, with a request id that
   is passed to the upstream and returned to the client. Query strings, keys and
   bodies are never logged. Gateway errors, including failed upstreams, are
@@ -137,6 +140,7 @@ with its `sha256` line (see the commented-out section in the example), and open
 | LLM | each LLM route's token limits, providers (and whether each key variable is set) and redaction, plus tokens used per route and key |
 | Plugins | each plugin's routes, hooks, fuel and timeout, with calls, failures and timeouts |
 | Observability | live charts of requests per second by status class, latency (p50, p95, p99) and refused or failed requests, for all routes or one, over the last 1, 5 or 15 minutes, with a per-route table of the same window |
+| Alerts | email settings with a test button, add, edit and delete alert rules, each rule's value and state now, and the last 100 alerts with how their email went |
 | Settings | version, config file path, reload from file, metrics, tracing, the rate-limit store and every certificate with its names and dates |
 
 Security notes:
@@ -182,11 +186,62 @@ Security notes:
 | `PUT /api/keys/{name}` / `DELETE` | replace a key's routes and limit: `{"routes", "rate_limit"?}`, `routes` required (`[]` means every `api_key` route) / remove it |
 | `POST /api/invites` | invite an API user to the portal: `{"name", "routes"?, "rate_limit"?, "expires_in_hours"?}` (default 72, at most 720); returns the link once |
 | `GET /api/invites` / `DELETE /api/invites/{name}` | list open invites / cancel one |
+| `GET /api/alerts` | alert rules with their state and value, recent alerts, and the email settings (only whether the password is set) |
+| `PUT /api/alerts/rules/{name}` / `DELETE` | create or replace / remove an alert rule, with the fields of `[[alerts.rule]]` |
+| `POST /api/alerts/test` | send a test email and wait for the SMTP server's answer |
 | `POST /api/reload` | re-read the config file |
 
 ```sh
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9901/api/stats
 ```
+
+## Alerts
+
+Alert rules watch the gateway's own counters and upstream health. Each rule
+sends one email when it starts firing and one when it resolves.
+
+```toml
+[alerts.email]
+smtp_host = "smtp.example.com"     # port 587 with STARTTLS by default
+username = "alerts@example.com"
+password_env = "SMTP_PASSWORD"     # the password itself stays out of this file
+from = "Dwarpal <alerts@example.com>"
+to = ["oncall@example.com"]
+
+[[alerts.rule]]
+name = "high-errors"
+metric = "error_rate"              # percent of requests answered 5xx
+above = 5
+window_secs = 300
+
+[[alerts.rule]]
+name = "target-down"
+metric = "unhealthy_targets"
+above = 0
+repeat_minutes = 60                # send again every hour while it lasts
+```
+
+| Metric | Value |
+|---|---|
+| `error_rate`, `client_error_rate` | percent of requests answered 5xx, or 4xx |
+| `latency_p95_ms`, `latency_p99_ms` | latency percentile in milliseconds, estimated from buckets that end at 10 s |
+| `requests_per_second` | average over the window; use `below` to catch traffic stopping |
+| `rate_limited`, `auth_failed`, `upstream_errors` | number of such requests in the window |
+| `unhealthy_targets` | upstream targets the health checks mark down now |
+
+- Rules can be added and changed on the dashboard's Alerts tab. Email settings
+  are read from the config file; reload it after a change, then use **Send a
+  test email**. Changing the password variable itself needs a restart.
+- Every alert is also a JSON line on stdout (`"kind":"alert"`) and, with
+  `[metrics]`, the `dwarpal_alert_firing` gauge. Without `[alerts.email]`
+  that is all that happens.
+- An email that cannot be sent is tried 3 times over about a minute; the
+  Alerts tab shows the server's error.
+- A rate or latency rule with fewer than `min_requests` in its window has no
+  data: it does not fire, and one that was firing resolves. Pair it with
+  `unhealthy_targets` or `requests_per_second` to catch a full outage.
+- Each gateway instance checks and sends for its own traffic. State is in
+  memory: after a restart, a problem that is still there alerts again.
 
 ## Developer portal
 
@@ -381,6 +436,15 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[metrics.tls]` | `cert_file`, `key_file`, `server_certificate` | serve metrics over HTTPS, as for `[admin.tls]`; it adds no token, so a non-loopback address still needs `allow_remote` |
 | `[rate_limit_store]` | `redis` | `host:port` of a Redis (or Valkey) server: gateway instances add up what each spent, so a rate limit holds across all of them. Decisions stay local; counts are exchanged every `sync_ms` (default `100`), so a burst can reach about one `burst` per instance. Plain TCP: keep it on a private network. Changing it needs a restart |
 | | `password_env`, `key_prefix` | environment variable with the server's password, sent with AUTH (optional), and the start of every key written (default `dwarpal:rl:`) |
+| `[alerts]` | `check_interval_secs` | seconds between checks of the alert rules, 5 to 300 (default `15`) |
+| `[alerts.email]` | `smtp_host`, `smtp_port`, `security` | the SMTP server, its port (default `587`), and `"starttls"` (default), `"tls"` (usually port 465) or `"none"` (loopback only) |
+| | `username`, `password_env` | sign in with this name and the password in this environment variable (optional) |
+| | `from`, `to` | the sender, and a list of 1 to 50 addresses that get every alert |
+| | `subject_prefix`, `timeout_secs` | start of every subject (default `[dwarpal]`), and longest wait for the server at each step (default `10`) |
+| `[[alerts.rule]]` | `name`, `metric`, `above` or `below` | what to watch and when it fires; see [Alerts](#alerts) for the metrics |
+| | `route`, `upstream` | only this route (or, for `unhealthy_targets`, this upstream); empty means all |
+| | `window_secs`, `min_requests` | span the value is taken over, 30 to 3600 (default `300`), and for rates and latency the fewest requests to judge (default `20`) |
+| | `repeat_minutes` | send again this often while it fires (default `0`, never) |
 | `[tracing]` | `endpoint` | OTLP/HTTP traces URL of a collector, for example `http://127.0.0.1:4318/v1/traces` (optional) |
 | | `service_name`, `sample_ratio` | `service.name` on every span (default `dwarpal`), and the share of new traces to record, 0 to 1 (default `1`; a caller's `traceparent` decides for its own trace) |
 | | `headers` | extra headers to the collector, such as an API key |

@@ -4,7 +4,7 @@
 //! End-to-end tests: start a small echo backend and the real `dwarpal`
 //! binary, then send raw HTTP/1.1 requests through the gateway.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -3328,4 +3328,97 @@ timeout_ms = 200
         assert!(r.body.contains("plugin_failed"), "{}", r.body);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An SMTP server that takes every message and sends each one's text on.
+fn start_smtp() -> (u16, std::sync::mpsc::Receiver<String>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut out = s.try_clone().unwrap();
+            let mut lines = BufReader::new(s).lines().map_while(Result::ok);
+            let _ = out.write_all(b"220 test\r\n");
+            while let Some(line) = lines.next() {
+                let reply = match line.as_str() {
+                    "DATA" => {
+                        let _ = out.write_all(b"354 go\r\n");
+                        let text: Vec<String> = lines.by_ref().take_while(|l| l != ".").collect();
+                        let _ = tx.send(text.join("\n"));
+                        "250 queued\r\n"
+                    }
+                    "QUIT" => "221 bye\r\n",
+                    _ => "250 ok\r\n",
+                };
+                let _ = out.write_all(reply.as_bytes());
+            }
+        }
+    });
+    (port, rx)
+}
+
+#[test]
+fn alerts_are_emailed_core() {
+    alerts_are_emailed("core");
+}
+
+#[test]
+fn alerts_are_emailed_pingora() {
+    alerts_are_emailed("pingora");
+}
+
+fn alerts_are_emailed(engine: &str) {
+    let (smtp, mail) = start_smtp();
+    let gw = start_gateway_with(
+        engine,
+        start_echo_backend(),
+        free_port(),
+        &format!(
+            r#"
+[alerts]
+check_interval_secs = 5
+[alerts.email]
+smtp_host = "127.0.0.1"
+smtp_port = {smtp}
+security = "none"
+from = "Dwarpal <gw@example.com>"
+to = ["ops@example.com"]
+[[alerts.rule]]
+name = "dead-upstream"
+metric = "upstream_errors"
+route = "dead"
+above = 2
+window_secs = 30
+"#
+        ),
+    );
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+
+    // The test button sends at once.
+    let r = request(gw.admin, "POST", "/api/alerts/test", &h).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let m = mail.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(m.contains("Subject: [dwarpal] Test alert"), "{m}");
+
+    for _ in 0..4 {
+        assert!(request(gw.port, "GET", "/dead/x", &[]).unwrap().status >= 500);
+    }
+    let m = mail.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(
+        m.contains("Subject: [dwarpal] FIRING: dead-upstream - upstream errors 4 on route dead"),
+        "{m}"
+    );
+    assert!(m.contains("To: ops@example.com"), "{m}");
+    let metrics = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+    assert!(
+        metrics.contains("dwarpal_alert_firing{rule=\"dead-upstream\"} 1"),
+        "{metrics}"
+    );
+    // The errors leave the window, and the alert resolves.
+    let m = mail.recv_timeout(Duration::from_secs(50)).unwrap();
+    assert!(m.contains("RESOLVED: dead-upstream"), "{m}");
+    let v = request(gw.admin, "GET", "/api/alerts", &h).unwrap().body;
+    assert!(v.contains("\"state\":\"ok\""), "{v}");
 }

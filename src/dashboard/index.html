@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 <script src="/pages.js" defer></script>
+<script src="/alerts.js" defer></script>
 </head>
 <body>
 <header>
@@ -21,6 +22,7 @@
     <button data-tab="llm">LLM</button>
     <button data-tab="plugins">Plugins</button>
     <button data-tab="observability">Observability</button>
+    <button data-tab="alerts">Alerts</button>
     <button data-tab="settings">Settings</button>
     <button id="logout" class="link">Sign out</button>
   </nav>
@@ -154,6 +156,12 @@
     <h2>Observability</h2>
     <p class="lede">Live traffic, errors and latency, charted from samples taken in this tab.</p>
     <div id="observability-body"></div>
+  </section>
+
+  <section id="alerts" class="tab" hidden>
+    <h2>Alerts</h2>
+    <p class="lede">Rules on traffic and upstream health, sent by email when they fire and when they resolve.</p>
+    <div id="alerts-body"></div>
   </section>
 
   <section id="settings" class="tab" hidden>
