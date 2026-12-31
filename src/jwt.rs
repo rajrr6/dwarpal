@@ -356,12 +356,57 @@ impl Verifier {
         self.verify_at(token, allowed, now())
     }
 
+    /// One issuer with a JWKS already fetched, such as a sign-in
+    /// provider's. `aud` must hold `audience`.
+    pub fn from_jwks(issuer: &str, audience: &str, jwks: &[u8]) -> io::Result<Verifier> {
+        Ok(Verifier {
+            issuers: vec![Issuer {
+                name: "sso".into(),
+                issuer: issuer.to_string(),
+                audience: vec![audience.to_string()],
+                leeway: 60,
+                keys: Keys::Fixed(parse_jwks(jwks)?),
+                routes: Vec::new(),
+                rate_limit: None,
+            }],
+        })
+    }
+
+    /// Checks a token's signature, issuer, audience and times, and gives
+    /// back all of its claims.
+    pub fn verify_claims(&self, token: &str) -> Result<Value, &'static str> {
+        self.claims_at(token, &[], now()).map(|(_, c)| c)
+    }
+
     fn verify_at(
         &self,
         token: &str,
         allowed: &[String],
         now: i64,
     ) -> Result<Subject, &'static str> {
+        let (issuer, claims) = self.claims_at(token, allowed, now)?;
+        let sub = claims["sub"].as_str().ok_or("the token has no subject")?;
+        // The subject goes into a header and logs, so keep it plain.
+        if sub.is_empty()
+            || sub.len() > 256
+            || !sub.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        {
+            return Err("the token's subject cannot be passed on");
+        }
+        Ok(Subject {
+            name: sub.to_string(),
+            issuer: issuer.name.clone(),
+            rate_limit: issuer.rate_limit,
+            routes: issuer.routes.clone(),
+        })
+    }
+
+    fn claims_at(
+        &self,
+        token: &str,
+        allowed: &[String],
+        now: i64,
+    ) -> Result<(&Issuer, Value), &'static str> {
         const BAD: &str = "the token is not a valid JWT";
         if token.is_empty() {
             return Err("missing bearer token");
@@ -434,20 +479,7 @@ impl Verifier {
                 return Err("the token is not meant for this audience");
             }
         }
-        let sub = claims["sub"].as_str().ok_or("the token has no subject")?;
-        // The subject goes into a header and logs, so keep it plain.
-        if sub.is_empty()
-            || sub.len() > 256
-            || !sub.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
-        {
-            return Err("the token's subject cannot be passed on");
-        }
-        Ok(Subject {
-            name: sub.to_string(),
-            issuer: issuer.name.clone(),
-            rate_limit: issuer.rate_limit,
-            routes: issuer.routes.clone(),
-        })
+        Ok((issuer, claims))
     }
 }
 

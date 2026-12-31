@@ -9,6 +9,7 @@
 //! with unit tests, and `fastcore` and `proxy` only wire those decisions into
 //! a proxy engine.
 
+pub mod access;
 pub mod access_log;
 pub mod admin;
 pub mod alerts;
@@ -34,4 +35,5 @@ pub mod runtime;
 pub mod sharedlimit;
 pub mod signing;
 pub mod smtp;
+pub mod sso;
 pub mod stats;
