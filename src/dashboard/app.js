@@ -10,6 +10,66 @@ const $ = (sel) => document.querySelector(sel);
 // Form fields by name. (form.name would clash with the form's own name property.)
 const el = (form, name) => form.elements.namedItem(name);
 
+// ---- projects ----------------------------------------------------------------
+//
+// Every tab shows either all projects or the one picked in the header.
+// state.project is "" for all projects, NO_PROJECT for routes that belong
+// to none, or a project's name. A route belongs to one project; keys,
+// upstreams, plugins and the rest belong to the projects of the routes
+// they serve.
+
+const NO_PROJECT = "\u0000none";
+state.project = sessionStorage.getItem("dwarpal-project") || "";
+
+// The picked project's route names, or null for all projects.
+function projectRouteNames() {
+  if (!state.project || !state.config) return null;
+  const want = state.project === NO_PROJECT ? "" : state.project;
+  return new Set(state.config.routes.filter((r) => (r.project || "") === want).map((r) => r.name));
+}
+const inProject = (route) => { const s = projectRouteNames(); return !s || s.has(route); };
+// For something that serves a list of routes, where empty means all of them.
+const servesProject = (routes) => { const s = projectRouteNames(); return !s || !routes || !routes.length || routes.some((r) => s.has(r)); };
+// The upstreams the picked project's routes send to, or null for all.
+function projectUpstreams() {
+  const s = projectRouteNames();
+  return s && new Set(state.config.routes.filter((r) => s.has(r.name)).map((r) => r.upstream));
+}
+window.dwarpalProject = { routeNames: projectRouteNames };
+
+function projectLabel(p) { return p === NO_PROJECT ? "No project" : p || "All projects"; }
+
+function fillProjectPicker() {
+  const sel = $("#project-picker");
+  const c = state.config;
+  const names = c.projects.map((p) => p.name);
+  if (state.project && state.project !== NO_PROJECT && !names.includes(state.project)) state.project = "";
+  sel.replaceChildren();
+  const opts = [["", "All projects"], ...names.map((n) => [n, n])];
+  if (names.length && c.routes.some((r) => !r.project)) opts.push([NO_PROJECT, "No project"]);
+  for (const [v, t] of opts) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = t;
+    sel.appendChild(o);
+  }
+  sel.value = state.project;
+  $("#project-pick").hidden = !names.length;
+  document.body.classList.toggle("in-project", !!state.project);
+}
+
+async function pickProject(p) {
+  state.project = p;
+  sessionStorage.setItem("dwarpal-project", p);
+  state.last = null;
+  await loadConfig();
+  window.dispatchEvent(new CustomEvent("dwarpal:project"));
+  const active = document.querySelector("#tabs button.active");
+  show(active ? active.dataset.tab : "overview");
+  refresh();
+}
+$("#project-picker").addEventListener("change", (e) => { e.target.blur(); pickProject(e.target.value); });
+
 async function api(method, path, body) {
   const res = await fetch("/api/" + path, {
     method,
@@ -75,6 +135,7 @@ function signOut(msg) {
   sessionStorage.removeItem("dwarpal-token");
   clearInterval(state.timer);
   $("#tabs").hidden = true;
+  $("#project-pick").hidden = true;
   document.querySelectorAll(".tab").forEach((s) => (s.hidden = true));
   $("#login").hidden = false;
   $("#login-error").textContent = msg || "";
@@ -124,33 +185,36 @@ async function refresh() {
     [stats, health] = await Promise.all([api("GET", "stats"), api("GET", "health")]);
   } catch (e) { return; }
   const now = Date.now();
-  const sum = (k) => stats.routes.reduce((a, r) => a + r[k], 0);
-  $("#c-total").textContent = stats.total_requests;
+  const routes = stats.routes.filter((r) => inProject(r.route));
+  const sum = (k) => routes.reduce((a, r) => a + r[k], 0);
+  const total = state.project ? sum("requests") : stats.total_requests;
+  $("#c-total").textContent = total;
   if (state.last) {
     const dt = (now - state.last.at) / 1000;
-    $("#c-rps").textContent = Math.max(0, (stats.total_requests - state.last.total) / dt).toFixed(1);
+    $("#c-rps").textContent = Math.max(0, (total - state.last.total) / dt).toFixed(1);
   }
-  state.last = { at: now, total: stats.total_requests };
+  state.last = { at: now, total };
   const errs = sum("status_5xx");
-  $("#c-err").textContent = stats.total_requests ? ((100 * errs) / stats.total_requests).toFixed(1) + "%" : "0%";
+  $("#c-err").textContent = total ? ((100 * errs) / total).toFixed(1) + "%" : "0%";
   $("#c-rl").textContent = sum("rate_limited");
   $("#c-auth").textContent = sum("auth_failed");
   const up = stats.uptime_secs;
   $("#c-up").textContent = up >= 3600 ? Math.floor(up / 3600) + "h " + Math.floor((up % 3600) / 60) + "m" : up >= 60 ? Math.floor(up / 60) + "m" : up + "s";
 
-  fill($("#t-routes tbody"), stats.routes, (tr, r) => {
+  fill($("#t-routes tbody"), routes, (tr, r) => {
     cell(tr, r.route);
     for (const k of ["requests", "status_2xx", "status_4xx", "status_5xx", "rate_limited", "auth_failed", "upstream_errors"]) cell(tr, r[k], "num");
     cell(tr, r.avg_ms.toFixed(1), "num");
   });
   const targets = [];
-  for (const u of health) for (const t of u.targets) targets.push({ u: u.upstream, t: t.address, ok: t.healthy, checks: u.checks_enabled });
+  const ups = state.config ? projectUpstreams() : null;
+  for (const u of health) if (!ups || ups.has(u.upstream)) for (const t of u.targets) targets.push({ u: u.upstream, t: t.address, ok: t.healthy, checks: u.checks_enabled });
   fill($("#t-health tbody"), targets, (tr, r) => {
     cell(tr, r.u);
     cell(tr, r.t);
     cell(tr, r.checks ? (r.ok ? "healthy" : "down") : "not checked", r.checks ? (r.ok ? "ok" : "bad") : "muted");
   });
-  fill($("#t-recent tbody"), stats.recent.slice(0, 50), (tr, r) => {
+  fill($("#t-recent tbody"), stats.recent.filter((r) => !state.project || (r.route && inProject(r.route))).slice(0, 50), (tr, r) => {
     cell(tr, r.ts.slice(11, 23));
     cell(tr, r.method);
     cell(tr, r.path);
@@ -167,9 +231,14 @@ async function refresh() {
 async function loadConfig() {
   state.config = await api("GET", "config");
   const c = state.config;
+  c.projects = c.projects || [];
+  fillProjectPicker();
+  const showProjects = c.projects.length > 0;
+  document.querySelectorAll(".project-col").forEach((n) => (n.hidden = !showProjects));
 
-  fill($("#t-route-list tbody"), c.routes, (tr, r) => {
+  fill($("#t-route-list tbody"), c.routes.filter((r) => inProject(r.name)), (tr, r) => {
     cell(tr, r.name);
+    if (showProjects) cell(tr, r.project || "–", r.project ? "" : "muted");
     cell(tr, r.host || "any");
     cell(tr, r.path_prefix + (r.strip_prefix ? " (stripped)" : ""));
     cell(tr, r.methods.length ? r.methods.join(", ") : "any");
@@ -180,6 +249,16 @@ async function loadConfig() {
     button(td, "Edit", "secondary", () => editRoute(r));
     button(td, "Delete", "danger", () => remove("routes", r.name));
   });
+  const psel = el($("#route-form"), "project");
+  psel.replaceChildren();
+  for (const [v, t] of [["", "No project"], ...c.projects.map((p) => [p.name, p.name])]) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = t;
+    psel.appendChild(o);
+  }
+  // New routes land in the project you are looking at.
+  if (!$("#route-form")._orig) psel.value = state.project && state.project !== NO_PROJECT ? state.project : "";
   const sel = el($("#route-form"), "upstream");
   sel.replaceChildren();
   for (const u of c.upstreams) {
@@ -189,7 +268,8 @@ async function loadConfig() {
     sel.appendChild(o);
   }
 
-  fill($("#t-up-list tbody"), c.upstreams, (tr, u) => {
+  const ups = projectUpstreams();
+  fill($("#t-up-list tbody"), c.upstreams.filter((u) => !ups || ups.has(u.name)), (tr, u) => {
     cell(tr, u.name);
     cell(tr, u.targets.join(", "));
     cell(tr, u.tls ? "on (" + u.sni + ")" : "off");
@@ -203,7 +283,7 @@ async function loadConfig() {
     button(td, "Delete", "danger", () => remove("upstreams", u.name));
   });
 
-  fill($("#t-key-list tbody"), c.api_keys, (tr, k) => {
+  fill($("#t-key-list tbody"), c.api_keys.filter((k) => servesProject(k.routes)), (tr, k) => {
     cell(tr, k.name);
     cell(tr, k.routes.length ? k.routes.join(", ") : "all key routes");
     cell(tr, limitText(k.rate_limit) || "route's limit");
@@ -232,6 +312,7 @@ function editRoute(r) {
   el(f, "rps").value = r.rate_limit ? r.rate_limit.requests_per_second : "";
   el(f, "burst").value = r.rate_limit ? r.rate_limit.burst : "";
   el(f, "strip_prefix").checked = r.strip_prefix;
+  el(f, "project").value = r.project || "";
   el(f, "jwt_issuers").value = (r.jwt_issuers || []).join(", ");
   el(f, "allow_ips").value = (r.allow_ips || []).join(", ");
   el(f, "deny_ips").value = (r.deny_ips || []).join(", ");
@@ -246,7 +327,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  for (const k of ["host", "rate_limit", "jwt_issuers", "allow_ips", "deny_ips"]) delete orig[k];
+  for (const k of ["host", "rate_limit", "jwt_issuers", "allow_ips", "deny_ips", "project"]) delete orig[k];
   const route = {
     ...orig,
     name,
@@ -257,6 +338,7 @@ $("#route-form").addEventListener("submit", async (e) => {
     auth: el(f, "auth").value,
   };
   if (el(f, "host").value.trim()) route.host = el(f, "host").value.trim();
+  if (el(f, "project").value) route.project = el(f, "project").value;
   for (const k of ["jwt_issuers", "allow_ips", "deny_ips"]) {
     const v = list(el(f, k).value);
     if (v.length) route[k] = v;

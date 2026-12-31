@@ -50,7 +50,24 @@ pub struct Config {
     /// section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alerts: Option<AlertsConfig>,
+    /// Projects (modules) that routes belong to. The dashboard shows and
+    /// manages each one on its own or all of them together.
+    #[serde(default, rename = "project", skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectConfig>,
 }
+
+/// A project: a named group of routes, such as one module of a product.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    pub name: String,
+    /// What the project is, for people reading the dashboard.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// Longest project description accepted.
+pub const MAX_PROJECT_DESCRIPTION: usize = 300;
 
 /// Alert rules, checked against the gateway's own counters, and where a
 /// firing or resolved alert is sent.
@@ -917,6 +934,10 @@ pub struct RouteConfig {
     /// Client addresses or CIDR blocks refused on this route, checked first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_ips: Vec<String>,
+    /// The project this route belongs to, a label the dashboard groups and
+    /// filters by. Empty means no project.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -1637,6 +1658,25 @@ impl Config {
             validate_alerts(a, self)?;
         }
 
+        let mut project_names = HashSet::new();
+        for p in &self.projects {
+            if !valid_name(&p.name) {
+                return err(format!(
+                    "project name '{}' may use only letters, digits, - _ . (at most 64)",
+                    p.name
+                ));
+            }
+            if !project_names.insert(p.name.as_str()) {
+                return err(format!("project '{}' is defined twice", p.name));
+            }
+            if p.description.chars().count() > MAX_PROJECT_DESCRIPTION {
+                return err(format!(
+                    "project '{}' description is longer than {MAX_PROJECT_DESCRIPTION} characters",
+                    p.name
+                ));
+            }
+        }
+
         let mut route_names = HashSet::new();
         let mut needs_keys = false;
         for r in &self.routes {
@@ -1657,6 +1697,12 @@ impl Config {
             }
             if !route_names.insert(r.name.as_str()) {
                 return err(format!("route '{}' is defined twice", r.name));
+            }
+            if !r.project.is_empty() && !project_names.contains(r.project.as_str()) {
+                return err(format!(
+                    "route '{}' belongs to project '{}', which is not defined",
+                    r.name, r.project
+                ));
             }
             if !r.path_prefix.starts_with('/') {
                 return err(format!(
@@ -2141,6 +2187,36 @@ name = "alice"
 key_sha256 = "{HASH}"
 "#
         )
+    }
+
+    #[test]
+    fn routes_belong_to_defined_projects() {
+        let with = |extra: &str, project: &str| {
+            let text = base().replace(
+                "upstream = \"users\"\nauth",
+                &format!("upstream = \"users\"\nproject = \"{project}\"\nauth"),
+            );
+            Config::from_toml(&format!("{text}\n{extra}"))
+        };
+        let ok = with(
+            "[[project]]\nname = \"accounts\"\ndescription = \"Sign-up and profiles\"",
+            "accounts",
+        )
+        .unwrap();
+        assert_eq!(ok.routes[0].project, "accounts");
+        assert_eq!(ok.projects[0].description, "Sign-up and profiles");
+        // Saving and loading again keeps both.
+        let again = Config::from_toml(&ok.to_toml().unwrap()).unwrap();
+        assert_eq!(again, ok);
+
+        let e = with("", "accounts").unwrap_err();
+        assert!(e.0.contains("not defined"), "{e}");
+        let e = with("[[project]]\nname = \"a\"\n[[project]]\nname = \"a\"", "a").unwrap_err();
+        assert!(e.0.contains("defined twice"), "{e}");
+        let e = with("[[project]]\nname = \"no spaces\"", "accounts").unwrap_err();
+        assert!(e.0.contains("project name"), "{e}");
+        // No project at all is fine, as before.
+        assert!(Config::from_toml(&base()).unwrap().projects.is_empty());
     }
 
     #[test]
