@@ -891,6 +891,8 @@ struct ReqLog {
     referer: String,
     /// `X-Forwarded-For`, kept for attack detection behind trusted proxies.
     forwarded_for: String,
+    /// The browser marked the request as sent by another site.
+    cross_site: bool,
     request_id: String,
     route: Option<usize>,
     consumer: Option<String>,
@@ -922,6 +924,7 @@ impl ReqLog {
             user_agent: String::new(),
             referer: String::new(),
             forwarded_for: String::new(),
+            cross_site: false,
             request_id: String::with_capacity(32),
             route: None,
             consumer: None,
@@ -946,6 +949,7 @@ impl ReqLog {
         self.user_agent.clear();
         self.referer.clear();
         self.forwarded_for.clear();
+        self.cross_site = false;
         self.request_id.clear();
         self.route = None;
         self.consumer = None;
@@ -1032,6 +1036,8 @@ impl ReqLog {
                     route: route.map(|r| r.name.as_str()),
                     status: self.status,
                     outcome: self.outcome,
+                    cross_site: self.cross_site,
+                    block_in: crate::attacks::block_scope(&rt.cfg, project),
                 },
             );
         }
@@ -1284,6 +1290,8 @@ async fn prepare<'r>(
         } else if attacks && eq_ic(name, "referer") {
             log.referer
                 .push_str(std::str::from_utf8(value).unwrap_or(""));
+        } else if attacks && eq_ic(name, "sec-fetch-site") {
+            log.cross_site = value.trim_ascii().eq_ignore_ascii_case(b"cross-site");
         } else if attacks && !rt.trusted_proxies.is_empty() && eq_ic(name, "x-forwarded-for") {
             // Several headers read as one list, in order.
             if !log.forwarded_for.is_empty() {
@@ -1380,31 +1388,6 @@ async fn prepare<'r>(
             reuse: can_reuse,
         });
     }
-    // A client blocked after an attack. Health checks and ACME still pass.
-    // With nothing blocked, skip finding the client address.
-    if shared.attacks.blocked_now() > 0
-        && let Some(peer) = c.client_ip.parse::<std::net::IpAddr>().ok()
-        && let Some(secs) = shared.attacks.blocked_for(
-            crate::iplist::client_ip(
-                peer,
-                head.hdrs
-                    .iter()
-                    .filter(|h| eq_ic(slice(b, h.name), "x-forwarded-for"))
-                    .map(|h| slice(b, h.value)),
-                &rt.trusted_proxies,
-            ),
-            access_log::now_ms(),
-        )
-    {
-        return Plan::Answer(Answer::Error {
-            status: 403,
-            error: "blocked",
-            message: "this address is blocked after an attack; try again later",
-            extra: vec![("retry-after", secs.to_string())],
-            reuse: can_reuse,
-        });
-    }
-
     let find_header = |n: &str| {
         head.hdrs
             .iter()
@@ -1461,6 +1444,23 @@ async fn prepare<'r>(
             .map(crate::iplist::limit_ip)
             .unwrap_or_default()
     };
+    // A client blocked after an attack, on this route's project or on
+    // every route. Health checks and ACME still pass.
+    // With nothing blocked, skip finding the client address.
+    if shared.attacks.blocked_now() > 0
+        && let Some(ip) = client_addr()
+        && let Some(secs) = shared
+            .attacks
+            .blocked_for(ip, &route.project, access_log::now_ms())
+    {
+        return Plan::Answer(Answer::Error {
+            status: 403,
+            error: "blocked",
+            message: "this address is blocked after an attack; try again later",
+            extra: vec![("retry-after", secs.to_string())],
+            reuse: can_reuse,
+        });
+    }
     if let Some(rules) = &rt.ip_rules[route_idx]
         && !rules.admits(client_addr())
     {
@@ -1783,6 +1783,7 @@ async fn prepare<'r>(
 
     // An idempotency key, on a route that takes them.
     let mut idem_key = None;
+    let mut idem_client = String::new();
     if let Some(i) = &route.idempotency
         && i.methods.iter().any(|m| m.as_bytes() == method)
         && upgrade_to.is_none()
@@ -1795,6 +1796,7 @@ async fn prepare<'r>(
         match sent {
             Some(k) if crate::idempotency::valid_key(k) => {
                 idem_key = Some(String::from_utf8_lossy(k).into_owned());
+                idem_client = client_addr().map(|a| a.to_string()).unwrap_or_default();
             }
             Some(_) => {
                 return Plan::Answer(Answer::Refused {
@@ -2028,6 +2030,7 @@ async fn prepare<'r>(
         origin,
         accept_encoding,
         idem_key,
+        idem_client,
     })
 }
 
@@ -2419,6 +2422,9 @@ struct Forward<'r> {
     accept_encoding: Option<String>,
     /// The request's idempotency key, on a route that takes them.
     idem_key: Option<String>,
+    /// The client's address past trusted proxies, which keys are kept
+    /// under on a route without sign-in.
+    idem_client: String,
 }
 
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
@@ -2802,7 +2808,7 @@ async fn body_gate<R: AsyncRead + Unpin>(
     let line = c.out.split(|&b| b == b'\r').next().unwrap_or(b"");
     let target = String::from_utf8_lossy(line.split(|&b| b == b' ').nth(1).unwrap_or(b"/"));
     let fp = crate::idempotency::fingerprint(method, &target, &body);
-    let scope = idem_scope(&route.name, log, &c.client_ip);
+    let scope = idem_scope(&route.name, log, &f.idem_client);
     idem_begin(shared, &scope, key, fp, i)
         .await
         .map(|r| (permit, r))
@@ -2848,7 +2854,11 @@ async fn idem_begin(
         extra: Vec::new(),
         reuse: false,
     };
-    match shared.idempotency.begin_fleet(scope, key, fp, ttl).await {
+    match shared
+        .idempotency
+        .begin_fleet(scope, key, fp, ttl, i.max_keys_per_caller)
+        .await
+    {
         Begin::Go(t) => Ok(Some(crate::idempotency::Recorder::new(t, i.max_body_bytes))),
         Begin::Replay(a) => {
             let mut headers = a.headers.clone();
@@ -2877,6 +2887,22 @@ async fn idem_begin(
             "idempotency_key_reused",
             "this idempotency key was used for a different request",
         )),
+        Begin::CallerFull => Err(Answer::Refused {
+            status: 429,
+            error: "idempotency_keys_exhausted",
+            message:
+                "you hold the most idempotency keys this route allows; retry once older ones expire"
+                    .into(),
+            extra: vec![("retry-after", "60".into())],
+            reuse: false,
+        }),
+        Begin::Full => Err(Answer::Refused {
+            status: 503,
+            error: "idempotency_store_full",
+            message: "the gateway holds the most idempotency keys it can; retry shortly".into(),
+            extra: vec![("retry-after", "60".into())],
+            reuse: false,
+        }),
     }
 }
 
@@ -2919,17 +2945,37 @@ pub(crate) fn mirror(rt: &Runtime, route: usize, request: &[u8]) {
     let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
         return;
     };
+    // Only requests that change nothing are copied, as on both engines: a
+    // copied POST would be carried out twice if the mirror shares data.
+    let safe = [&b"GET "[..], b"HEAD ", b"OPTIONS "]
+        .iter()
+        .any(|m| request.starts_with(m));
+    if !safe || end + 4 != request.len() {
+        return;
+    }
     if MIRRORS.fetch_add(1, Ordering::Relaxed) >= MAX_MIRRORS {
         MIRRORS.fetch_sub(1, Ordering::Relaxed);
         return;
     }
-    // The same head, but this connection closes after one answer.
+    // The same head, but this connection closes after one answer. The
+    // signature was made for the route's own upstream: a mirror (often a
+    // less trusted test system) must not get a request it could replay
+    // there, so it goes. A TLS mirror is asked for by its own name.
+    let tls_host = u.tls.then_some(u.sni.as_str()).filter(|h| !h.is_empty());
     let mut bytes = Vec::with_capacity(request.len() + 48);
     for line in request[..end + 2].split_inclusive(|&b| b == b'\n') {
         let name = line.split(|&b| b == b':').next().unwrap_or(b"");
-        if !eq_ic(name, "connection") && !eq_ic(name, "x-dwarpal-mirror") {
-            bytes.extend_from_slice(line);
+        if eq_ic(name, "connection")
+            || eq_ic(name, "x-dwarpal-mirror")
+            || eq_hdr(name, crate::signing::HEADER)
+            || (tls_host.is_some() && eq_ic(name, "host"))
+        {
+            continue;
         }
+        bytes.extend_from_slice(line);
+    }
+    if let Some(h) = tls_host {
+        bytes.extend_from_slice(format!("host: {h}\r\n").as_bytes());
     }
     bytes.extend_from_slice(b"connection: close\r\nx-dwarpal-mirror: 1\r\n\r\n");
     bytes.extend_from_slice(&request[end + 4..]);

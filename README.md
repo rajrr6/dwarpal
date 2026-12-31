@@ -222,7 +222,11 @@ token_sha256 = "..."   # a personal token for scripts, from `dwarpal new-key`
 Routes in no project, attack detection, blocked addresses, the global policy
 and templates are gateway-wide: only a role on all projects reaches them.
 Someone with roles on single projects sees only those projects' routes,
-upstreams, keys, traffic, errors and history. A project Admin can give and
+upstreams, keys, traffic, errors and history. An upstream belongs to every
+project whose routes send to it, as their upstream, canary or mirror: changing
+it, or pointing another route at it, needs a role on all of them. Upstreams of
+LLM providers get the provider's API key, so only an Owner may change them.
+A project Admin can give and
 take away roles on their own projects, never a role on all projects; only an
 Owner can make Owners, and the last Owner can't be removed. The admin token
 always acts as an Owner, so there is a way in when sign-in is down.
@@ -312,7 +316,7 @@ Security notes:
 | `POST /api/reload` | re-read the config file |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
 | `GET /api/users` / `PUT /api/users/{email}` / `DELETE` | list / add or change (`{"name"?, "role"?, "projects"?}`) / remove dashboard users |
-| `GET /api/audit` | who changed what, newest first (Auditor, Security, Admin and Owner) |
+| `GET /api/audit` | who changed what, newest first (Auditor, Security, Admin and Owner). Kept in memory (the last 2,000) and printed to stdout; set `[admin] audit_file = "/var/lib/dwarpal/audit.jsonl"` to also append each entry to a file (owner-only) that is read back at start, so history outlives a restart |
 | `POST /api/logout` | end a sign-in session |
 
 A call the caller's role doesn't allow gets `403` with the permission it
@@ -415,7 +419,23 @@ or a list of kinds) and `block_minutes`.
 Each setting comes from the most specific place that sets it: the route,
 then its project's policy and that policy's template, then the global policy
 and its template, then the built-in default. Denied addresses add up, so a
-project can refuse more clients but never fewer. The dashboard's Policies
+project can refuse more clients but never fewer.
+
+To make a global setting hold everywhere, list it in the global policy's
+`enforce`: projects and routes then keep the global value whatever they
+set. For example, on an internal gateway, so no route can be opened to the
+internet:
+
+```toml
+[policy]
+template = "internal"
+enforce = ["allow_ips", "attacks.block"]
+```
+
+The names are `rate_limit`, `allow_ips`, `attacks.enabled`,
+`attacks.signatures`, `attacks.brute_force`, `attacks.scan`,
+`attacks.flood`, `attacks.window_secs`, `attacks.block` and
+`attacks.block_minutes`. The dashboard's Policies
 tab shows every setting in effect and where it came from, edits each policy
 and applies or manages templates.
 
@@ -477,12 +497,23 @@ block = "high"                    # off (default), high, medium, all, or ["sql_i
 block_minutes = 60
 ```
 
-- A blocked client gets `403` with `{"error":"blocked"}` and `retry-after`
-  on every route, on both engines, until the block runs out. The health
-  check and ACME challenges still answer.
-- A project's policy decides whether attacks on its routes block; the block
-  itself covers the client everywhere. Brute force, scanning and flood are
-  counted per client and project, against that project's thresholds.
+- A blocked client gets `403` with `{"error":"blocked"}` and `retry-after`,
+  on both engines, until the block runs out. The health check and ACME
+  challenges still answer.
+- Attack patterns (SQL injection and the like) block a client once it has
+  sent 3 in a window, so one odd search or a mistyped link does not.
+  Brute force, scanning and flood block when their thresholds are passed.
+- A request a browser marks `sec-fetch-site: cross-site` was made by
+  another site's page (an `<img>` or form), not by its user, so it is
+  reported but never counted toward a block: otherwise any page could get
+  its visitors blocked by linking to an attack. A tool can send that
+  header too, so such a client is still reported, rate limited and can be
+  blocked by hand.
+- A project with its own policy blocks only on its own routes, so its
+  thresholds never lock a client out of other projects. Attacks on a
+  project that follows the global policy, on routes in no project, and
+  blocks set by hand cover every route. Counts are per client and project,
+  against that project's thresholds.
 - Loopback, `server.trusted_proxies` and `ignore_ips` are never blocked, so
   a load balancer is never cut off. An IPv6 client is blocked by its /64.
 - The Security tab lists blocked addresses, how many requests each had
@@ -832,8 +863,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `strip_prefix` | remove `path_prefix` before forwarding |
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
-| | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. Keys live in each gateway's memory (at most 100,000 keys and 256 MiB of answers), and with `[cluster]` also in the site's store, so every gateway of the site sees them. Not on LLM routes |
-| | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. The fast core copies requests whose body it holds whole (up to 64 KiB, or a signed body); the Pingora engine copies GET, HEAD and OPTIONS without a body. Not on LLM routes |
+| | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory, and with `[cluster]` also in the site's store, so every gateway of the site sees them. Not on LLM routes |
+| | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. Only GET, HEAD and OPTIONS without a body are copied, so a write is never carried out twice; the copy has no `x-dwarpal-signature`, and a TLS mirror gets its own name as `host`. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
 | | `ip_rate_limit` | a limit for each client address, checked before the API key, token or certificate, so failed sign-ins count too |

@@ -345,14 +345,17 @@ impl Gateway {
             (Some(c), None) => format!("{route}|{c}"),
             _ => format!(
                 "{route}|ip:{}",
-                ctx.client_ip.map(|ip| ip.to_string()).unwrap_or_default()
+                ctx.forwarded_ip
+                    .or(ctx.client_ip)
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default()
             ),
         };
         let ttl = std::time::Duration::from_secs(i.ttl_secs);
         let (status, error, message) = match self
             .shared
             .idempotency
-            .begin_fleet(&scope, key, fp, ttl)
+            .begin_fleet(&scope, key, fp, ttl, i.max_keys_per_caller)
             .await
         {
             Begin::Go(t) => {
@@ -393,8 +396,24 @@ impl Gateway {
                 "idempotency_key_reused",
                 "this idempotency key was used for a different request",
             ),
+            Begin::CallerFull => (
+                429,
+                "idempotency_keys_exhausted",
+                "you hold the most idempotency keys this route allows; retry once older ones expire",
+            ),
+            Begin::Full => (
+                503,
+                "idempotency_store_full",
+                "the gateway holds the most idempotency keys it can; retry shortly",
+            ),
         };
-        self.respond_json(session, ctx, status, error, message, &[])
+        let retry = [("retry-after", "60".to_string())];
+        let extra: &[(&'static str, String)] = if matches!(status, 429 | 503) {
+            &retry
+        } else {
+            &[]
+        };
+        self.respond_json(session, ctx, status, error, message, extra)
             .await
     }
 
@@ -645,32 +664,6 @@ impl ProxyHttp for Gateway {
             session.write_response_body(Some(body), true).await?;
             return Ok(true);
         }
-        // A client blocked after an attack. Health checks and ACME still pass.
-        if let Some(peer) = ctx.client_ip
-            && self.shared.attacks.blocked_now() > 0
-        {
-            let ip = crate::iplist::client_ip(
-                peer,
-                req.headers
-                    .get_all("x-forwarded-for")
-                    .iter()
-                    .map(|v| v.as_bytes()),
-                &rt.trusted_proxies,
-            );
-            if let Some(secs) = self.shared.attacks.blocked_for(ip, access_log::now_ms()) {
-                return self
-                    .respond_json(
-                        session,
-                        ctx,
-                        403,
-                        "blocked",
-                        "this address is blocked after an attack; try again later",
-                        &[("retry-after", secs.to_string())],
-                    )
-                    .await;
-            }
-        }
-
         let preflight_method = req
             .headers
             .get("access-control-request-method")
@@ -730,6 +723,25 @@ impl ProxyHttp for Gateway {
         });
         ctx.forwarded_ip = client;
         let limit_ip = client.map(crate::iplist::limit_ip).unwrap_or_default();
+        // A client blocked after an attack, on this route's project or on
+        // every route. Health checks and ACME still pass.
+        if let Some(ip) = client
+            && let Some(secs) =
+                self.shared
+                    .attacks
+                    .blocked_for(ip, &route.project, access_log::now_ms())
+        {
+            return self
+                .respond_json(
+                    session,
+                    ctx,
+                    403,
+                    "blocked",
+                    "this address is blocked after an attack; try again later",
+                    &[("retry-after", secs.to_string())],
+                )
+                .await;
+        }
         if let Some(rules) = &rt.ip_rules[index]
             && !rules.admits(client)
         {
@@ -1762,6 +1774,8 @@ impl ProxyHttp for Gateway {
                     route: route.map(|r| r.name.as_str()),
                     status,
                     outcome,
+                    cross_site: header("sec-fetch-site").eq_ignore_ascii_case("cross-site"),
+                    block_in: crate::attacks::block_scope(&ctx.rt.cfg, project),
                 },
             );
         }
