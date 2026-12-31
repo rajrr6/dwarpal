@@ -39,8 +39,13 @@ and to prove each claim with numbers anyone can reproduce.
   automatic certificates and certificate reload on the Pingora engine.
 - **v0.15:** TLS-ALPN-01 and DNS-01 challenges, and wildcard
   certificates through Cloudflare or any DNS service with a script.
-- **v0.16 (this round):** JWT bearer tokens, mutual TLS with pinned client
+- **v0.16:** JWT bearer tokens, mutual TLS with pinned client
   certificates, and signed requests to upstreams.
+- **v0.17 (first published release):** smarter load balancing, circuit
+  breaker, canaries and mirroring; idempotency keys; request shaping;
+  policies, attack detection and blocking; projects, users and roles;
+  many gateways from one config; Kubernetes Gateway API and service
+  discovery; AI spend budgets, prompt cache and MCP tool rules.
 
 ## Where Dwarpal can win
 
