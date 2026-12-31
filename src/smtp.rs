@@ -147,6 +147,19 @@ impl Session {
     }
 }
 
+/// Connects to the first of the host's addresses that answers, so one that
+/// cannot be reached (often the IPv6 one) does not stop the email.
+fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last = io::Error::other(format!("{host} has no address"));
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 /// The EHLO name: our address as an address literal.
 fn ehlo_name(tcp: &TcpStream) -> String {
     match tcp.local_addr().map(|a| a.ip()) {
@@ -275,11 +288,7 @@ pub fn send_with(
     tls: Arc<rustls::ClientConfig>,
 ) -> io::Result<Vec<String>> {
     let timeout = Duration::from_secs(cfg.timeout_secs);
-    let addr = (cfg.smtp_host.as_str(), cfg.smtp_port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::other(format!("{} has no address", cfg.smtp_host)))?;
-    let tcp = TcpStream::connect_timeout(&addr, timeout)?;
+    let tcp = connect(&cfg.smtp_host, cfg.smtp_port, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
     let _ = tcp.set_nodelay(true);
