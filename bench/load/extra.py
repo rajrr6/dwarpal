@@ -6,6 +6,7 @@
     bench/load/extra.py scale       # many keys, many routes, many idle connections
     bench/load/extra.py hostile     # slowloris, large uploads, SSE and WebSockets
     bench/load/extra.py features    # Redis-shared limits, JWT, plugin, tracing, HTTP/2, gRPC, AI gateway
+    bench/load/extra.py fleet       # shared config, rate limit and cache; standby takeover under load
     bench/load/extra.py scale hostile
 
 Each part prints its results and writes them to OUT (default
@@ -556,6 +557,244 @@ def features(work):
     say()
 
 
+# --- 7. Several gateways ------------------------------------------------------
+
+ADMIN_TOKEN = "loadtest-admin-not-a-secret"
+
+
+def fleet_toml(name, port, admin, site, store, peer, role, extra=""):
+    return f"""[server]
+listen = "127.0.0.1:{port}"
+threads = 1
+access_log = false
+health_path = "/__health"
+
+[admin]
+listen = "127.0.0.1:{admin}"
+token_sha256 = "{hashlib.sha256(ADMIN_TOKEN.encode()).hexdigest()}"
+
+[[upstream]]
+name = "backend"
+targets = ["127.0.0.1:9100"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "api"
+path_prefix = "/api"
+upstream = "backend"
+
+[[route]]
+name = "cached"
+path_prefix = "/cached"
+upstream = "backend"
+cache = {{ ttl_secs = 300 }}
+
+[[route]]
+name = "limited"
+path_prefix = "/limited"
+upstream = "backend"
+auth = "api_key"
+rate_limit = {{ requests_per_second = 1000, burst = 100 }}
+
+{KEY_TOML}
+[rate_limit_store]
+redis = "127.0.0.1:{store}"
+
+[cluster]
+node = "{name}"
+site = "{site}"
+store = "127.0.0.1:{store}"
+peer_store = "127.0.0.1:{peer}"
+role = "{role}"
+secret_env = "DWARPAL_FLEET_SECRET"
+sync_secs = 1
+admin_url = "http://127.0.0.1:{admin}/"
+{extra}
+"""
+
+
+class FleetGateway(Gateway):
+    def __init__(self, work, name, toml):
+        self.cfg = work / f"{name}.toml"
+        self.cfg.write_text(toml)
+        self.p = subprocess.Popen(
+            ["taskset", "-c", "0,1", M.BIN, "run", "--config", str(self.cfg)],
+            stdout=subprocess.DEVNULL, stderr=open(work / f"{name}.err", "w"),
+            preexec_fn=raise_nofile,
+        )
+
+
+def admin(port, method, path, body=None):
+    import urllib.request
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/{path}", method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"authorization": f"Bearer {ADMIN_TOKEN}", "content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+    except OSError as e:
+        return 0, str(e)
+
+
+def get(port, path, headers=None):
+    import urllib.request
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, dict(r.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers)
+    except OSError:
+        return 0, {}
+
+
+def until(check, secs=30):
+    t = time.time()
+    while time.time() - t < secs:
+        if check():
+            return time.time() - t
+        time.sleep(0.05)
+    return None
+
+
+def oha_bg(url, rate, duration, headers=()):
+    args = ["taskset", "-c", "3", "oha", "--no-tui", "--output-format", "json", "-z", duration, "-c", "32",
+            "--disable-compression", "-q", str(rate), "--latency-correction"]
+    for h in headers:
+        args += ["-H", h]
+    return subprocess.Popen(args + [url], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+
+def oha_result(p):
+    d = json.loads(p.communicate()[0])
+    codes = d.get("statusCodeDistribution", {})
+    errs = {k: v for k, v in d.get("errorDistribution", {}).items() if "deadline" not in k}
+    total = sum(codes.values()) + sum(errs.values())
+    return {"rps": d["summary"]["requestsPerSec"], "p99": d["latencyPercentiles"]["p99"] * 1000,
+            "codes": codes, "errors": errs, "total": total,
+            "bad": sum(v for k, v in codes.items() if k != "200") + sum(errs.values())}
+
+
+def fleet(work):
+    say("## Several gateways: one site of two, and a standby site")
+    say()
+    say("Site main: gateways main1 and main2 with store A. Site dr: gateway dr1 with store B, the standby. "
+        "All three gateways share CPUs 0 and 1 (one thread each), so the numbers are what one small machine "
+        "gives, not a fleet's.")
+    say()
+    os.environ["DWARPAL_FLEET_SECRET"] = os.urandom(32).hex()
+    stores = {}
+
+    def redis(name, port):
+        d = work / f"redis-{name}"
+        d.mkdir(exist_ok=True)
+        stores[name] = subprocess.Popen(["taskset", "-c", "2", "redis-server", "--port", str(port), "--bind", "127.0.0.1",
+                                         "--dir", str(d), "--appendonly", "yes", "--save", ""],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        until(lambda: subprocess.run(["redis-cli", "-p", str(port), "ping"], capture_output=True).returncode == 0, 10)
+
+    redis("a", 16391)
+    redis("b", 16392)
+    gws = {}
+
+    def start(name, port, admin_port, site, store, peer, role):
+        gws[name] = FleetGateway(work, name, fleet_toml(name, port, admin_port, site, store, peer, role))
+        if until(lambda: get(port, "/__health")[0] == 200, 20) is None:
+            raise RuntimeError(f"{name} did not start: {(work / f'{name}.err').read_text()[-500:]}")
+
+    try:
+        start("main1", 18101, 19101, "main", 16391, 16392, "primary")
+        start("main2", 18102, 19102, "main", 16391, 16392, "primary")
+        start("dr1", 18201, 19201, "dr", 16392, 16391, "standby")
+
+        # a) Config changes made on main1 while all three carry traffic.
+        loads = [oha_bg(f"http://127.0.0.1:{p}/api/", 8000, "30s") for p in (18101, 18102, 18201)]
+        time.sleep(3)
+        lag_main2, lag_dr = [], []
+        for i in range(10):
+            code, body = admin(19101, "PUT", f"routes/r{i}", {"name": f"r{i}", "path_prefix": f"/r{i}", "upstream": "backend"})
+            if code != 200:
+                say(f"Change {i} on main1 answered {code}: {body[:200]}")
+                continue
+            lag_main2.append(until(lambda: get(18102, f"/r{i}/")[0] == 200, 20))
+            lag_dr.append(until(lambda: get(18201, f"/r{i}/")[0] == 200, 20))
+            time.sleep(1)
+        res = [oha_result(p) for p in loads]
+        ok2 = [x for x in lag_main2 if x is not None]
+        okd = [x for x in lag_dr if x is not None]
+        say(f"Config changes: 10 route changes on main1 while each gateway took 8,000 requests/s. "
+            f"main2 served each new route {max(ok2, default=0):.1f} s after the change at most ({len(ok2)} of 10), "
+            f"dr1 {max(okd, default=0):.1f} s at most ({len(okd)} of 10). Traffic meanwhile: "
+            + "; ".join(f"{n} {fmt(r)}" for n, r in zip(("main1", "main2", "dr1"), res)) + ".")
+        data["fleet_changes"] = {"lag_main2": lag_main2, "lag_dr": lag_dr, "traffic": res}
+        say()
+
+        # b) One rate limit across main1 and main2: 1,000/s for the key,
+        # each gateway offered 3,000/s.
+        h = [f"x-api-key: {KEY}"]
+        loads = [oha_bg(f"http://127.0.0.1:{p}/limited/", 3000, "20s", h) for p in (18101, 18102)]
+        res = [oha_result(p) for p in loads]
+        allowed = sum(r["codes"].get("200", 0) for r in res) / 20
+        say(f"Shared rate limit: one key limited to 1,000 requests/s, offered 3,000/s on each of main1 and main2. "
+            f"Together they let through {allowed:,.0f}/s (one gateway alone would have let 1,000/s through on each, "
+            f"2,000/s in all); the rest got 429. "
+            + "; ".join(f"{n}: {r['codes']}" for n, r in zip(("main1", "main2"), res)) + ".")
+        data["fleet_rate_limit"] = {"allowed_per_s": allowed, "traffic": res}
+        say()
+
+        # c) Shared cache: 2,000 pages fetched once through main1, then
+        # read through main2.
+        host = {"host": "shop.example"}
+        for i in range(2000):
+            get(18101, f"/cached/p{i}", host)
+        took = until(lambda: json.loads(admin(19102, "GET", "cache")[1]).get("routes", [{}]) and
+                     sum(r.get("from_fleet", 0) for r in json.loads(admin(19102, "GET", "cache")[1])["routes"]) >= 2000, 30)
+        hits = sum(1 for i in range(2000) if get(18102, f"/cached/p{i}", host)[1].get("x-cache") == "HIT")
+        copied = (f"main2 had copies of all of them {took:.1f} s after the last fetch" if took is not None
+                  else "main2 did not get all 2,000 copies within 30 s")
+        say(f"Shared cache: 2,000 pages fetched once through main1; {copied}, "
+            f"and answered {hits:,} of the 2,000 from its cache without asking the upstream.")
+        r = oha(f"http://127.0.0.1:18102/cached/p(1?[0-9]{{1,3}})", ["host: shop.example"], extra=["--rand-regex-url"])
+        say(f"Reading those pages through main2 at full speed: {fmt(r)}.")
+        data["fleet_cache"] = {"copied_after_s": took, "hits": hits, "read": r}
+        say()
+
+        # d) Site main is lost while traffic runs; dr1 is promoted and takes
+        # a change.
+        load = oha_bg("http://127.0.0.1:18201/api/", 10000, "30s")
+        main_load = oha_bg("http://127.0.0.1:18101/api/", 5000, "30s")
+        time.sleep(5)
+        t0 = time.time()
+        for n in ("main1", "main2"):
+            gws.pop(n).stop()
+        stores["a"].kill()
+        stores["a"].wait()
+        out = subprocess.run([M.BIN, "cluster", "promote", "--config", str(work / "dr1.toml"), "--site", "dr"],
+                             capture_output=True, text=True)
+        promoted = time.time() - t0
+        took = until(lambda: admin(19201, "PUT", "routes/after", {"name": "after", "path_prefix": "/after", "upstream": "backend"})[0] == 200, 30)
+        serves = until(lambda: get(18201, "/after/")[0] == 200, 10)
+        r = oha_result(load)
+        lost = oha_result(main_load)
+        say(f"Failover: while dr1 took 10,000 requests/s, site main (both gateways and store A) was stopped and dr1 "
+            f"promoted with `dwarpal cluster promote` ({promoted:.1f} s after the loss; exit {out.returncode}). dr1 took a change "
+            + (f"{promoted + took:.1f} s after the loss" if took is not None else "never (30 s)")
+            + (f" and served it {serves:.1f} s later" if serves is not None else "")
+            + f". dr1's traffic through it all: {fmt(r)}. (Traffic sent to main1 failed once it was gone, as expected: "
+            f"{lost['bad']:,} of {lost['total']:,}.)")
+        data["fleet_failover"] = {"promote_s": promoted, "change_s": took, "dr1": r, "main1": lost,
+                                  "promote_out": out.stdout[-500:] + out.stderr[-500:]}
+        say()
+    finally:
+        for g in gws.values():
+            g.stop()
+        for s in stores.values():
+            s.kill()
+            s.wait()
+
+
 def main():
     parts = sys.argv[1:] or ["scale", "hostile"]
     raise_nofile()
@@ -571,7 +810,7 @@ def main():
     time.sleep(1)
     try:
         for p in parts:
-            {"scale": scale, "hostile": hostile, "features": features}[p](work)
+            {"scale": scale, "hostile": hostile, "features": features, "fleet": fleet}[p](work)
     finally:
         subprocess.run(["docker", "rm", "-f", "modules-up"], capture_output=True)
         (out / "extra.md").write_text("\n".join(report) + "\n")
