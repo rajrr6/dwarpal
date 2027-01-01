@@ -77,6 +77,10 @@ pub struct Config {
     /// this section is missing. See [`crate::cluster`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<ClusterConfig>,
+    /// The HTTP response cache's gateway-wide settings. Routes cache with
+    /// their own `cache`; this only sizes the store. See [`crate::cache`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<crate::cache::CacheConfig>,
     /// Access to the Kubernetes API, for upstreams found from Kubernetes
     /// services and for routes from Gateway API objects. See
     /// [`crate::kube`] and [`crate::gateway_api`]. Belongs to this machine.
@@ -1820,6 +1824,10 @@ pub struct RouteConfig {
     /// client's idempotency key, so a payment is never made twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency: Option<Idempotency>,
+    /// Answers repeated `GET` requests from the gateway's memory. See
+    /// [`crate::cache`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<crate::cache::RouteCache>,
     /// Set on routes made from Kubernetes objects; see
     /// [`KubernetesSource`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2849,6 +2857,11 @@ impl Config {
         if let Some(t) = &self.tracing {
             validate_tracing(t)?;
         }
+        if let Some(c) = &self.cache
+            && let Err(m) = crate::cache::check_global(c)
+        {
+            return err(m);
+        }
         if let Some(c) = &self.cluster {
             validate_cluster(c)?;
         }
@@ -3334,6 +3347,23 @@ impl Config {
                 if llm_route {
                     return err(format!(
                         "route '{}' is an LLM route; idempotency keys are not supported there",
+                        r.name
+                    ));
+                }
+            }
+            if let Some(c) = &r.cache {
+                if let Err(m) = crate::cache::check(c) {
+                    return err(format!("route '{}' {m}", r.name));
+                }
+                if llm_route {
+                    return err(format!(
+                        "route '{}' is an LLM route, which has its own prompt cache; it can't have cache",
+                        r.name
+                    ));
+                }
+                if r.redirect.is_some() {
+                    return err(format!(
+                        "route '{}' answers every request with a redirect; it can't have cache",
                         r.name
                     ));
                 }

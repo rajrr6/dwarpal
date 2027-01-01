@@ -360,6 +360,14 @@ pub fn need(cfg: &Config, method: &str, segments: &[&str], body: &[u8]) -> Need 
             Projects(Perm::Routes, vec![route_project(cfg, &route).to_string()])
         }
         ("POST", ["alerts", "test"]) => Anywhere(Perm::Routes),
+        // Emptying one route's cache is route work on its project; every
+        // route's at once is the whole gateway's.
+        ("POST", ["cache", "purge"]) => match body_json(body)["route"].as_str() {
+            Some(r) if !r.is_empty() => {
+                Projects(Perm::Routes, vec![route_project(cfg, r).to_string()])
+            }
+            _ => Global(Perm::Gateway),
+        },
         ("PUT", ["slos", "targets", name]) | ("DELETE", ["slos", "targets", name]) => {
             // The target's project, before and after: a route's project,
             // the project named, or gateway-wide for every route.
@@ -596,6 +604,19 @@ pub fn filter(id: &Identity, cfg: &Config, segments: &[&str], v: &mut Value) {
                 .iter()
                 .any(|p| projects.contains(p))
         }),
+        ["cache"] => {
+            drop_other_routes(v, &routes);
+            retain(v, "cached_routes", |x| str_in(x, &routes));
+            // The totals, of the routes they may see.
+            let sum = |k: &str| {
+                v["routes"]
+                    .as_array()
+                    .map_or(0, |a| a.iter().filter_map(|r| r[k].as_u64()).sum::<u64>())
+            };
+            let (entries, bytes) = (sum("entries"), sum("bytes"));
+            v["entries"] = json!(entries);
+            v["bytes"] = json!(bytes);
+        }
         _ => drop_other_routes(v, &routes),
     }
 }
