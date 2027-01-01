@@ -46,6 +46,9 @@ and to prove each claim with numbers anyone can reproduce.
   policies, attack detection and blocking; projects, users and roles;
   many gateways from one config; Kubernetes Gateway API and service
   discovery; AI spend budgets, prompt cache and MCP tool rules.
+- **Next:** gRPC: HTTP/2 to upstreams (h2c and TLS) on both engines,
+  trailers and bidirectional streams passed through, cleartext HTTP/2 from
+  clients, gRPC health checks, and gateway refusals as gRPC status codes.
 
 ## Where Dwarpal can win
 

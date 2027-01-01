@@ -55,8 +55,12 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
 - **HTTPS, HTTP/2 and HTTP/3 for clients** on a second listener, with your
   certificate and key (`[server.tls]`). HTTP/2 works on both engines,
   HTTP/3 (QUIC, over UDP on the same port) on the core engine. Upstreams
-  are spoken to over HTTP/1.1. Benchmarks for each against NGINX are in
-  [bench/](bench/README.md).
+  are spoken to over HTTP/1.1, or HTTP/2 with `http2 = true`. Benchmarks
+  for each against NGINX are in [bench/](bench/README.md).
+- **gRPC**, on both engines: HTTP/2 to upstreams (cleartext h2c or TLS),
+  trailers passed through, streams both ways at once, cleartext HTTP/2
+  from clients (`h2c = true`), gRPC health checks, and the gateway's own
+  refusals sent as gRPC status codes. See [gRPC](#grpc).
 - **Automatic certificates** over ACME (Let's Encrypt or any ACME
   certificate authority), issued and renewed by themselves, and
   certificate files reloaded when they change, both with no restart, on
@@ -804,6 +808,53 @@ timeout_ms = 1000       # longest wait for one call; past it the call has failed
   [`examples/plugins/security-headers.wat`](examples/plugins/security-headers.wat)
   is a complete plugin.
 
+## gRPC
+
+gRPC runs over HTTP/2 and puts its status in trailers, so the gateway needs
+three things, all on both engines:
+
+```toml
+[server]
+listen = "0.0.0.0:8080"
+h2c = true            # gRPC clients without TLS (the HTTPS listener speaks HTTP/2 already)
+
+[[upstream]]
+name = "greeter"
+targets = ["10.0.0.5:50051"]
+http2 = true                       # h2c, or HTTP/2 by ALPN with tls = true
+health_check_grpc_service = ""     # grpc.health.v1.Health/Check; "" = the whole server
+read_timeout_secs = 300            # longest quiet gap on a stream
+
+[[route]]
+name = "greeter"
+path_prefix = "/helloworld.Greeter/"   # or "/helloworld.Greeter/SayHello", one method
+upstream = "greeter"
+auth = "api_key"
+rate_limit = { requests_per_second = 50, burst = 100 }
+```
+
+- Each worker keeps one HTTP/2 connection per target and sends calls on
+  it as streams. Request bodies go up while answers come down, so
+  bidirectional streaming works, and trailers (`grpc-status`,
+  `grpc-message`, your own metadata) reach the client. `te: trailers` is
+  sent to the upstream.
+- Routing, keys (sent as metadata: `x-api-key`, `authorization`), JWT,
+  mTLS, rate limits, IP rules, policies and attack detection work as for
+  any request, by the method's path.
+- When the gateway refuses a call itself it answers as gRPC does,
+  "trailers-only": HTTP 200, `content-type: application/grpc`, and
+  `grpc-status` with `grpc-message` in the head. 401 is `UNAUTHENTICATED`
+  (16), 403 `PERMISSION_DENIED` (7), 404 and 405 `UNIMPLEMENTED` (12), 429
+  and 413 `RESOURCE_EXHAUSTED` (8), 502 and 503 `UNAVAILABLE` (14), 504
+  `DEADLINE_EXCEEDED` (4). The access log keeps the HTTP status the
+  refusal stands for, and has `grpc_status` for every gRPC answer.
+- `health_check_grpc_service` makes the health check the standard gRPC
+  one; a target passes when it answers `SERVING`.
+- gRPC-Web, reflection-based transcoding to JSON and Kubernetes
+  `GRPCRoute` are not supported yet. An HTTP/1.1 client can still reach an
+  `http2` upstream (the answer comes chunked, trailers included), but gRPC
+  clients speak HTTP/2.
+
 ## Configuration
 
 Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.toml).
@@ -821,6 +872,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `access_log` | one JSON log line per request on stdout (default `true`) |
 | | `engine` | `"core"` (default) or `"pingora"` |
 | | `work_stealing` | let idle threads take queued work from busy ones (default `true`); see [bench](bench/README.md) before turning it off |
+| | `h2c` | also accept cleartext HTTP/2 (prior knowledge) on `listen`, as gRPC clients without TLS speak it (default `false`; read at start) |
 | `[server.tls]` | `listen`, `cert_file`, `key_file` | HTTPS listener (optional): `ip:port`, and PEM files for the certificate chain and private key, reloaded when they change; the plain `listen` keeps serving HTTP |
 | `[server.tls.acme]` | `domains`, `cache_dir`, `terms_agreed` | get the certificate over ACME instead of from files: the names on it, a private folder for the keys, and `true` once you accept the certificate authority's terms |
 | | `contact`, `directory`, `ca_file` | email addresses for the account, the ACME directory URL (default Let's Encrypt), and extra roots to trust for a private certificate authority |
@@ -884,6 +936,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `sign_secret_file` | sign every request to this upstream with the secret in this file (32 bytes or more) |
 | | `sign_body`, `sign_body_max_bytes` | also sign the body: each request body is read whole (up to `sign_body_max_bytes`, default 1 MiB, 413 past it), sent with `content-digest`, and signed as `v2` alongside `v1` |
 | | `tls`, `sni` | connect to targets over TLS |
+| | `http2` | speak HTTP/2 to the targets: by ALPN over TLS, cleartext (h2c) otherwise, with calls sharing connections as streams and trailers passed on; gRPC services need it (default `false`) |
 | | `health_check_interval_secs` | seconds between health checks, `0` turns them off (default `5`); a check opens a TCP connection unless `health_check_path` is set |
 | | `dns_refresh_secs` | seconds between new lookups of target host names, so a backend that moves address is followed (default `30`, `0` looks up only when the upstream changes); IP targets are never looked up |
 | `[upstream.discovery]` | `kind`, `service` | more targets from a registry, with `targets` allowed empty: `"kubernetes"` (the ready endpoints of a Service), `"consul"` (instances passing their checks) or `"dns_srv"` (SRV records, lowest priority, by weight); `service` is the Service, the Consul service or the SRV name |
@@ -891,6 +944,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `address`, `tag`, `datacenter`, `token_env` | `consul`: the agent (default `http://127.0.0.1:8500`), a tag the instances must have, the datacenter, and the environment variable holding an ACL token |
 | | `refresh_secs` | seconds between lookups, 1 to 3600 (default `10`); a failed or empty lookup keeps the last good answer |
 | | `health_check_path`, `health_check_host` | make the check an HTTP GET to this path (over TLS with `tls`), passing on any 2xx or 3xx; the Host header defaults to `sni` or the first target's host |
+| | `health_check_grpc_service` | with `http2`: make the check a call to `grpc.health.v1.Health/Check` for this service (`""`: the whole server), passing on `SERVING`; not with `health_check_path` |
 | | `health_check_timeout_ms`, `health_check_failures`, `health_check_successes` | longest wait for one check (default `1000`), and checks in a row that must fail to take a target out and pass to put it back (default `1` each, at most `10`) |
 | | `connect_timeout_ms`, `read_timeout_secs` | longest wait to connect to a target (default `5000`), and for the response head and between reads of the body (default `60`); a timeout answers `504` |
 | | `retries` | other targets to try when one fails (default `1`, at most `5`): always when a target can't be connected to, and for GET, HEAD and OPTIONS with no body when a target fails before answering |
@@ -988,6 +1042,9 @@ a `message` and the `request_id`:
 | 403 | `forbidden` | key, token or certificate valid but not allowed on this route |
 | 429 | `rate_limited` | over the limit; see `Retry-After` and `RateLimit-Reset` (seconds until the bucket is full) |
 | 502/503 | | upstream unreachable or no healthy target |
+
+A gRPC request (`content-type: application/grpc`) gets the same refusals as
+gRPC status codes instead; see [gRPC](#grpc).
 
 ## Benchmarks
 

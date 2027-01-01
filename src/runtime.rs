@@ -315,6 +315,32 @@ fn health_check(
         usize::from(u.health_check_failures),
         usize::from(u.health_check_successes),
     );
+    if let Some(service) = &u.health_check_grpc_service {
+        let host = u.health_check_host();
+        let port = u
+            .targets
+            .first()
+            .and_then(|t| t.rsplit_once(':'))
+            .map(|(_, p)| p.to_string());
+        return Box::new(crate::grpc::GrpcHealthCheck {
+            service: service.clone(),
+            tls: u.tls,
+            sni: if u.sni.is_empty() {
+                host.clone()
+            } else {
+                u.sni.clone()
+            },
+            authority: match port {
+                Some(p) if u.health_check_host.is_none() && !host.contains(':') => {
+                    format!("{host}:{p}")
+                }
+                _ => host,
+            },
+            timeout: within,
+            consecutive_failure: fail,
+            consecutive_success: pass,
+        });
+    }
     let Some(path) = &u.health_check_path else {
         let mut c = TcpHealthCheck::new();
         c.peer_template.options.connection_timeout = Some(within);
@@ -330,6 +356,10 @@ fn health_check(
     c.peer_template.options.connection_timeout = Some(within);
     c.peer_template.options.total_connection_timeout = Some(within);
     c.peer_template.options.read_timeout = Some(within);
+    if u.http2 {
+        // HTTP/2 only, cleartext or by ALPN, as the proxy connects.
+        c.peer_template.options.set_http_version(2, 2);
+    }
     c.consecutive_failure = fail;
     c.consecutive_success = pass;
     // The path and host were checked when the config loaded.

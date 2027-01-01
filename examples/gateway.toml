@@ -116,6 +116,20 @@ rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route'
 # Signed requests to an upstream: add to its [[upstream]]
 # sign_secret_file = "/etc/dwarpal/payments-hmac"
 
+# gRPC: an HTTP/2 upstream and a route per service (or per method). Add
+# h2c = true to [server] for clients without TLS.
+# [[upstream]]
+# name = "greeter"
+# targets = ["127.0.0.1:50051"]
+# http2 = true                       # h2c; with tls = true, HTTP/2 by ALPN
+# health_check_grpc_service = ""     # grpc.health.v1.Health/Check, whole server
+#
+# [[route]]
+# name = "greeter"
+# path_prefix = "/helloworld.Greeter/"
+# upstream = "greeter"
+# auth = "api_key"                   # refusals come back as gRPC status codes
+
 # Alerts by email. Rules can also be added on the dashboard's Alerts tab.
 # [alerts.email]
 # smtp_host = "smtp.example.com"        # port 587 with STARTTLS by default

@@ -118,7 +118,7 @@
     <h2>Upstreams</h2>
     <p class="lede">The services behind the gateway, with health checks, timeouts and signing.</p>
     <div class="table-wrap"><table id="t-up-list"><thead><tr>
-      <th>Name</th><th>Targets</th><th>TLS</th><th>Health check</th><th>Timeouts</th><th>Signing</th><th></th>
+      <th>Name</th><th>Targets</th><th>Protocol</th><th>Health check</th><th>Timeouts</th><th>Signing</th><th></th>
     </tr></thead><tbody></tbody></table></div>
     <h3>Add or edit an upstream</h3>
     <form id="up-form" class="grid">
@@ -132,11 +132,13 @@
       <label>Health check interval, seconds (0 = off)<input name="interval" type="number" min="0" value="5"></label>
       <label>SNI (when TLS is on)<input name="sni"></label>
       <label class="check"><input name="tls" type="checkbox"> Connect over TLS</label>
+      <label class="check"><input name="http2" type="checkbox"> Speak HTTP/2 (gRPC services need it)</label>
       <label>Connect timeout, ms<input name="connect_timeout_ms" type="number" min="1" max="60000" value="5000"></label>
       <label>Read timeout, seconds<input name="read_timeout_secs" type="number" min="1" max="3600" value="60"></label>
       <label>Retries on another target (safe methods)<input name="retries" type="number" min="0" max="5" value="1"></label>
       <label>HTTP health check path (empty = TCP check)<input name="health_check_path" placeholder="/healthz"></label>
       <label>Health check Host header<input name="health_check_host"></label>
+      <label>gRPC health check service (HTTP/2 only; empty = none)<input name="health_check_grpc_service" placeholder="helloworld.Greeter, or * for the whole server"></label>
       <label>Health check timeout, ms<input name="health_check_timeout_ms" type="number" min="1" value="1000"></label>
       <label>Failures before marked down<input name="health_check_failures" type="number" min="1" value="1"></label>
       <label>Successes before marked up<input name="health_check_successes" type="number" min="1" value="1"></label>

@@ -42,6 +42,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 
+mod h2up;
+
 /// Largest request or response head accepted.
 const MAX_HEAD: usize = 64 * 1024;
 /// Most headers in one head.
@@ -69,6 +71,9 @@ fn up_times(up: Option<&UpstreamConfig>) -> (Duration, Duration) {
 struct Worker {
     plain: RefCell<HashMap<SocketAddr, Vec<Up>>>,
     tls: RefCell<HashMap<(SocketAddr, String), Vec<Up>>>,
+    /// HTTP/2 connections to `http2` upstreams, shared by requests as
+    /// streams.
+    h2: h2up::Pool,
 }
 
 impl Worker {
@@ -84,6 +89,10 @@ impl Worker {
     }
 
     fn give_back(&self, addr: SocketAddr, sni: Option<&str>, conn: Up) {
+        if let Up::H2(_) = conn {
+            // A finished HTTP/2 stream; its connection stays in `h2`.
+            return;
+        }
         let mut plain = self.plain.borrow_mut();
         let mut tls = self.tls.borrow_mut();
         let pool = match sni {
@@ -96,10 +105,12 @@ impl Worker {
     }
 }
 
-/// A connection to an upstream, plain or TLS.
+/// A connection to an upstream, plain or TLS, or the answer side of one
+/// HTTP/2 stream, which reads as an HTTP/1.1 response.
 enum Up {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+    H2(Box<h2up::H2Recv>),
 }
 
 impl AsyncRead for Up {
@@ -111,6 +122,7 @@ impl AsyncRead for Up {
         match self.get_mut() {
             Up::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Up::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Up::H2(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -124,6 +136,11 @@ impl AsyncWrite for Up {
         match self.get_mut() {
             Up::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Up::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            // The request body goes through `h2up::H2Send`.
+            Up::H2(_) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "an HTTP/2 stream's answer side is not written to",
+            ))),
         }
     }
 
@@ -131,6 +148,7 @@ impl AsyncWrite for Up {
         match self.get_mut() {
             Up::Plain(s) => Pin::new(s).poll_flush(cx),
             Up::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Up::H2(_) => Poll::Ready(Ok(())),
         }
     }
 
@@ -138,6 +156,7 @@ impl AsyncWrite for Up {
         match self.get_mut() {
             Up::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Up::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Up::H2(_) => Poll::Ready(Ok(())),
         }
     }
 }
@@ -147,31 +166,42 @@ impl AsyncWrite for Up {
 pub(crate) fn tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
     CONFIG
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            let found = rustls_native_certs::load_native_certs()
-                .map_err(|e| format!("cannot load trusted certificates: {e}"))?;
-            for cert in found {
-                let _ = roots.add(cert);
-            }
-            if roots.is_empty() {
-                return Err("no trusted certificates found".to_string());
-            }
-            // The same crypto provider Pingora's rustls build uses. rustls
-            // marks it deprecated because it lacks post-quantum key exchange;
-            // that needs aws-lc-rs, a larger C dependency.
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let mut config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| e.to_string())?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            Ok(Arc::new(config))
-        })
+        .get_or_init(|| client_tls(b"http/1.1"))
         .clone()
         .map_err(io::Error::other)
+}
+
+/// As `tls_config`, offering HTTP/2 (`h2`) instead, for `http2` upstreams.
+pub(crate) fn tls_config_h2() -> io::Result<Arc<rustls::ClientConfig>> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| client_tls(b"h2"))
+        .clone()
+        .map_err(io::Error::other)
+}
+
+fn client_tls(alpn: &[u8]) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let found = rustls_native_certs::load_native_certs()
+        .map_err(|e| format!("cannot load trusted certificates: {e}"))?;
+    for cert in found {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        return Err("no trusted certificates found".to_string());
+    }
+    // The same crypto provider Pingora's rustls build uses. rustls
+    // marks it deprecated because it lacks post-quantum key exchange;
+    // that needs aws-lc-rs, a larger C dependency.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![alpn.to_vec()];
+    Ok(Arc::new(config))
 }
 
 /// Set when the process starts shutting down: workers stop accepting and
@@ -369,6 +399,33 @@ pub fn quic_server_config(
 /// How long a client gets to finish the TLS handshake.
 const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
 
+/// What a cleartext HTTP/2 client sends first (RFC 9113, section 3.4).
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Whether a cleartext connection starts with the HTTP/2 preface (h2c
+/// with prior knowledge). It only looks; the bytes stay to be read.
+async fn h2_preface(stream: &TcpStream) -> bool {
+    let deadline = Instant::now() + TLS_HANDSHAKE;
+    let mut buf = [0u8; 24];
+    loop {
+        let n = match tokio::time::timeout_at(deadline.into(), stream.peek(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            _ => return false,
+        };
+        if n == 0 || buf[..n] != H2_PREFACE[..n] {
+            return false;
+        }
+        if n == H2_PREFACE.len() {
+            return true;
+        }
+        // Only part of it so far.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        if Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
 fn worker_main(
     shared: Arc<Shared>,
     listener: std::net::TcpListener,
@@ -386,6 +443,7 @@ fn worker_main(
     let worker = Rc::new(Worker {
         plain: RefCell::new(HashMap::new()),
         tls: RefCell::new(HashMap::new()),
+        h2: RefCell::new(HashMap::new()),
     });
     local.block_on(&rt, async move {
         let listener = TcpListener::from_std(listener).expect("listener");
@@ -413,6 +471,8 @@ fn worker_main(
             ),
             None => (None, None),
         };
+        // Read at start only, as the listeners are.
+        let h2c = shared.current().cfg.server.h2c;
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         while !STOPPING.load(Ordering::Relaxed) {
             let (accepted, https) = tokio::select! {
@@ -453,7 +513,7 @@ fn worker_main(
                             // the handshake was the whole answer.
                             let _ = tls.shutdown().await;
                         } else if alpn == Some(b"h2") {
-                            let _ = serve_h2(tls, peer, client_cert, shared, worker).await;
+                            let _ = serve_h2(tls, peer, true, client_cert, shared, worker).await;
                         } else {
                             let _ = serve(tls, peer, true, client_cert, &shared, &worker).await;
                         }
@@ -461,7 +521,11 @@ fn worker_main(
                 });
             } else {
                 tokio::task::spawn_local(async move {
-                    let _ = serve(stream, peer, false, None, &shared, &worker).await;
+                    if h2c && h2_preface(&stream).await {
+                        let _ = serve_h2(stream, peer, false, None, shared, worker).await;
+                    } else {
+                        let _ = serve(stream, peer, false, None, &shared, &worker).await;
+                    }
                 });
             }
         }
@@ -912,6 +976,10 @@ struct ReqLog {
     target: Option<SocketAddr>,
     /// CORS headers for the gateway's own answers to an allowed origin.
     cors: Vec<(String, String)>,
+    /// A gRPC request: the gateway's own refusals go out as gRPC status.
+    grpc: bool,
+    /// The `grpc-status` of the answer, from its trailers or head.
+    grpc_status: Option<u32>,
 }
 
 impl ReqLog {
@@ -938,6 +1006,8 @@ impl ReqLog {
             host: String::new(),
             target: None,
             cors: Vec::new(),
+            grpc: false,
+            grpc_status: None,
         }
     }
 
@@ -962,6 +1032,8 @@ impl ReqLog {
         self.trace = None;
         self.host.clear();
         self.target = None;
+        self.grpc = false;
+        self.grpc_status = None;
     }
 
     fn record(&mut self, shared: &Shared, rt: &Runtime, client_ip: &str) {
@@ -1008,6 +1080,7 @@ impl ReqLog {
                 duration_ms,
                 outcome: self.outcome,
                 error: self.error.clone(),
+                grpc_status: self.grpc_status,
             });
         }
         if rt.attacks_for(self.route).is_some()
@@ -2942,6 +3015,10 @@ pub(crate) fn mirror(rt: &Runtime, route: usize, request: &[u8]) {
     ) else {
         return;
     };
+    // Copies go out over HTTP/1.1 only.
+    if u.http2 {
+        return;
+    }
     let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
         return;
     };
@@ -3347,21 +3424,37 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         mirror(rt, i, &c.out);
     }
 
-    let (mut upstream, resp, target_addr, _in_flight) = match exchange(
-        worker,
-        rt,
-        up,
-        idempotent,
-        target_addr,
-        sni,
-        &c.out,
-        body_now,
-        client,
-        &mut c.buf,
-        &mut c.ubuf,
-    )
-    .await
-    {
+    let sent = if up.is_some_and(|u| u.http2) {
+        h2up::exchange_h2(
+            worker,
+            rt,
+            up,
+            target_addr,
+            sni,
+            &c.out,
+            body_now,
+            client,
+            &mut c.buf,
+            &mut c.ubuf,
+        )
+        .await
+    } else {
+        exchange(
+            worker,
+            rt,
+            up,
+            idempotent,
+            target_addr,
+            sni,
+            &c.out,
+            body_now,
+            client,
+            &mut c.buf,
+            &mut c.ubuf,
+        )
+        .await
+    };
+    let (mut upstream, resp, target_addr, _in_flight) = match sent {
         Ok(x) => {
             log.target = Some(x.2);
             x
@@ -3663,6 +3756,7 @@ enum H2Event {
 async fn serve_h2<C: AsyncRead + AsyncWrite + Unpin + 'static>(
     io: C,
     peer: SocketAddr,
+    https: bool,
     client_cert: Option<[u8; 32]>,
     shared: Arc<Shared>,
     worker: Rc<Worker>,
@@ -3708,6 +3802,7 @@ async fn serve_h2<C: AsyncRead + AsyncWrite + Unpin + 'static>(
                         req,
                         respond,
                         &ip,
+                        https,
                         client_cert,
                         &mut log,
                         &rt,
@@ -3828,6 +3923,8 @@ trait Responder {
     async fn data(&mut self, data: Bytes) -> io::Result<()>;
     /// Ends the body.
     async fn finish(&mut self) -> io::Result<()>;
+    /// Ends the body with trailer fields.
+    async fn trailers(&mut self, fields: http::HeaderMap) -> io::Result<()>;
     /// Cuts the stream off after a failure partway through the body.
     fn abort(&mut self);
 }
@@ -3881,6 +3978,14 @@ impl Responder for H2Responder {
         send.send_data(Bytes::new(), true).map_err(io::Error::other)
     }
 
+    async fn trailers(&mut self, fields: http::HeaderMap) -> io::Result<()> {
+        let send = self
+            .send
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no head"))?;
+        send.send_trailers(fields).map_err(io::Error::other)
+    }
+
     fn abort(&mut self) {
         match &mut self.send {
             Some(s) => s.send_reset(h2::Reason::INTERNAL_ERROR),
@@ -3891,6 +3996,46 @@ impl Responder for H2Responder {
 
 /// Sends a response the gateway makes itself.
 async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> io::Result<()> {
+    let refusal = match a {
+        Answer::Error {
+            status,
+            error,
+            message,
+            extra,
+            ..
+        } => Some((*status, *error, *message, extra)),
+        Answer::Refused {
+            status,
+            error,
+            message,
+            extra,
+            ..
+        } => Some((*status, *error, message.as_str(), extra)),
+        _ => None,
+    };
+    if log.grpc
+        && let Some((status, error, message, extra)) = refusal
+    {
+        // A gRPC client reads `grpc-status`, so the refusal goes out as
+        // gRPC's "Trailers-Only" answer: HTTP 200, the status in the head,
+        // no body. The log keeps the HTTP status it stands for.
+        log.status = status;
+        log.outcome = error;
+        log.grpc_status = Some(crate::grpc::status_for_http(status));
+        let mut resp = http::Response::builder().status(200);
+        for (k, v) in crate::grpc::trailers_only(status, message) {
+            resp = resp.header(k, v);
+        }
+        resp = resp.header("x-request-id", log.request_id.as_str());
+        for (k, v) in extra {
+            resp = resp.header(*k, v.as_str());
+        }
+        for (k, v) in &log.cors {
+            resp = resp.header(k.as_str(), v.as_str());
+        }
+        let resp = resp.body(()).map_err(io::Error::other)?;
+        return out.head(resp, true).await;
+    }
     if let Answer::Plugin {
         outcome,
         status,
@@ -3984,6 +4129,7 @@ async fn mux_body<R: Responder>(
     out: &mut R,
     mut tap: Tap<'_>,
     read_in: Duration,
+    grpc_status: &mut Option<u32>,
 ) -> io::Result<()> {
     let mut feed = |d: &[u8]| {
         if let Some(t) = tap.as_mut() {
@@ -4007,11 +4153,21 @@ async fn mux_body<R: Responder>(
         Framing::Chunked => {
             let mut c = Chunked::default();
             let mut data = BytesMut::new();
+            let mut trailer = Vec::new();
             loop {
                 if !ubuf.is_empty() {
                     let n = c
                         .decode(ubuf, &mut |d| data.extend_from_slice(d))
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    if c.trailer_at != usize::MAX {
+                        trailer.extend_from_slice(&ubuf[c.trailer_at.min(n)..n]);
+                        if trailer.len() > MAX_HEAD {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "trailers too large",
+                            ));
+                        }
+                    }
                     ubuf.advance(n);
                     if !data.is_empty() {
                         feed(&data);
@@ -4022,6 +4178,15 @@ async fn mux_body<R: Responder>(
                     break;
                 }
                 read_more(upstream, ubuf, read_in).await?;
+            }
+            // Trailers, gRPC's status among them, go on as HTTP/2 or
+            // HTTP/3 trailers.
+            let fields = trailer_fields(&trailer);
+            if !fields.is_empty() {
+                if let Some(v) = fields.get("grpc-status") {
+                    *grpc_status = crate::grpc::parse_status(v.as_bytes());
+                }
+                return out.trailers(fields).await;
             }
         }
         Framing::UntilClose => loop {
@@ -4041,9 +4206,45 @@ async fn mux_body<R: Responder>(
     out.finish().await
 }
 
+/// The fields of a chunked body's trailer section, without the ones that
+/// describe the message or the connection, which a trailer must not set.
+fn trailer_fields(section: &[u8]) -> http::HeaderMap {
+    let mut fields = http::HeaderMap::new();
+    for line in section.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
+        if mux_drops(name)
+            || ["content-length", "content-type", "content-encoding", "host"]
+                .iter()
+                .any(|n| eq_ic(name, n))
+        {
+            continue;
+        }
+        if let (Ok(n), Ok(v)) = (
+            http::HeaderName::from_bytes(name),
+            http::HeaderValue::from_bytes(value),
+        ) {
+            fields.append(n, v);
+        }
+    }
+    fields
+}
+
 /// Response headers that HTTP/2 and HTTP/3 do not carry.
 fn mux_drops(name: &[u8]) -> bool {
     hop_by_hop(name) || eq_ic(name, "transfer-encoding") || eq_ic(name, "x-request-id")
+}
+
+/// Stops a spawned task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// The `alt-svc` header that tells clients HTTP/3 is on, when it is.
@@ -4054,6 +4255,7 @@ async fn handle_h2(
     req: http::Request<h2::RecvStream>,
     respond: h2::server::SendResponse<Bytes>,
     client_ip: &str,
+    https: bool,
     client_cert: Option<[u8; 32]>,
     log: &mut ReqLog,
     rt: &Runtime,
@@ -4072,6 +4274,7 @@ async fn handle_h2(
         has_body,
         out,
         client_ip,
+        https,
         client_cert,
         log,
         rt,
@@ -4085,12 +4288,13 @@ async fn handle_h2(
 /// head and goes through `prepare`, the same checks as HTTP/1, then to the
 /// upstream over HTTP/1.1 from the same pool.
 #[allow(clippy::too_many_arguments)]
-async fn handle_mux<S: BodySource + Unpin, R: Responder>(
+async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
     parts: http::request::Parts,
     body: S,
     has_body: bool,
     mut respond: R,
     client_ip: &str,
+    https: bool,
     client_cert: Option<[u8; 32]>,
     log: &mut ReqLog,
     rt: &Runtime,
@@ -4103,9 +4307,13 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
         out: Vec::with_capacity(1024),
         hdrs: Vec::with_capacity(32),
         client_ip: client_ip.to_string(),
-        https: true,
+        https,
         client_cert,
     };
+    log.grpc = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .is_some_and(|v| crate::grpc::is_grpc(v.as_bytes()));
 
     // The request as HTTP/1.1. `:authority` becomes `host`, and split
     // cookies are joined again (RFC 9113, section 8.2.3).
@@ -4241,21 +4449,71 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
     {
         mirror(rt, i, &c.out);
     }
-    let (mut upstream, resp, target, _in_flight) = match exchange(
-        worker,
-        rt,
-        f.up,
-        f.idempotent,
-        f.target,
-        f.sni,
-        &c.out,
-        f.framing,
-        &mut src,
-        &mut c.buf,
-        &mut c.ubuf,
-    )
-    .await
-    {
+    // The body still being sent to an HTTP/2 upstream; stopped when the
+    // answer is through.
+    let mut _pump = None;
+    let sent = if !f.up.is_some_and(|u| u.http2) {
+        exchange(
+            worker,
+            rt,
+            f.up,
+            f.idempotent,
+            f.target,
+            f.sni,
+            &c.out,
+            f.framing,
+            &mut src,
+            &mut c.buf,
+            &mut c.ubuf,
+        )
+        .await
+    } else if f.framing == Framing::None {
+        h2up::exchange_h2(
+            worker,
+            rt,
+            f.up,
+            f.target,
+            f.sni,
+            &c.out,
+            f.framing,
+            &mut src,
+            &mut c.buf,
+            &mut c.ubuf,
+        )
+        .await
+    } else {
+        // Both ways at once: the body goes up while the answer comes
+        // down, as gRPC's bidirectional streams need.
+        match h2up::open(worker, rt, f.up, f.target, f.sni, &c.out, f.framing).await {
+            Ok((mut send, mut conn, target, in_flight)) => {
+                let framing = f.framing;
+                let mut buf = std::mem::take(&mut c.buf);
+                let mut body = src;
+                _pump = Some(AbortOnDrop(tokio::task::spawn_local(async move {
+                    let sent = copy_body(
+                        framing,
+                        &mut body,
+                        &mut buf,
+                        &mut send,
+                        CLIENT_IDLE,
+                        false,
+                        true,
+                        None,
+                    )
+                    .await;
+                    if sent.is_err() {
+                        send.reset();
+                    }
+                })));
+                c.ubuf.clear();
+                h2up::read_head(rt, f.up, target, &mut conn, &mut c.ubuf, up_times(f.up).1)
+                    .await
+                    .map(|r| (conn, r, target, in_flight))
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let (mut upstream, resp, target, _in_flight) = match sent {
         Ok(x) => {
             log.target = Some(x.2);
             x
@@ -4302,6 +4560,13 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
         up_keepalive = false;
     }
     log.status = resp.status;
+    if let Some(h) = resp
+        .hdrs
+        .iter()
+        .find(|h| eq_ic(slice(ub, h.name), "grpc-status"))
+    {
+        log.grpc_status = crate::grpc::parse_status(slice(ub, h.value));
+    }
     if let Some(g) = &mut llm_guard {
         g.observe(resp.status, ub, &resp.hdrs);
     }
@@ -4409,6 +4674,7 @@ async fn handle_mux<S: BodySource + Unpin, R: Responder>(
             &mut respond,
             if tap { Some(&mut feed) } else { None },
             up_times(f.up).1,
+            &mut log.grpc_status,
         )
         .await
     {
@@ -4587,6 +4853,14 @@ impl Responder for H3Responder {
         self.send.finish().await.map_err(io::Error::other)
     }
 
+    async fn trailers(&mut self, fields: http::HeaderMap) -> io::Result<()> {
+        self.send
+            .send_trailers(fields)
+            .await
+            .map_err(io::Error::other)?;
+        self.finish().await
+    }
+
     fn abort(&mut self) {
         self.send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
     }
@@ -4624,6 +4898,7 @@ async fn handle_h3(
         has_body,
         H3Responder { send },
         client_ip,
+        true,
         client_cert,
         log,
         rt,

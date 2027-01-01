@@ -23,6 +23,7 @@ pub mod discovery;
 pub mod dns;
 pub mod fastcore;
 pub mod gateway_api;
+pub mod grpc;
 pub mod http_client;
 pub mod idempotency;
 pub mod iplist;

@@ -329,9 +329,11 @@ async function loadConfig() {
     const cb = u.circuit_breaker ? " · breaker after " + u.circuit_breaker.failures + " failures" : "";
     const listed = u.targets.map((t, i) => u.weights && u.weights.length ? t + " ×" + u.weights[i] : t).join(", ");
     cell(tr, [listed, discoveryText(u.discovery), how + cb].filter(Boolean).join(" · "));
-    cell(tr, u.tls ? "on (" + u.sni + ")" : "off");
+    cell(tr, (u.http2 ? "HTTP/2" : "HTTP/1.1") + (u.tls ? " over TLS (" + u.sni + ")" : ""));
+    const grpcCheck = u.health_check_grpc_service == null ? null
+      : "gRPC " + (u.health_check_grpc_service || "whole server");
     cell(tr, u.health_check_interval_secs
-      ? (u.health_check_path ? "HTTP " + u.health_check_path : "TCP") + " every " + u.health_check_interval_secs + "s"
+      ? (grpcCheck || (u.health_check_path ? "HTTP " + u.health_check_path : "TCP")) + " every " + u.health_check_interval_secs + "s"
       : "off");
     cell(tr, "connect " + u.connect_timeout_ms + " ms, read " + u.read_timeout_secs + " s, " + u.retries + " retries");
     cell(tr, u.sign_secret_file ? (u.sign_body ? "headers and body" : "headers") : "off");
@@ -464,6 +466,9 @@ function editUpstream(u) {
   el(f, "cb_open_secs").value = u.circuit_breaker ? u.circuit_breaker.open_secs : "";
   el(f, "sni").value = u.sni;
   el(f, "tls").checked = u.tls;
+  el(f, "http2").checked = !!u.http2;
+  el(f, "health_check_grpc_service").value = u.health_check_grpc_service == null ? ""
+    : (u.health_check_grpc_service || "*");
   for (const k of UP_NUMBERS) el(f, k).value = u[k];
   el(f, "health_check_path").value = u.health_check_path || "";
   el(f, "health_check_host").value = u.health_check_host || "";
@@ -480,7 +485,7 @@ $("#up-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  for (const k of ["health_check_path", "health_check_host", "sign_secret_file", "sign_body", "weights", "balance", "hash_on"]) delete orig[k];
+  for (const k of ["health_check_path", "health_check_host", "health_check_grpc_service", "http2", "sign_secret_file", "sign_body", "weights", "balance", "hash_on"]) delete orig[k];
   const origBreaker = orig.circuit_breaker;
   delete orig.circuit_breaker;
   const up = {
@@ -497,6 +502,9 @@ $("#up-form").addEventListener("submit", async (e) => {
     if (v) up[k] = v;
   }
   if (el(f, "sign_body").checked) up.sign_body = true;
+  if (el(f, "http2").checked) up.http2 = true;
+  const grpcService = el(f, "health_check_grpc_service").value.trim();
+  if (grpcService) up.health_check_grpc_service = grpcService === "*" ? "" : grpcService;
   const weights = list(el(f, "weights").value).map(Number);
   if (weights.length) up.weights = weights;
   if (el(f, "balance").value !== "round_robin") up.balance = el(f, "balance").value;
