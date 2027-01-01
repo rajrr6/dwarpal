@@ -30,6 +30,7 @@ PAGES = [
     ("configuration.md", "Configuration", ("readme", "Configuration")),
     ("dashboard.md", "Admin dashboard and API", ("readme", "Admin dashboard")),
     ("alerts.md", "Alerts", ("readme", "Alerts")),
+    ("reliability.md", "Reliability targets", ("readme", "Reliability targets")),
     ("policies.md", "Policies", ("readme", "Policies")),
     ("attacks.md", "Attack detection", ("readme", "Attack detection")),
     ("portal.md", "Developer portal", ("readme", "Developer portal")),

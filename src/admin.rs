@@ -37,6 +37,7 @@ const APP_JS: &str = include_str!("dashboard/app.js");
 const APP_CSS: &str = include_str!("dashboard/app.css");
 const PAGES_JS: &str = include_str!("dashboard/pages.js");
 const ALERTS_JS: &str = include_str!("dashboard/alerts.js");
+const RELIABILITY_JS: &str = include_str!("dashboard/reliability.js");
 const SECURITY_JS: &str = include_str!("dashboard/security.js");
 const SHAPING_JS: &str = include_str!("dashboard/shaping.js");
 const POLICIES_JS: &str = include_str!("dashboard/policies.js");
@@ -548,6 +549,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         ("GET", "/app.js") => ("text/javascript; charset=utf-8", APP_JS),
         ("GET", "/pages.js") => ("text/javascript; charset=utf-8", PAGES_JS),
         ("GET", "/alerts.js") => ("text/javascript; charset=utf-8", ALERTS_JS),
+        ("GET", "/reliability.js") => ("text/javascript; charset=utf-8", RELIABILITY_JS),
         ("GET", "/security.js") => ("text/javascript; charset=utf-8", SECURITY_JS),
         ("GET", "/shaping.js") => ("text/javascript; charset=utf-8", SHAPING_JS),
         ("GET", "/policies.js") => ("text/javascript; charset=utf-8", POLICIES_JS),
@@ -1247,6 +1249,46 @@ impl AdminApp {
                         }
                     }
                     Ok(())
+                })
+                .await
+            }
+            ("GET", ["slos"]) => json_response(200, self.shared.slo.view(&rt.cfg)),
+            ("PUT", ["slos", "targets", name]) => {
+                let target: crate::config::SloTarget = match parse(&req.body) {
+                    Ok(t) => t,
+                    Err(e) => return e,
+                };
+                if target.name != *name {
+                    return error_response(
+                        400,
+                        "name_mismatch",
+                        "name in the body must match the URL",
+                    );
+                }
+                self.change(ip, "put_slo_target", name, move |c| {
+                    let slo = c.slo.get_or_insert_with(Default::default);
+                    match slo.targets.iter_mut().find(|t| t.name == target.name) {
+                        Some(t) => *t = target,
+                        None => slo.targets.push(target),
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            ("DELETE", ["slos", "targets", name]) => {
+                let name = name.to_string();
+                self.change(ip, "delete_slo_target", &name.clone(), move |c| {
+                    let targets = c.slo.as_mut().map(|s| &mut s.targets);
+                    if let Some(targets) = targets {
+                        let before = targets.len();
+                        targets.retain(|t| t.name != name);
+                        if targets.len() < before {
+                            return Ok(());
+                        }
+                    }
+                    Err(ApplyError::Invalid(format!(
+                        "no reliability target named '{name}'"
+                    )))
                 })
                 .await
             }
@@ -2275,6 +2317,51 @@ routes = ["docs", "orders"]
             .await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         assert_eq!(key_routes(&a, "docs-only"), ["docs", "orders"]);
+    }
+
+    #[tokio::test]
+    async fn reliability_targets_crud() {
+        let a = app();
+        let call = |m: &'static str, path: &'static str, b: &'static str| {
+            a.handle(req(m, path, b, Some(TOKEN), "1.1.1.1"))
+        };
+        let v = body(&call("GET", "/api/slos", "").await);
+        assert_eq!(v["enabled"], false);
+        let t = r#"{"name":"r-fast","route":"r","objective":99.9,"latency_ms":300}"#;
+        let r = call("PUT", "/api/slos/targets/r-fast", t).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(call("PUT", "/api/slos/targets/other", t).await.status, 400);
+        let bad = r#"{"name":"r-fast","route":"r","objective":100}"#;
+        assert_eq!(
+            call("PUT", "/api/slos/targets/r-fast", bad).await.status,
+            400
+        );
+        let bad = r#"{"name":"r-fast","route":"nope","objective":99}"#;
+        assert_eq!(
+            call("PUT", "/api/slos/targets/r-fast", bad).await.status,
+            400
+        );
+        let v = body(&call("GET", "/api/slos", "").await);
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["targets"][0]["name"], "r-fast");
+        assert_eq!(v["targets"][0]["state"], "pending");
+        assert_eq!(v["targets"][0]["window_days"], 30);
+        assert_eq!(v["checks"].as_array().unwrap().len(), 3);
+        let rt = a.shared.current();
+        assert_eq!(
+            rt.cfg.slo.as_ref().unwrap().targets[0].latency_ms,
+            Some(300)
+        );
+        // The route can't go while a target covers it.
+        assert_eq!(call("DELETE", "/api/routes/r", "").await.status, 400);
+        assert_eq!(
+            call("DELETE", "/api/slos/targets/r-fast", "").await.status,
+            200
+        );
+        assert_eq!(
+            call("DELETE", "/api/slos/targets/r-fast", "").await.status,
+            400
+        );
     }
 
     #[tokio::test]

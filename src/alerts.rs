@@ -679,31 +679,46 @@ const TRIES: [Duration; 3] = [
     Duration::from_secs(60),
 ];
 
+/// Emails one message with whatever `[alerts.email]` settings are current
+/// at each try, trying 3 times over about a minute. `failed` hears each
+/// failed try. Returns what to record: `sent`, `failed: ...` or `log only`.
+pub async fn send_with_retries(
+    shared: &Shared,
+    what: &str,
+    make: impl Fn(&AlertEmailConfig, &str) -> smtp::Message,
+    failed: impl Fn(&str),
+) -> String {
+    let mut outcome = String::new();
+    for wait in TRIES {
+        tokio::time::sleep(wait).await;
+        let rt = shared.current();
+        let Some(email) = rt.cfg.alerts.as_ref().and_then(|a| a.email.clone()) else {
+            return "log only".to_string();
+        };
+        let msg = make(&email, &gateway_name(&rt.cfg.server.listen));
+        match deliver(email, msg).await {
+            Ok(done) => return done,
+            Err(m) => {
+                eprintln!("dwarpal: cannot email {what}: {m}");
+                outcome = format!("failed: {m}");
+                failed(&outcome);
+            }
+        }
+    }
+    outcome
+}
+
 /// Emails alerts one at a time, apart from the checks, so a slow or dead
 /// SMTP server never holds those up. Each try uses the current settings.
 async fn send_queued(shared: Arc<Shared>, mut queue: tokio::sync::mpsc::Receiver<AlertEvent>) {
     while let Some(e) = queue.recv().await {
-        let mut outcome = String::new();
-        for wait in TRIES {
-            tokio::time::sleep(wait).await;
-            let rt = shared.current();
-            let Some(email) = rt.cfg.alerts.as_ref().and_then(|a| a.email.clone()) else {
-                outcome = "log only".to_string();
-                break;
-            };
-            let msg = email_for(&email, &e, &gateway_name(&rt.cfg.server.listen));
-            match deliver(email, msg).await {
-                Ok(done) => {
-                    outcome = done;
-                    break;
-                }
-                Err(m) => {
-                    eprintln!("dwarpal: cannot email alert {}: {m}", e.rule);
-                    outcome = format!("failed: {m}");
-                    shared.alerts.set_delivery(&e, &outcome);
-                }
-            }
-        }
+        let outcome = send_with_retries(
+            &shared,
+            &format!("alert {}", e.rule),
+            |email, gw| email_for(email, &e, gw),
+            |o| shared.alerts.set_delivery(&e, o),
+        )
+        .await;
         shared.alerts.set_delivery(&e, &outcome);
     }
 }

@@ -44,6 +44,7 @@ pub mod runtime;
 pub mod shaping;
 pub mod sharedlimit;
 pub mod signing;
+pub mod slo;
 pub mod smtp;
 pub mod sso;
 pub mod stats;

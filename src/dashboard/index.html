@@ -10,6 +10,7 @@
 <script src="/app.js" defer></script>
 <script src="/pages.js" defer></script>
 <script src="/alerts.js" defer></script>
+<script src="/reliability.js" defer></script>
 <script src="/security.js" defer></script>
 <script src="/policies.js" defer></script>
 <script src="/access.js" defer></script>
@@ -33,6 +34,7 @@
     <button data-tab="plugins">Plugins</button>
     <button data-tab="observability">Observability</button>
     <button data-tab="alerts">Alerts</button>
+    <button data-tab="reliability">Reliability</button>
     <button data-tab="security">Security</button>
     <button data-tab="policies">Policies</button>
     <button data-tab="gateways">Gateways</button>
@@ -202,6 +204,12 @@
     <h2>Alerts</h2>
     <p class="lede">Rules on traffic and upstream health, sent by email when they fire and when they resolve.</p>
     <div id="alerts-body"></div>
+  </section>
+
+  <section id="reliability" class="tab" hidden>
+    <h2>Reliability</h2>
+    <p class="lede">Targets such as 99.9% of requests in under 300 ms over 30 days: how much room for errors is left, and an email when it is being used up too fast.</p>
+    <div id="reliability-body"></div>
   </section>
 
   <section id="security" class="tab" hidden>

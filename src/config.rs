@@ -58,6 +58,10 @@ pub struct Config {
     /// manages each one on its own or all of them together.
     #[serde(default, rename = "project", skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<ProjectConfig>,
+    /// Reliability targets (SLOs): error budgets and burn-rate warnings.
+    /// Off when this section is missing. See [`crate::slo`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slo: Option<SloConfig>,
     /// The global policy: settings for every route. See [`crate::policy`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<crate::policy::PolicyConfig>,
@@ -377,6 +381,14 @@ impl Config {
         self.rate_limit_store = local.rate_limit_store.clone();
         self.cluster = local.cluster.clone();
         self.kubernetes = local.kubernetes.clone();
+        // Where a gateway keeps its own traffic counts is its own business.
+        if let Some(slo) = self.slo.as_mut() {
+            slo.state_file = local
+                .slo
+                .as_ref()
+                .map(|l| l.state_file.clone())
+                .unwrap_or_default();
+        }
         // Routes and upstreams made from Kubernetes come from this
         // gateway's own cluster, never the fleet's file.
         self.routes.retain(|r| r.kubernetes.is_none());
@@ -430,6 +442,121 @@ pub struct ProjectConfig {
     /// Settings for this project's routes, over the global policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<crate::policy::PolicyConfig>,
+}
+
+/// `[slo]`: reliability targets, each with an error budget over a window
+/// of days and emails when the budget burns too fast.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SloConfig {
+    /// A file where each target's request counts are kept, so budgets
+    /// survive a restart. Empty: in memory only. Belongs to this machine.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state_file: String,
+    #[serde(default, rename = "target", skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<SloTarget>,
+}
+
+/// One reliability target: `objective` percent of requests must be good
+/// over the last `window_days`. A request is bad when it is answered 5xx
+/// or, with `latency_ms`, takes longer than that.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SloTarget {
+    pub name: String,
+    /// Only this route's traffic. Not with `project`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub route: String,
+    /// Only the routes of this project. Empty with no route: every route.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    /// Percent of requests that must be good, such as 99.9.
+    pub objective: f64,
+    /// A request slower than this many milliseconds is bad. Missing: only
+    /// 5xx answers are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// The span the objective is measured over, in days.
+    #[serde(default = "default_slo_window")]
+    pub window_days: u64,
+    /// Burn-rate warnings need at least this many requests in their longer
+    /// window, so a handful of requests can't set one off.
+    #[serde(default = "default_min_requests")]
+    pub min_requests: u64,
+    /// Email warnings (with `[alerts.email]`). Off: only shown and logged.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub email: bool,
+}
+
+fn default_slo_window() -> u64 {
+    30
+}
+
+/// Most reliability targets in one config.
+pub const MAX_SLO_TARGETS: usize = 50;
+
+/// Most different `latency_ms` values across all targets: each is counted
+/// on every request.
+pub const MAX_SLO_LATENCIES: usize = 8;
+
+fn validate_slo(s: &SloConfig, cfg: &Config) -> Result<(), ConfigError> {
+    if s.state_file.len() > 4096 || s.state_file.bytes().any(|b| b < 0x20) {
+        return err("slo.state_file must be a file path");
+    }
+    if s.targets.len() > MAX_SLO_TARGETS {
+        return err(format!("slo may have at most {MAX_SLO_TARGETS} targets"));
+    }
+    let mut names = HashSet::new();
+    let mut latencies = HashSet::new();
+    for t in &s.targets {
+        validate_slo_target(t, cfg)?;
+        if !names.insert(t.name.as_str()) {
+            return err(format!("slo target '{}' is defined twice", t.name));
+        }
+        latencies.extend(t.latency_ms);
+    }
+    if latencies.len() > MAX_SLO_LATENCIES {
+        return err(format!(
+            "slo targets may use at most {MAX_SLO_LATENCIES} different latency_ms values"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks one reliability target against the routes and projects of `cfg`.
+pub fn validate_slo_target(t: &SloTarget, cfg: &Config) -> Result<(), ConfigError> {
+    if !valid_name(&t.name) {
+        return err(format!(
+            "slo target name '{}' may use only letters, digits, - _ .",
+            t.name
+        ));
+    }
+    let what = format!("slo target '{}'", t.name);
+    if !(t.objective.is_finite() && t.objective >= 50.0 && t.objective <= 99.999) {
+        return err(format!(
+            "{what}: objective must be a percent from 50 to 99.999"
+        ));
+    }
+    if !(7..=90).contains(&t.window_days) {
+        return err(format!("{what}: window_days must be 7 to 90"));
+    }
+    if t.latency_ms.is_some_and(|l| !(1..=60_000).contains(&l)) {
+        return err(format!("{what}: latency_ms must be 1 to 60000"));
+    }
+    if t.min_requests > 1_000_000 {
+        return err(format!("{what}: min_requests must be at most 1000000"));
+    }
+    match (t.route.is_empty(), t.project.is_empty()) {
+        (false, false) => return err(format!("{what} takes route or project, not both")),
+        (false, true) if !cfg.routes.iter().any(|r| r.name == t.route) => {
+            return err(format!("{what}: no route named '{}'", t.route));
+        }
+        (true, false) if !cfg.projects.iter().any(|p| p.name == t.project) => {
+            return err(format!("{what}: no project named '{}'", t.project));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Longest project description accepted.
@@ -3003,6 +3130,9 @@ impl Config {
         if let Some(a) = &self.alerts {
             validate_alerts(a, self)?;
         }
+        if let Some(s) = &self.slo {
+            validate_slo(s, self)?;
+        }
 
         let mut project_names = HashSet::new();
         for p in &self.projects {
@@ -3982,6 +4112,61 @@ key_sha256 = "{HASH}"
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn slo_targets_are_checked() {
+        let parse = |slo: &str| {
+            Config::from_toml(&format!(
+                r#"
+[server]
+listen = "127.0.0.1:1"
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:9"]
+[[project]]
+name = "shop"
+[[route]]
+name = "r"
+path_prefix = "/"
+upstream = "u"
+project = "shop"
+[slo]
+{slo}
+"#
+            ))
+        };
+        let target = |body: &str| parse(&format!("[[slo.target]]\nname = \"x\"\n{body}"));
+        let ok = target("route = \"r\"\nobjective = 99.9\nlatency_ms = 300").unwrap();
+        let t = &ok.slo.as_ref().unwrap().targets[0];
+        assert_eq!((t.window_days, t.min_requests, t.email), (30, 20, true));
+        assert_eq!(Config::from_toml(&ok.to_toml().unwrap()).unwrap(), ok);
+        assert!(target("project = \"shop\"\nobjective = 99").is_ok());
+        assert!(target("objective = 95\nwindow_days = 7").is_ok());
+        for bad in [
+            "objective = 100",
+            "objective = 10",
+            "objective = nan",
+            "objective = 99\nwindow_days = 3",
+            "objective = 99\nlatency_ms = 0",
+            "objective = 99\nroute = \"nope\"",
+            "objective = 99\nproject = \"nope\"",
+            "objective = 99\nroute = \"r\"\nproject = \"shop\"",
+            "route = \"r\"",
+        ] {
+            assert!(target(bad).is_err(), "{bad}");
+        }
+        let many: String = (1..=9)
+            .map(|i| format!("[[slo.target]]\nname = \"t{i}\"\nobjective = 99\nlatency_ms = {i}\n"))
+            .collect();
+        assert!(parse(&many).is_err());
+        // The state file stays with each machine when a fleet shares config.
+        let mut fleet = target("objective = 99").unwrap();
+        fleet.slo.as_mut().unwrap().state_file = "/fleet.json".into();
+        let mut local = fleet.clone();
+        local.slo.as_mut().unwrap().state_file = "/var/lib/dwarpal/slo.json".into();
+        let run = fleet.with_local_parts(&local);
+        assert_eq!(run.slo.unwrap().state_file, "/var/lib/dwarpal/slo.json");
     }
 
     #[test]

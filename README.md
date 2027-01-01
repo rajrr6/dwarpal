@@ -104,6 +104,12 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
 - **Alerts by email** (`[alerts]`): rules on error rate, latency, traffic,
   refused requests and upstream health, sent over SMTP when they fire and
   when they resolve. See [Alerts](#alerts).
+- **Reliability targets (SLOs)** (`[slo]`): "99.9% of requests on this
+  route in under 300 ms, over 30 days", per route, per project or for all
+  routes. The dashboard shows how much of each error budget is left and how
+  fast it burns, and fast- and slow-burn warnings are emailed using the
+  multi-window checks of the Google SRE workbook. See
+  [Reliability targets](#reliability-targets).
 - **Structured access logs**, one JSON line per request, with a request id that
   is passed to the upstream and returned to the client. Query strings, keys and
   bodies are never logged. Gateway errors, including failed upstreams, are
@@ -193,6 +199,7 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Plugins | each plugin's routes, hooks, fuel and timeout, with calls, failures and timeouts |
 | Observability | live charts of failed requests by cause (click a bar or a cause to list its requests), error rate, requests per second and latency (p50, p95, p99), for all routes or one, over the last 1, 5 or 15 minutes; failing endpoints grouped by path with ids folded, and a searchable list of failed requests with their request ids |
 | Alerts | email settings with a test button, add, edit and delete alert rules, each rule's value and state now, and the last 100 alerts with how their email went |
+| Reliability | each reliability target's error budget left, share of good requests, burn rates over 5 min to 3 days, when the budget runs out at the last hour's rate and a chart of the budget over the window; add, edit and delete targets; the last 100 warnings with how their email went |
 | Settings | version, config file path, reload from file, metrics, tracing, the rate-limit store and every certificate with its names and dates |
 | Users | who may use the dashboard, with a role on all projects or per project; add, change and remove people |
 | History | who changed what, including sign-ins and refused changes, filterable by person |
@@ -322,6 +329,8 @@ Security notes:
 | `GET /api/alerts` | alert rules with their state and value, recent alerts, and the email settings (only whether the password is set) |
 | `PUT /api/alerts/rules/{name}` / `DELETE` | create or replace / remove an alert rule, with the fields of `[[alerts.rule]]` |
 | `POST /api/alerts/test` | send a test email and wait for the SMTP server's answer |
+| `GET /api/slos` | reliability targets with their budget left, burn rates, warnings firing and budget chart, and recent warnings |
+| `PUT /api/slos/targets/{name}` / `DELETE` | create or replace / remove a reliability target, with the fields of `[[slo.target]]` |
 | `POST /api/reload` | re-read the config file |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
 | `GET /api/users` / `PUT /api/users/{email}` / `DELETE` | list / add or change (`{"name"?, "role"?, "projects"?}`) / remove dashboard users |
@@ -382,6 +391,70 @@ repeat_minutes = 60                # send again every hour while it lasts
   `unhealthy_targets` or `requests_per_second` to catch a full outage.
 - Each gateway instance checks and sends for its own traffic. State is in
   memory: after a restart, a problem that is still there alerts again.
+
+## Reliability targets
+
+A reliability target (an SLO) says how good a route, a project or the
+whole gateway must be: for example 99.9% of requests answered without a
+5xx in under 300 ms, over the last 30 days. The 0.1% that may go wrong is
+the **error budget**. The Reliability tab shows how much of it is left,
+and the gateway emails you when it is being used up too fast, long before
+it is gone.
+
+```toml
+[slo]
+state_file = "/var/lib/dwarpal/slo.json"   # keeps budgets across restarts
+
+[[slo.target]]
+name = "checkout"
+route = "orders"          # or project = "shop"; neither means every route
+objective = 99.9          # percent of requests that must be good
+latency_ms = 300          # slower than this is bad too; leave out for 5xx only
+window_days = 30          # 7 to 90
+```
+
+A request is bad when it is answered 5xx or, with `latency_ms`, takes
+longer than that (4xx answers are the client's doing and count as good).
+Latency is counted exactly for each threshold, not read from histogram
+buckets.
+
+The **burn rate** is how fast the budget goes: at 1 it lasts exactly the
+window, at 14.4 a 30-day budget is gone in about two days. Warnings follow
+the multi-window, multi-burn-rate alerts of the
+[Google SRE workbook](https://sre.google/workbook/alerting-on-slos/): each
+needs a long and a short window both above the same rate, so it starts
+within minutes and stops soon after the problem does.
+
+| Warning | Fires when | Means |
+|---|---|---|
+| `fast_burn` | the last hour and 5 minutes both burn above 14.4, or the last 6 hours and 30 minutes above 6 | 2% (or 5%) of the budget gone that fast: look now |
+| `slow_burn` | the last 3 days and 6 hours both burn above 1 | the budget won't last the window |
+| `budget_exhausted` | less than nothing is left | the objective is missed over the window |
+
+The rates are for a 30-day window; others are scaled so each still means
+the same share of the budget. Each warning sends one email when it starts
+and one when it ends, with the `[alerts.email]` settings (`email = false`
+on a target only shows and logs it).
+
+- Targets can be added and changed on the dashboard's Reliability tab.
+  Editors can set targets on their own projects' routes.
+- With `[metrics]`: `dwarpal_slo_objective_ratio`,
+  `dwarpal_slo_error_budget_remaining_ratio`, `dwarpal_slo_burn_rate` (by
+  `window`: 5m, 30m, 1h, 6h, 3d) and `dwarpal_slo_warning` (by `warning`).
+  Every warning is also a JSON line on stdout (`"kind":"slo"`).
+- `min_requests` (default 20) is the fewest requests the longer window
+  needs before a warning fires, so a quiet route can't set one off with a
+  single failure.
+- Counts are kept per minute for the last 6 hours and per hour for the
+  window, about 100 KB a target. Without `state_file` they are in memory
+  and a restart starts every budget over; with it they are written every 5
+  minutes and at shutdown. Until a whole window has been counted, the
+  budget is the share of what has been seen so far.
+- Each gateway counts its own traffic, like alerts. With several gateways,
+  add up the Prometheus series, or look at each one.
+- A gRPC error an upstream sends as HTTP 200 with a `grpc-status` trailer
+  counts as good. A gateway refusal counts by the HTTP status it stands
+  for, as in the access log (an upstream failure is a 502 or 503: bad).
 
 ## Policies
 
