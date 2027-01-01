@@ -36,7 +36,7 @@ cleanup() {
 trap cleanup EXIT
 
 say() { printf '\n== %s\n' "$*"; }
-fail() { echo "FAIL: $*" >&2; for f in "$work"/*.log; do echo "--- $f"; tail -20 "$f"; done; exit 1; }
+fail() { echo "FAIL: $*" >&2; for f in "$work"/*.log; do echo "--- $f"; grep -v "\"kind\":\"admin_audit\"\|\"outcome\":" "$f" | tail -40; done; exit 1; }
 
 # Waits up to 15 seconds for a command to succeed.
 until_ok() {
