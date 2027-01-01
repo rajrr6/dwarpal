@@ -2314,8 +2314,11 @@ impl ProxyHttp for Gateway {
         }
         let ts_ms = access_log::now_ms();
         let duration_ms = ctx.start.elapsed().as_secs_f64() * 1000.0;
-        if ctx.rt.cfg.server.access_log {
-            access_log::write(&AccessLog {
+        access_log::emit(
+            ctx.rt.cfg.server.access_log,
+            &ctx.rt.log_sinks,
+            ctx.route,
+            || AccessLog {
                 ts: access_log::format_unix_millis(ts_ms as i64),
                 request_id: &ctx.request_id,
                 client_ip: ctx.client_ip.map(|ip| ip.to_string()),
@@ -2329,8 +2332,8 @@ impl ProxyHttp for Gateway {
                 outcome,
                 error: e.map(|e| e.to_string()),
                 grpc_status: ctx.grpc_status,
-            });
-        }
+            },
+        );
         if ctx.rt.attacks_for(ctx.route).is_some()
             && let Some(peer) = ctx.client_ip
             && !matches!(outcome, "health" | "acme_challenge")

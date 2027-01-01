@@ -95,6 +95,313 @@ pub struct Config {
     /// machine. See [`crate::secrets`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<crate::secrets::SecretsConfig>,
+    /// Places each access log entry is also sent to: an HTTP collector,
+    /// syslog, or a plain TCP or UDP listener. See [`crate::logship`].
+    #[serde(default, rename = "log_sink", skip_serializing_if = "Vec::is_empty")]
+    pub log_sinks: Vec<LogSinkConfig>,
+}
+
+/// What a `[[log_sink]]` sends to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogSinkKind {
+    /// Batches of entries POSTed to `url`.
+    Http,
+    /// RFC 5424 syslog messages to `address`, over UDP or TCP.
+    Syslog,
+    /// One JSON line per entry on a TCP connection to `address`.
+    Tcp,
+    /// One JSON line per entry, one datagram each, to `address`.
+    Udp,
+}
+
+impl LogSinkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogSinkKind::Http => "http",
+            LogSinkKind::Syslog => "syslog",
+            LogSinkKind::Tcp => "tcp",
+            LogSinkKind::Udp => "udp",
+        }
+    }
+}
+
+/// The body of one request to an HTTP log sink.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogSinkFormat {
+    /// One JSON object per line (`application/x-ndjson`).
+    #[default]
+    Ndjson,
+    /// One JSON array of the entries (`application/json`).
+    JsonArray,
+}
+
+/// How syslog messages travel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyslogTransport {
+    /// One message per datagram (RFC 5426).
+    #[default]
+    Udp,
+    /// Octet-counted messages on one connection (RFC 6587).
+    Tcp,
+}
+
+/// `[[log_sink]]`: one place access log entries are shipped to, from a
+/// bounded queue drained by a background thread, so a slow or dead sink
+/// never slows a request. Entries are the JSON the stdout access log
+/// writes, whether or not `server.access_log` is on.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogSinkConfig {
+    /// Names the sink in metrics and errors. Letters, digits, `-`, `_`, `.`.
+    pub name: String,
+    pub kind: LogSinkKind,
+    /// `http`: where batches are POSTed, `http://` or `https://`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// `http`: extra request headers, such as a tenant id. Not for
+    /// secrets: put those in `header_files`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// `http`: headers whose value is read from a file, or from
+    /// `[secrets.env]` with `secret:NAME`, such as an `authorization`
+    /// token. Read when the config is built, and again when secrets change.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub header_files: BTreeMap<String, String>,
+    /// `http`: most entries in one request. Default 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_max: Option<usize>,
+    /// `http`: longest an entry waits for others before its batch is sent,
+    /// in milliseconds. Default 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flush_ms: Option<u64>,
+    /// `http`: `"ndjson"` (default) or `"json_array"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<LogSinkFormat>,
+    /// `syslog`, `tcp` and `udp`: `host:port` to send to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+    /// `syslog`: `"udp"` (default) or `"tcp"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<SyslogTransport>,
+    /// `syslog`: the facility, such as `local0` (default), `user` or
+    /// `daemon`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facility: Option<String>,
+    /// Routes whose requests are shipped; empty means all, including
+    /// requests that matched no route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    /// Share of entries shipped, 0 to 1. Default 1.
+    #[serde(default = "default_sample", skip_serializing_if = "is_one")]
+    pub sample: f64,
+    /// Entries waiting to be sent, at most; past it, new entries are
+    /// dropped and counted. Default 10000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_max: Option<usize>,
+}
+
+fn default_sample() -> f64 {
+    1.0
+}
+
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
+}
+
+/// Most `[[log_sink]]` entries.
+pub const MAX_LOG_SINKS: usize = 16;
+
+/// The syslog facility numbers (RFC 5424, section 6.2.1) by name.
+pub const SYSLOG_FACILITIES: [(&str, u8); 24] = [
+    ("kern", 0),
+    ("user", 1),
+    ("mail", 2),
+    ("daemon", 3),
+    ("auth", 4),
+    ("syslog", 5),
+    ("lpr", 6),
+    ("news", 7),
+    ("uucp", 8),
+    ("cron", 9),
+    ("authpriv", 10),
+    ("ftp", 11),
+    ("ntp", 12),
+    ("audit", 13),
+    ("alert", 14),
+    ("clock", 15),
+    ("local0", 16),
+    ("local1", 17),
+    ("local2", 18),
+    ("local3", 19),
+    ("local4", 20),
+    ("local5", 21),
+    ("local6", 22),
+    ("local7", 23),
+];
+
+impl LogSinkConfig {
+    pub fn batch_max(&self) -> usize {
+        self.batch_max.unwrap_or(100)
+    }
+
+    pub fn flush_ms(&self) -> u64 {
+        self.flush_ms.unwrap_or(1000)
+    }
+
+    pub fn format(&self) -> LogSinkFormat {
+        self.format.unwrap_or_default()
+    }
+
+    pub fn transport(&self) -> SyslogTransport {
+        self.transport.unwrap_or_default()
+    }
+
+    pub fn queue_max(&self) -> usize {
+        self.queue_max.unwrap_or(10_000)
+    }
+
+    /// The syslog facility's number; `local0` when unset or unknown.
+    pub fn facility_code(&self) -> u8 {
+        let name = self.facility.as_deref().unwrap_or("local0");
+        SYSLOG_FACILITIES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or(16, |(_, c)| *c)
+    }
+}
+
+fn validate_log_sinks(cfg: &Config) -> Result<(), ConfigError> {
+    if cfg.log_sinks.len() > MAX_LOG_SINKS {
+        return err(format!("at most {MAX_LOG_SINKS} [[log_sink]] entries"));
+    }
+    let mut names = HashSet::new();
+    let routes: HashSet<&str> = cfg.routes.iter().map(|r| r.name.as_str()).collect();
+    for s in &cfg.log_sinks {
+        let name_ok = !s.name.is_empty()
+            && s.name.len() <= 64
+            && s.name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !name_ok {
+            return err(format!(
+                "log_sink '{}': name must be 1 to 64 letters, digits, - _ .",
+                s.name
+            ));
+        }
+        if !names.insert(s.name.as_str()) {
+            return err(format!("log_sink '{}' is listed twice", s.name));
+        }
+        let at = format!("log_sink '{}'", s.name);
+        let kind = s.kind.as_str();
+        let only = |field: &str, set: bool, for_kind: &str| -> Result<(), ConfigError> {
+            if set {
+                return err(format!(
+                    "{at}: {field} is only for kind = \"{for_kind}\", not \"{kind}\""
+                ));
+            }
+            Ok(())
+        };
+        let http = s.kind == LogSinkKind::Http;
+        only("url", !http && !s.url.is_empty(), "http")?;
+        only("headers", !http && !s.headers.is_empty(), "http")?;
+        only("header_files", !http && !s.header_files.is_empty(), "http")?;
+        only("batch_max", !http && s.batch_max.is_some(), "http")?;
+        only("flush_ms", !http && s.flush_ms.is_some(), "http")?;
+        only("format", !http && s.format.is_some(), "http")?;
+        let syslog = s.kind == LogSinkKind::Syslog;
+        only("transport", !syslog && s.transport.is_some(), "syslog")?;
+        only("facility", !syslog && s.facility.is_some(), "syslog")?;
+        if http {
+            if !s.address.is_empty() {
+                return err(format!(
+                    "{at}: address is for kinds syslog, tcp and udp; kind = \"http\" takes url"
+                ));
+            }
+            if s.url.is_empty() {
+                return err(format!("{at}: kind = \"http\" needs url"));
+            }
+            crate::http_client::Url::parse(&s.url)
+                .map_err(|e| ConfigError(format!("{at}: url {e}")))?;
+            for (k, v) in &s.headers {
+                check_header(&format!("{at} headers"), k, v)?;
+            }
+            for (k, path) in &s.header_files {
+                check_header(&format!("{at} header_files"), k, "")?;
+                if s.headers.keys().any(|h| h.eq_ignore_ascii_case(k)) {
+                    return err(format!("{at}: '{k}' is in both headers and header_files"));
+                }
+                if path.is_empty() || path.len() > 4096 || path.bytes().any(|b| b < 0x20) {
+                    return err(format!("{at}: header_files '{k}' must be a file path"));
+                }
+            }
+            if !(1..=10_000).contains(&s.batch_max()) {
+                return err(format!("{at}: batch_max must be 1 to 10000"));
+            }
+            if !(10..=60_000).contains(&s.flush_ms()) {
+                return err(format!("{at}: flush_ms must be 10 to 60000"));
+            }
+        } else {
+            if s.address.is_empty() {
+                return err(format!("{at}: kind = \"{kind}\" needs address (host:port)"));
+            }
+            if !valid_target(&s.address)
+                || s.address
+                    .bytes()
+                    .any(|b| b <= b' ' || b == b'/' || b >= 0x7f)
+            {
+                return err(format!("{at}: address '{}' must be host:port", s.address));
+            }
+        }
+        if let Some(f) = &s.facility
+            && !SYSLOG_FACILITIES.iter().any(|(n, _)| n == f)
+        {
+            return err(format!(
+                "{at}: facility '{f}' is not a syslog facility (kern, user, mail, daemon, auth, syslog, lpr, news, uucp, cron, authpriv, ftp, ntp, audit, alert, clock, local0 to local7)"
+            ));
+        }
+        if !(0.0..=1.0).contains(&s.sample) {
+            return err(format!("{at}: sample must be between 0 and 1"));
+        }
+        if !(1..=100_000).contains(&s.queue_max()) {
+            return err(format!("{at}: queue_max must be 1 to 100000"));
+        }
+        for r in &s.routes {
+            if !routes.contains(r.as_str()) {
+                return err(format!("{at} names unknown route '{r}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks one extra request header: a token name the gateway does not set
+/// itself, and a value a header can hold.
+fn check_header(at: &str, k: &str, v: &str) -> Result<(), ConfigError> {
+    let token = !k.is_empty()
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    if !token {
+        return err(format!("{at}: '{k}' is not a header name"));
+    }
+    let reserved = [
+        "host",
+        "content-length",
+        "content-type",
+        "connection",
+        "transfer-encoding",
+    ];
+    if reserved.iter().any(|r| k.eq_ignore_ascii_case(r)) {
+        return err(format!("{at}: '{k}' is set by the gateway"));
+    }
+    if !v.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) {
+        return err(format!(
+            "{at}: the value of '{k}' has a byte a header cannot hold"
+        ));
+    }
+    Ok(())
 }
 
 /// `[kubernetes]`: where the Kubernetes API is and what to take from it.
@@ -2612,27 +2919,7 @@ fn validate_tracing(t: &TracingConfig) -> Result<(), ConfigError> {
         return err("tracing.sample_ratio must be between 0 and 1");
     }
     for (k, v) in &t.headers {
-        let token = !k.is_empty()
-            && k.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
-        if !token {
-            return err(format!("tracing.headers: '{k}' is not a header name"));
-        }
-        let reserved = [
-            "host",
-            "content-length",
-            "content-type",
-            "connection",
-            "transfer-encoding",
-        ];
-        if reserved.iter().any(|r| k.eq_ignore_ascii_case(r)) {
-            return err(format!("tracing.headers: '{k}' is set by the gateway"));
-        }
-        if !v.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) {
-            return err(format!(
-                "tracing.headers: the value of '{k}' has a byte a header cannot hold"
-            ));
-        }
+        check_header("tracing.headers", k, v)?;
     }
     Ok(())
 }
@@ -2847,6 +3134,14 @@ impl Config {
         {
             v.push(("server.tls.acme.dns.api_token_file".into(), f));
         }
+        for s in &self.log_sinks {
+            for (h, f) in &s.header_files {
+                v.push((
+                    format!("log_sink '{}' header_files.{h}", s.name),
+                    f.as_str(),
+                ));
+            }
+        }
         v
     }
 
@@ -2924,6 +3219,7 @@ impl Config {
         if let Some(t) = &self.tracing {
             validate_tracing(t)?;
         }
+        validate_log_sinks(self)?;
         if let Some(c) = &self.cache
             && let Err(m) = crate::cache::check_global(c)
         {
@@ -4727,6 +5023,187 @@ listen = "127.0.0.1:8080"
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn checks_log_sink_settings() {
+        let with = |t: &str| Config::from_toml(&format!("{}\n{t}", base()));
+        let ok = with(
+            r#"
+[[log_sink]]
+name = "collector"
+kind = "http"
+url = "https://logs.example.com/ingest"
+headers = { x-tenant = "blue" }
+header_files = { authorization = "/run/secrets/logs-token" }
+format = "json_array"
+batch_max = 50
+flush_ms = 250
+routes = ["users"]
+sample = 0.25
+
+[[log_sink]]
+name = "syslog"
+kind = "syslog"
+address = "logs.example.com:514"
+transport = "tcp"
+facility = "local3"
+
+[[log_sink]]
+name = "lines"
+kind = "tcp"
+address = "[::1]:5170"
+
+[[log_sink]]
+name = "dgrams"
+kind = "udp"
+address = "127.0.0.1:5170"
+"#,
+        )
+        .unwrap();
+        let s = &ok.log_sinks;
+        assert_eq!(s.len(), 4);
+        assert_eq!(
+            (s[0].batch_max(), s[0].flush_ms(), s[0].format()),
+            (50, 250, LogSinkFormat::JsonArray)
+        );
+        assert_eq!(
+            (s[1].transport(), s[1].facility_code()),
+            (SyslogTransport::Tcp, 19)
+        );
+        // Defaults.
+        let d = with("[[log_sink]]\nname = \"d\"\nkind = \"http\"\nurl = \"http://127.0.0.1:9/\"")
+            .unwrap();
+        let d = &d.log_sinks[0];
+        assert_eq!(
+            (
+                d.batch_max(),
+                d.flush_ms(),
+                d.format(),
+                d.sample,
+                d.queue_max()
+            ),
+            (100, 1000, LogSinkFormat::Ndjson, 1.0, 10_000)
+        );
+        let sy =
+            with("[[log_sink]]\nname = \"s\"\nkind = \"syslog\"\naddress = \"h:514\"").unwrap();
+        assert_eq!(
+            (sy.log_sinks[0].transport(), sy.log_sinks[0].facility_code()),
+            (SyslogTransport::Udp, 16)
+        );
+        // The config written back reads the same.
+        assert_eq!(
+            Config::from_toml(&ok.to_toml().unwrap()).unwrap().log_sinks,
+            ok.log_sinks
+        );
+        let sink = |body: &str| format!("[[log_sink]]\nname = \"x\"\n{body}");
+        for (bad, says) in [
+            (
+                sink("kind = \"kafka\"\naddress = \"h:1\""),
+                "unknown variant",
+            ),
+            (sink("kind = \"http\""), "needs url"),
+            (sink("kind = \"http\"\nurl = \"logs.example.com\""), "url"),
+            (
+                sink("kind = \"http\"\nurl = \"ftp://logs.example.com\""),
+                "url",
+            ),
+            (
+                sink("kind = \"http\"\nurl = \"http://u:p@logs.example.com\""),
+                "user name",
+            ),
+            (sink("kind = \"tcp\""), "needs address"),
+            (sink("kind = \"udp\"\naddress = \"nohost\""), "host:port"),
+            (sink("kind = \"udp\"\naddress = \"h:0\""), "host:port"),
+            (sink("kind = \"tcp\"\naddress = \"h:99999\""), "host:port"),
+            (
+                sink("kind = \"syslog\"\naddress = \"h:514\"\nfacility = \"local9\""),
+                "facility",
+            ),
+            (
+                sink("kind = \"tcp\"\naddress = \"h:1\"\nurl = \"http://x/\""),
+                "url is only for",
+            ),
+            (
+                sink("kind = \"udp\"\naddress = \"h:1\"\nformat = \"ndjson\""),
+                "format is only for",
+            ),
+            (
+                sink("kind = \"tcp\"\naddress = \"h:1\"\ntransport = \"tcp\""),
+                "transport is only for",
+            ),
+            (
+                sink("kind = \"http\"\nurl = \"http://x/\"\naddress = \"h:1\""),
+                "takes url",
+            ),
+            (
+                sink("kind = \"http\"\nurl = \"http://x/\"\nformat = \"xml\""),
+                "unknown variant",
+            ),
+            (
+                sink("kind = \"udp\"\naddress = \"h:1\"\nsample = 1.5"),
+                "sample",
+            ),
+            (
+                sink("kind = \"udp\"\naddress = \"h:1\"\nsample = -0.1"),
+                "sample",
+            ),
+            (
+                sink("kind = \"udp\"\naddress = \"h:1\"\nsample = nan"),
+                "sample",
+            ),
+            (
+                sink("kind = \"udp\"\naddress = \"h:1\"\nroutes = [\"nope\"]"),
+                "names unknown route",
+            ),
+            (
+                sink("kind = \"udp\"\naddress = \"h:1\"\nqueue_max = 0"),
+                "queue_max",
+            ),
+            (
+                sink("kind = \"http\"\nurl = \"http://x/\"\nbatch_max = 0"),
+                "batch_max",
+            ),
+            (
+                sink("kind = \"http\"\nurl = \"http://x/\"\nflush_ms = 1"),
+                "flush_ms",
+            ),
+            (
+                sink("kind = \"http\"\nurl = \"http://x/\"\nheaders = { host = \"v\" }"),
+                "set by the gateway",
+            ),
+            (
+                sink("kind = \"http\"\nurl = \"http://x/\"\nheaders = { \"a b\" = \"v\" }"),
+                "not a header name",
+            ),
+            (
+                sink(
+                    "kind = \"http\"\nurl = \"http://x/\"\nheaders = { a = \"v\" }\nheader_files = { A = \"/f\" }",
+                ),
+                "both headers and header_files",
+            ),
+            (
+                sink(
+                    "kind = \"http\"\nurl = \"http://x/\"\nheader_files = { authorization = \"secret:LOGS\" }",
+                ),
+                "add LOGS to [secrets.env]",
+            ),
+            (
+                "[[log_sink]]\nname = \"bad name\"\nkind = \"udp\"\naddress = \"h:1\"".into(),
+                "name must be",
+            ),
+            (
+                format!("{0}\n{0}", sink("kind = \"udp\"\naddress = \"h:1\"")),
+                "listed twice",
+            ),
+        ] {
+            let e = with(&bad).unwrap_err().0;
+            assert!(e.contains(says), "{bad}\n=> {e}");
+        }
+        let many: String = (0..=MAX_LOG_SINKS)
+            .map(|i| format!("[[log_sink]]\nname = \"s{i}\"\nkind = \"udp\"\naddress = \"h:1\"\n"))
+            .collect();
+        assert!(with(&many).unwrap_err().0.contains("at most"));
     }
 
     #[test]

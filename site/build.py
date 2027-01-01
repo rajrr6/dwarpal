@@ -29,6 +29,7 @@ PAGES = [
     None,
     ("configuration.md", "Configuration", ("readme", "Configuration")),
     ("dashboard.md", "Admin dashboard and API", ("readme", "Admin dashboard")),
+    ("log-shipping.md", "Log shipping", ("readme", "Log shipping")),
     ("alerts.md", "Alerts", ("readme", "Alerts")),
     ("reliability.md", "Reliability targets", ("readme", "Reliability targets")),
     ("policies.md", "Policies", ("readme", "Policies")),
