@@ -60,7 +60,7 @@ One gap is real wherever more than one way to sign in is used (item 1), and one 
 - **Where:** `Plugins::on_request` and `on_response` are called inline in `prepare` and `handle` (core) and in the Pingora filters.
 - **What:** the fuel limit stops a runaway plugin, but a plugin allowed `fuel = 10000000000` can hold one worker for seconds, and every connection on that worker waits.
 - **Suggested follow-up:** cap `fuel` lower (for example 1,000,000,000), or run plugin calls on a blocking pool with a time limit.
-- **Since:** `fuel` is capped at 1,000,000,000 per call (#40). Plugin calls run on tokio's blocking pool, never on a thread serving connections, with a time limit per plugin (`timeout_ms`, default 1 s); a call past it fails like any other plugin failure (#41).
+- **Since:** `fuel` is capped at 1,000,000,000 per call (#40). Plugin calls run on tokio's blocking pool, never on a thread serving connections, with a time limit per plugin (`timeout_ms`, default 1 s); a call past it fails like any other plugin failure (#41). Since 2027-01-01 a call first runs on the serving thread with at most 100,000 fuel for the route's plugins together (`plugins::INLINE_FUEL`, under 0.3 ms), and only one that needs more moves to the pool: the round trip to the pool cost 40 us a call, ten times the plugin's own work. A worker is still never held for long.
 
 ### 5. LLM request bodies are held in memory (3/10, hardened in #38)
 

@@ -2408,9 +2408,10 @@ pub struct PluginConfig {
     /// Memory allowed per call, in MiB.
     #[serde(default = "default_plugin_memory")]
     pub max_memory_mb: u32,
-    /// Longest wait for one call, in milliseconds. Calls run on a thread
-    /// of their own, not the one serving connections, so a slow plugin
-    /// holds only its own request; past this the call counts as failed.
+    /// Longest wait for one call, in milliseconds. A call that needs more
+    /// than a little fuel (`plugins::INLINE_FUEL`) runs on a thread of its
+    /// own, not the one serving connections, so a slow plugin holds only its
+    /// own request; past this the call counts as failed.
     #[serde(default = "default_plugin_timeout")]
     pub timeout_ms: u64,
 }
