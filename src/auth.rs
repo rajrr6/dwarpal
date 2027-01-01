@@ -6,7 +6,6 @@
 
 use crate::config::{ApiKeyConfig, RateLimitConfig};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 /// A caller that presented a valid key.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,13 +22,11 @@ impl Consumer {
     }
 }
 
-struct Entry {
-    hash: [u8; 32],
-    consumer: Consumer,
-}
-
 pub struct KeyStore {
-    entries: Vec<Entry>,
+    /// By the key's SHA-256. Looking a presented key up by its hash leaks
+    /// nothing about any stored key through timing: the hash of a guess
+    /// says nothing about the keys whose hashes are near it.
+    by_hash: std::collections::HashMap<[u8; 32], Consumer>,
 }
 
 pub fn hash_key(key: &str) -> [u8; 32] {
@@ -51,38 +48,32 @@ pub fn hash_key_hex(key: &str) -> String {
 impl KeyStore {
     /// Expects keys already checked by `Config::validate`.
     pub fn new(keys: &[ApiKeyConfig]) -> KeyStore {
-        let entries = keys
+        let by_hash = keys
             .iter()
             .filter_map(|k| {
                 let bytes = hex::decode(k.key_sha256.to_ascii_lowercase()).ok()?;
                 let hash: [u8; 32] = bytes.try_into().ok()?;
-                Some(Entry {
+                Some((
                     hash,
-                    consumer: Consumer {
+                    Consumer {
                         name: k.name.clone(),
                         rate_limit: k.rate_limit,
                         routes: k.routes.clone(),
                     },
-                })
+                ))
             })
             .collect();
-        KeyStore { entries }
+        KeyStore { by_hash }
     }
 
-    /// Looks a presented key up. Every entry is compared, so the time taken
-    /// does not depend on which entry (if any) matched.
+    /// Looks a presented key up, in the same time however many keys there
+    /// are. (It used to compare every entry in constant time, which took
+    /// 11 times as long with 5,000 keys; bench/load/extra.py.)
     pub fn authenticate(&self, presented: &str) -> Option<&Consumer> {
         if presented.is_empty() {
             return None;
         }
-        let h = hash_key(presented);
-        let mut found = None;
-        for e in &self.entries {
-            if bool::from(e.hash.ct_eq(&h)) {
-                found = Some(&e.consumer);
-            }
-        }
-        found
+        self.by_hash.get(&hash_key(presented))
     }
 }
 

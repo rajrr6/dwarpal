@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+# Copyright 2026 The Dwarpal Authors
+# SPDX-License-Identifier: Apache-2.0
+"""More load tests: scale, and slow or hostile clients.
+
+    bench/load/extra.py scale       # many keys, many routes, many idle connections
+    bench/load/extra.py hostile     # slowloris, large uploads, SSE and WebSockets
+    bench/load/extra.py scale hostile
+
+Each part prints its results and writes them to OUT (default
+results/<timestamp>-extra/) as extra.md and extra.json. Needs what
+modules.py needs, plus Python's `websockets` package for the WebSocket
+test. Settings: DURATION (10s), IDLE_CONNECTIONS (15000; every process
+here may hold at most `ulimit -n` files), SLOW_CLIENTS (2000).
+"""
+
+import asyncio
+import hashlib
+import json
+import os
+import resource
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import modules as M  # noqa: E402
+
+DURATION = os.environ.get("DURATION", "10s")
+IDLE = int(os.environ.get("IDLE_CONNECTIONS", "15000"))
+SLOW = int(os.environ.get("SLOW_CLIENTS", "2000"))
+PORT = M.PORT
+report, data = [], {}
+
+
+def say(line=""):
+    print(line, flush=True)
+    report.append(line)
+
+
+def raise_nofile():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    return hard
+
+
+class Gateway:
+    """Dwarpal as a host process, pinned to CPUs 0 and 1."""
+
+    def __init__(self, work, toml):
+        self.cfg = work / "gw.toml"
+        self.cfg.write_text(toml)
+        self.p = subprocess.Popen(
+            ["taskset", "-c", "0,1", M.BIN, "run", "--config", str(self.cfg)],
+            stdout=subprocess.DEVNULL, stderr=open(work / "gw.err", "w"),
+            preexec_fn=raise_nofile,
+        )
+
+    def rss_mib(self):
+        for line in open(f"/proc/{self.p.pid}/status"):
+            if line.startswith("VmRSS"):
+                return int(line.split()[1]) / 1024
+        return 0
+
+    def fds(self):
+        return len(os.listdir(f"/proc/{self.p.pid}/fd"))
+
+    def stop(self):
+        self.p.terminate()
+        self.p.wait()
+
+
+def server(extra_routes="", extra="", route_extra=""):
+    return f"""[server]
+listen = "127.0.0.1:{PORT}"
+threads = 2
+access_log = false
+health_path = "/__health"
+
+[[upstream]]
+name = "backend"
+targets = ["127.0.0.1:9100"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "api"
+path_prefix = "/api"
+upstream = "backend"
+{route_extra}
+{extra_routes}
+{extra}
+"""
+
+
+def oha(path, headers=(), rate=None, duration=DURATION, conns="64", extra=()):
+    args = ["taskset", "-c", "3", "oha", "--no-tui", "--output-format", "json", "-z", duration, "-c", conns, "--disable-compression"]
+    if rate:
+        args += ["-q", str(rate), "--latency-correction"]
+    for h in headers:
+        args += ["-H", h]
+    args += list(extra)
+    url = path if path.startswith("http") else f"http://127.0.0.1:{PORT}{path}"
+    d = json.loads(M.sh(*args, url))
+    codes = d.get("statusCodeDistribution", {})
+    errs = {k: v for k, v in d.get("errorDistribution", {}).items() if "deadline" not in k}
+    bad = sum(v for k, v in codes.items() if k != "200") + sum(errs.values())
+    return {"rps": d["summary"]["requestsPerSec"], "p99": d["latencyPercentiles"]["p99"] * 1000,
+            "bad": bad, "codes": codes, "errors": errs}
+
+
+def fmt(r):
+    s = f"{r['rps']:,.0f}/s, p99 {r['p99']:.1f} ms"
+    if r["bad"]:
+        s += f", {r['bad']} failed ({r['codes']} {r['errors']})"
+    return s
+
+
+def wait_up(path="/api/", headers=()):
+    if not M.ready(path, list(headers)):
+        raise RuntimeError(f"gateway never answered on {path}")
+
+
+# --- 4. Scale ----------------------------------------------------------------
+
+def scale(work):
+    say("## Scale")
+    say()
+    key = M.KEY
+    # Many API keys: 5,000 in the config, 16 of them in use, each with a
+    # per-key limit, so every request looks up its key and its bucket.
+    keys = [f"key-{i:05d}-not-a-secret" for i in range(5000)]
+    key_toml = "\n".join(f'[[api_key]]\nname = "c{i}"\nkey_sha256 = "{hashlib.sha256(k.encode()).hexdigest()}"' for i, k in enumerate(keys))
+    limited = 'auth = "api_key"\nrate_limit = { requests_per_second = 1000000, burst = 1000000 }'
+    one = f'[[api_key]]\nname = "c0"\nkey_sha256 = "{hashlib.sha256(keys[0].encode()).hexdigest()}"'
+    rows = []
+    for label, toml in (("1 key", one), ("5,000 keys", key_toml)):
+        g = Gateway(work, server(route_extra=limited, extra=toml))
+        try:
+            wait_up("/api/", [f"x-api-key: {keys[0]}"])
+            oha("/api/", [f"x-api-key: {keys[0]}"], duration="3s")
+            # 16 keys at once: 16 oha runs would fight for CPU 3, so take
+            # turns quickly over the keys within one run's time instead.
+            results = [oha("/api/", [f"x-api-key: {keys[i * 300]}"], duration="2s") for i in range(16 if label != "1 key" else 1)]
+            r = oha("/api/", [f"x-api-key: {keys[4999 if label != '1 key' else 0]}"])
+            bad = sum(x["bad"] for x in results)
+            rows.append((label, r, g.rss_mib(), bad))
+        finally:
+            g.stop()
+    say("| API keys in the config | Requests/s with a per-key limit | Memory | Other keys tried |")
+    say("|---|---:|---:|---:|")
+    for label, r, mem, bad in rows:
+        say(f"| {label} | {fmt(r)} | {mem:.0f} MiB | {'16, ' + str(bad) + ' failed' if label != '1 key' else 'n/a'} |")
+    data["keys"] = [(l, r, m) for l, r, m, _ in rows]
+    say()
+
+    # Many routes: 2,000 path prefixes, requests spread over all of them.
+    routes = "\n".join(f'[[route]]\nname = "r{i}"\npath_prefix = "/r{i}/"\nupstream = "backend"' for i in range(2000))
+    rows = []
+    for label, toml, url in (
+        ("1 route", "", f"http://127.0.0.1:{PORT}/api/"),
+        ("2,000 routes, spread over all", routes, f"http://127.0.0.1:{PORT}/r(0|[1-9][0-9]{{0,2}})/x"),
+    ):
+        g = Gateway(work, server(toml))
+        try:
+            wait_up()
+            extra = ["--rand-regex-url"] if "[" in url else []
+            oha(url, duration="3s", extra=extra)
+            r = oha(url, extra=extra)
+            rows.append((label, r, g.rss_mib()))
+        finally:
+            g.stop()
+    say("| Routes | Requests/s | Memory |")
+    say("|---|---:|---:|")
+    for label, r, mem in rows:
+        say(f"| {label} | {fmt(r)} | {mem:.0f} MiB |")
+    data["routes"] = rows
+    say()
+
+    # Many open connections: IDLE keep-alive connections, each having sent
+    # one request, held open while normal traffic runs.
+    g = Gateway(work, server())
+    try:
+        wait_up()
+        base = g.rss_mib()
+        calm = oha("/api/", rate=10000)
+        held, opened = hold_idle(IDLE)
+        time.sleep(2)
+        mem = g.rss_mib()
+        during = oha("/api/", rate=10000)
+        alive = sum(1 for s in held if alive_sock(s))
+        for s in held:
+            s.close()
+        say(f"Open connections: {opened:,} of {IDLE:,} opened and answered, {alive:,} still open after the load "
+            f"(the gateway closes connections idle for 60 s). Memory {base:.0f} MiB before, {mem:.0f} MiB with them open "
+            f"({(mem - base) * 1024 / max(opened, 1):.1f} KiB each). 10,000/s alongside: {fmt(during)} (without them: {fmt(calm)}).")
+        data["idle"] = {"opened": opened, "alive": alive, "mem_before": base, "mem_with": mem, "calm": calm, "during": during}
+    finally:
+        g.stop()
+    say()
+
+
+def hold_idle(n):
+    held, ok, why = [], 0, {}
+    req = b"GET /api/ HTTP/1.1\r\nHost: a\r\n\r\n"
+    for _ in range(n):
+        try:
+            s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+            s.sendall(req)
+            held.append(s)
+        except OSError as e:
+            print(f"  stopped opening after {len(held):,}: {e}", flush=True)
+            break
+    for s in held:
+        try:
+            got = s.recv(4096)
+            if got.startswith(b"HTTP/1.1 200"):
+                ok += 1
+            else:
+                why[repr(got[:20])] = why.get(repr(got[:20]), 0) + 1
+        except OSError as e:
+            why[type(e).__name__] = why.get(type(e).__name__, 0) + 1
+    if why:
+        print(f"  {len(held):,} opened, not answered with 200: {why}", flush=True)
+    return held, ok
+
+
+def alive_sock(s):
+    try:
+        s.setblocking(False)
+        return s.recv(1) != b""
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+# --- 5. Hostile and long-lived clients ----------------------------------------
+
+def slowloris(n, stop):
+    """n connections that send a request head one byte every 5 s."""
+    socks = []
+    for _ in range(n):
+        try:
+            s = socket.create_connection(("127.0.0.1", PORT), timeout=5)
+            s.sendall(b"GET /api/ HTTP/1.1\r\nHost: a\r\n")
+            socks.append(s)
+        except OSError:
+            break
+    stats = {"opened": len(socks), "closed_by_gateway": 0}
+    while not stop.is_set():
+        for s in list(socks):
+            try:
+                s.sendall(b"X")
+            except OSError:
+                socks.remove(s)
+                stats["closed_by_gateway"] += 1
+        stop.wait(5)
+    stats["still_open"] = len(socks)
+    for s in socks:
+        s.close()
+    return stats
+
+
+def hostile(work):
+    say("## Slow and hostile clients")
+    say()
+    # Slowloris: SLOW connections dribble a request head forever.
+    g = Gateway(work, server())
+    try:
+        wait_up()
+        calm = oha("/api/", rate=10000)
+        stop = threading.Event()
+        out = {}
+        t = threading.Thread(target=lambda: out.update(slowloris(SLOW, stop)))
+        t.start()
+        time.sleep(3)
+        during = oha("/api/", rate=10000)
+        time.sleep(75)  # past the gateway's 60 s idle timeout
+        late = oha("/api/", rate=10000, duration="5s")
+        stop.set()
+        t.join()
+        fds = g.fds()
+        say(f"Slowloris: {out['opened']:,} connections sending one byte of a request head every 5 s. "
+            f"After 80 s the gateway had closed {out['closed_by_gateway']:,} of them; {out['still_open']:,} were still open. "
+            f"Normal traffic at 10,000/s: {fmt(calm)} before, {fmt(during)} during, {fmt(late)} after 80 s.")
+        data["slowloris"] = {**out, "calm": calm, "during": during, "late": late, "fds": fds}
+    finally:
+        g.stop()
+    say()
+
+    # Large uploads: 10 MiB POST bodies, 32 at a time, streamed through.
+    body = work / "10m.bin"
+    body.write_bytes(os.urandom(10 * 1024 * 1024))
+    g = Gateway(work, server(extra_routes='[[route]]\nname = "small"\npath_prefix = "/small"\nupstream = "backend"\nmax_body_bytes = 1048576'))
+    try:
+        wait_up()
+        peak = [0.0]
+        stop = threading.Event()
+
+        def watch():
+            while not stop.is_set():
+                peak[0] = max(peak[0], g.rss_mib())
+                time.sleep(0.2)
+        w = threading.Thread(target=watch)
+        w.start()
+        r = oha("/api/upload", conns="32", extra=["-m", "POST", "-D", str(body)])
+        big = oha("/small/upload", conns="32", duration="5s", extra=["-m", "POST", "-D", str(body)])
+        stop.set()
+        w.join()
+        mbps = r["rps"] * 10
+        say(f"Large uploads: 10 MiB bodies, 32 at a time: {r['rps']:,.1f} uploads/s ({mbps:,.0f} MiB/s), "
+            f"p99 {r['p99']:.0f} ms, {r['bad']} failed; gateway memory peaked at {peak[0]:.0f} MiB (bodies are streamed, not held). "
+            f"On a route with a 1 MiB limit: {big['codes']} in {big['rps']:,.0f}/s.")
+        data["uploads"] = {"upload": r, "limited": big, "peak_mib": peak[0]}
+    finally:
+        g.stop()
+    say()
+
+    # Server-sent events and WebSockets: long-lived streams through the
+    # gateway to a small Python upstream.
+    up = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve().parent / "stream_upstream.py"), "9200", "9201"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    g = Gateway(work, server(extra_routes='[[upstream]]\nname = "sse"\ntargets = ["127.0.0.1:9200"]\nhealth_check_interval_secs = 0\nread_timeout_secs = 120\n'
+                               '[[upstream]]\nname = "ws"\ntargets = ["127.0.0.1:9201"]\nhealth_check_interval_secs = 0\nread_timeout_secs = 120\n'
+                               '[[route]]\nname = "sse"\npath_prefix = "/sse"\nupstream = "sse"\n'
+                               '[[route]]\nname = "ws"\npath_prefix = "/ws"\nupstream = "ws"'))
+    try:
+        wait_up()
+        base = g.rss_mib()
+        res = asyncio.run(streams(g))
+        say(f"Server-sent events: {res['sse_ok']:,} of {res['sse']:,} streams got all {res['events']} events "
+            f"(one a second); {res['sse_bad']} broke. WebSockets: {res['ws_ok']:,} of {res['ws']:,} connections echoed "
+            f"{res['msgs']} messages each, p99 round trip {res['ws_p99']:.1f} ms; {res['ws_bad']} broke. "
+            f"Gateway memory {base:.0f} MiB before, {res['mem']:.0f} MiB with all streams open.")
+        data["streams"] = res
+    finally:
+        g.stop()
+        up.terminate()
+    say()
+
+
+async def streams(g, sse_n=2000, ws_n=2000, events=20, msgs=20):
+    import websockets
+
+    async def sse():
+        r, w = await asyncio.open_connection("127.0.0.1", PORT)
+        w.write(f"GET /sse/stream?n={events} HTTP/1.1\r\nHost: a\r\nAccept: text/event-stream\r\n\r\n".encode())
+        await w.drain()
+        got = 0
+        try:
+            async with asyncio.timeout(events + 30):
+                while got < events:
+                    line = await r.readline()
+                    if not line:
+                        break
+                    if line.startswith(b"data:"):
+                        got += 1
+        except TimeoutError:
+            pass
+        w.close()
+        return got == events
+
+    lat = []
+
+    async def ws():
+        try:
+            async with websockets.connect(f"ws://127.0.0.1:{PORT}/ws/echo", open_timeout=30, max_size=None) as c:
+                await asyncio.sleep(1)
+                for i in range(msgs):
+                    t = time.perf_counter()
+                    await c.send(f"m{i}")
+                    if await c.recv() != f"m{i}":
+                        return False
+                    lat.append((time.perf_counter() - t) * 1000)
+                    await asyncio.sleep(1)
+            return True
+        except Exception:
+            return False
+
+    tasks = [asyncio.create_task(sse()) for _ in range(sse_n)] + [asyncio.create_task(ws()) for _ in range(ws_n)]
+    await asyncio.sleep(10)
+    mem = g.rss_mib()
+    done = await asyncio.gather(*tasks)
+    s, w = done[:sse_n], done[sse_n:]
+    lat.sort()
+    return {"sse": sse_n, "sse_ok": sum(s), "sse_bad": sse_n - sum(s), "events": events,
+            "ws": ws_n, "ws_ok": sum(w), "ws_bad": ws_n - sum(w), "msgs": msgs,
+            "ws_p99": lat[int(len(lat) * 0.99)] if lat else 0, "mem": mem}
+
+
+def main():
+    parts = sys.argv[1:] or ["scale", "hostile"]
+    raise_nofile()
+    out = Path(os.environ.get("OUT", M.HERE / "results" / time.strftime("%Y%m%dT%H%M%SZ-extra", time.gmtime())))
+    out.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp())
+    (work / "up.conf").write_text((M.HERE / "upstream.conf").read_text().replace("PORT", "9100")
+                                  .replace("keepalive_requests 1000000;", "keepalive_requests 1000000;\n    client_max_body_size 0;"))
+    (work / "big.json").write_text("[]\n")
+    subprocess.run(["docker", "rm", "-f", "modules-up"], capture_output=True)
+    M.sh("docker", "run", "-d", "--name", "modules-up", "--network", "host", "--cpuset-cpus", "2",
+         "-v", f"{work / 'up.conf'}:/etc/nginx/nginx.conf:ro", "-v", f"{work / 'big.json'}:/srv/big.json:ro", M.UPSTREAM_IMAGE)
+    time.sleep(1)
+    try:
+        for p in parts:
+            {"scale": scale, "hostile": hostile}[p](work)
+    finally:
+        subprocess.run(["docker", "rm", "-f", "modules-up"], capture_output=True)
+        (out / "extra.md").write_text("\n".join(report) + "\n")
+        (out / "extra.json").write_text(json.dumps(data, indent=1, default=str))
+
+
+if __name__ == "__main__":
+    main()
