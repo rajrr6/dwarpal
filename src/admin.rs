@@ -40,6 +40,7 @@ const ALERTS_JS: &str = include_str!("dashboard/alerts.js");
 const RELIABILITY_JS: &str = include_str!("dashboard/reliability.js");
 const SECURITY_JS: &str = include_str!("dashboard/security.js");
 const SHAPING_JS: &str = include_str!("dashboard/shaping.js");
+const CACHE_JS: &str = include_str!("dashboard/cache.js");
 const POLICIES_JS: &str = include_str!("dashboard/policies.js");
 const ACCESS_JS: &str = include_str!("dashboard/access.js");
 const GATEWAYS_JS: &str = include_str!("dashboard/gateways.js");
@@ -552,6 +553,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         ("GET", "/reliability.js") => ("text/javascript; charset=utf-8", RELIABILITY_JS),
         ("GET", "/security.js") => ("text/javascript; charset=utf-8", SECURITY_JS),
         ("GET", "/shaping.js") => ("text/javascript; charset=utf-8", SHAPING_JS),
+        ("GET", "/cache.js") => ("text/javascript; charset=utf-8", CACHE_JS),
         ("GET", "/policies.js") => ("text/javascript; charset=utf-8", POLICIES_JS),
         ("GET", "/gateways.js") => ("text/javascript; charset=utf-8", GATEWAYS_JS),
         ("GET", "/access.js") => ("text/javascript; charset=utf-8", ACCESS_JS),
@@ -1251,6 +1253,70 @@ impl AdminApp {
                     Ok(())
                 })
                 .await
+            }
+            ("GET", ["cache"]) => {
+                let (entries, bytes) = self.shared.cache.size();
+                let cached: Vec<&str> = rt
+                    .cfg
+                    .routes
+                    .iter()
+                    .filter(|r| r.cache.is_some())
+                    .map(|r| r.name.as_str())
+                    .collect();
+                json_response(
+                    200,
+                    json!({
+                        "max_bytes": rt.cfg.cache.as_ref()
+                            .map_or(crate::cache::DEFAULT_MAX_BYTES, |c| c.max_bytes),
+                        "entries": entries,
+                        "bytes": bytes,
+                        "cached_routes": cached,
+                        "routes": self.shared.cache.view(),
+                    }),
+                )
+            }
+            ("POST", ["cache", "purge"]) => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Purge {
+                    #[serde(default)]
+                    route: Option<String>,
+                    #[serde(default)]
+                    path_prefix: Option<String>,
+                }
+                let p: Purge = if req.body.iter().all(u8::is_ascii_whitespace) {
+                    Purge {
+                        route: None,
+                        path_prefix: None,
+                    }
+                } else {
+                    match parse(&req.body) {
+                        Ok(p) => p,
+                        Err(e) => return e,
+                    }
+                };
+                let route = p.route.filter(|r| !r.is_empty());
+                let prefix = p.path_prefix.filter(|p| !p.is_empty());
+                if prefix.is_some() && route.is_none() {
+                    return error_response(
+                        400,
+                        "bad_request",
+                        "path_prefix needs a route: it is the path the client sent to that route",
+                    );
+                }
+                if let Some(r) = &route
+                    && !rt.cfg.routes.iter().any(|x| x.name == *r)
+                {
+                    return error_response(404, "not_found", format!("no route '{r}'"));
+                }
+                let n = self.shared.cache.purge(route.as_deref(), prefix.as_deref());
+                let target = match (&route, &prefix) {
+                    (Some(r), Some(p)) => format!("{r} {p}"),
+                    (Some(r), None) => r.clone(),
+                    _ => "all routes".to_string(),
+                };
+                audit(ip, "purge_cache", &target, true, &format!("{n} answers"));
+                json_response(200, json!({ "purged": n }))
             }
             ("GET", ["slos"]) => json_response(200, self.shared.slo.view(&rt.cfg)),
             ("PUT", ["slos", "targets", name]) => {

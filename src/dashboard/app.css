@@ -317,3 +317,12 @@ td button + button { margin-left: 6px; }
 .meter > span.warn { background: var(--warn); }
 .meter > span.bad { background: var(--bad); }
 .slo-chart svg { border: none; box-shadow: none; }
+
+/* Response cache panel on the Routes tab */
+.cache-panel { margin: 18px 0 8px; }
+.cache-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.cache-head h3 { margin: 0; }
+.cache-head button { margin-left: auto; }
+.shaping-grid .wide { grid-column: 1 / -1; margin: 0; }
+.hit-bar { display: inline-block; width: 64px; height: 6px; border-radius: 3px; background: var(--sunken); border: 1px solid var(--line); margin-right: 8px; vertical-align: middle; overflow: hidden; }
+.hit-bar > span { display: block; height: 100%; background: var(--good); }

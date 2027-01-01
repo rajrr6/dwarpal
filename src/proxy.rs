@@ -94,6 +94,10 @@ pub struct Ctx {
     mirrored: bool,
     /// The answer to keep for this request's idempotency key.
     idem: Option<crate::idempotency::Recorder>,
+    /// A request the response cache looked up and missed, and the upstream
+    /// answer being kept for it.
+    cache: Option<crate::cache::Fill>,
+    cache_rec: Option<crate::cache::Recorder>,
     /// A gRPC request: the gateway's own refusals go out as gRPC status.
     grpc: bool,
     /// The `grpc-status` of the answer, from its head or trailers.
@@ -338,6 +342,77 @@ impl Gateway {
         ctx.body_digest = Some(crate::signing::content_digest(&body));
         ctx.signed_body_len = Some(body.len());
         Ok(false)
+    }
+
+    /// Looks a `GET` up in the response cache: `Ok(true)` when it was
+    /// answered from it.
+    async fn cache_lookup(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        rule: &crate::cache::RouteCache,
+    ) -> Result<bool> {
+        let route = ctx.route().map_or(String::new(), |r| r.name.clone());
+        let req = session.req_header();
+        let headers = req
+            .headers
+            .iter()
+            .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .collect();
+        let target = req.uri.path_and_query().map_or("/", |p| p.as_str());
+        let caller = crate::cache::Caller {
+            consumer: ctx.consumer.as_deref(),
+            auth: ctx.consumer_auth.as_deref(),
+        };
+        let Some(mut fill) =
+            crate::cache::fill(rule, &route, request_host(req), target, &caller, headers)
+        else {
+            self.shared.cache.bypassed(&route);
+            return Ok(false);
+        };
+        match self.shared.cache.lookup(&fill, Instant::now()) {
+            crate::cache::Lookup::Hit(e) => {
+                self.send_cached(session, ctx, &e, false).await?;
+                Ok(true)
+            }
+            crate::cache::Lookup::Miss(stale) => {
+                fill.stale = stale;
+                ctx.cache = Some(fill);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Sends a kept answer: fresh, or expired because the upstream failed.
+    async fn send_cached(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        e: &crate::cache::Entry,
+        stale: bool,
+    ) -> Result<()> {
+        ctx.outcome = if stale { "cache_stale" } else { "cache_hit" };
+        let shape = ctx.route.and_then(|i| ctx.rt.shapes[i].as_ref());
+        // Pingora's own module compresses, when the route asks.
+        let (headers, body) =
+            crate::cache::answer(e, if stale { "STALE" } else { "HIT" }, shape, None);
+        let mut h = ResponseHeader::build(e.status, Some(headers.len() + 3))?;
+        for (k, v) in headers {
+            h.append_header(k, v)?;
+        }
+        for (k, v) in &ctx.cors {
+            h.insert_header(k.clone(), v.as_str())?;
+        }
+        h.insert_header("content-length", body.len().to_string())?;
+        h.insert_header("x-request-id", ctx.request_id.as_str())?;
+        let end = body.is_empty();
+        session.write_response_header(Box::new(h), end).await?;
+        if !end {
+            session
+                .write_response_body(Some(Bytes::from(body)), true)
+                .await?;
+        }
+        Ok(())
     }
 
     /// A request with an idempotency key: reads its body whole, then sends
@@ -615,6 +690,8 @@ impl ProxyHttp for Gateway {
             canary: false,
             mirrored: false,
             idem: None,
+            cache: None,
+            cache_rec: None,
             grpc: false,
             grpc_status: None,
             logged_status: None,
@@ -1150,6 +1227,13 @@ impl ProxyHttp for Gateway {
                 None => {}
             }
         }
+        if let Some(rule) = &route.cache
+            && session.req_header().method == http::Method::GET
+            && !session.is_upgrade_req()
+            && self.cache_lookup(session, ctx, rule).await?
+        {
+            return Ok(true);
+        }
         if let Some(llm) = &rt.llm
             && llm.applies(&route.name, session.req_header().method.as_str().as_bytes())
         {
@@ -1527,6 +1611,29 @@ impl ProxyHttp for Gateway {
                 }),
             );
         }
+        // A 5xx with an expired kept answer to stand in: fail, and
+        // `fail_to_proxy` sends that answer instead.
+        if upstream_response.status.as_u16() >= 500
+            && ctx.cache.as_ref().is_some_and(|f| f.stale.is_some())
+        {
+            return Err(Error::explain(
+                HTTPStatus(502),
+                format!("upstream answered {}", upstream_response.status.as_u16()),
+            ));
+        }
+        if let Some(fill) = ctx.cache.take() {
+            ctx.cache_rec = fill.record(
+                upstream_response.status.as_u16(),
+                upstream_response
+                    .headers
+                    .iter()
+                    .filter_map(|(n, v)| {
+                        Some((n.as_str().to_string(), v.to_str().ok()?.to_string()))
+                    })
+                    .collect(),
+            );
+            upstream_response.insert_header(crate::cache::HEADER, "MISS")?;
+        }
         Ok(())
     }
 
@@ -1550,6 +1657,9 @@ impl ProxyHttp for Gateway {
         ctx: &mut Ctx,
     ) -> Result<Option<std::time::Duration>> {
         if let (Some(r), Some(b)) = (&mut ctx.idem, body.as_ref()) {
+            r.feed(b);
+        }
+        if let (Some(r), Some(b)) = (&mut ctx.cache_rec, body.as_ref()) {
             r.feed(b);
         }
         Ok(None)
@@ -1693,6 +1803,23 @@ impl ProxyHttp for Gateway {
                 ErrorSource::Internal | ErrorSource::Unset => 500,
             },
         };
+        // An expired kept answer stands in for a failed upstream.
+        if code >= 500
+            && session.response_written().is_none()
+            && let Some(fill) = ctx.cache.take()
+            && let Some(e) = fill.stale.as_ref()
+        {
+            self.shared.cache.served_stale(&fill.route);
+            match self.send_cached(session, ctx, e, true).await {
+                Ok(()) => {
+                    return FailToProxy {
+                        error_code: e.status,
+                        can_reuse_downstream: false,
+                    };
+                }
+                Err(we) => log::warn!("could not send the kept answer: {we}"),
+            }
+        }
         // Once a response has started, it can only be cut off, not replaced.
         if code > 0 && session.response_written().is_none() {
             let (outcome, message) = match code {
@@ -1728,6 +1855,17 @@ impl ProxyHttp for Gateway {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
+        if let Some(r) = ctx.cache_rec.take()
+            && e.is_none()
+        {
+            let max = ctx
+                .rt
+                .cfg
+                .cache
+                .as_ref()
+                .map_or(crate::cache::DEFAULT_MAX_BYTES, |c| c.max_bytes);
+            r.finish(&self.shared.cache, max);
+        }
         if let Some(mut r) = ctx.idem.take() {
             match e {
                 None if ctx.answered => r.finish(),
