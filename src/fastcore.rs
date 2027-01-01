@@ -2773,7 +2773,16 @@ async fn exchange<R: AsyncRead + Unpin>(
         // Counted from the first byte sent until the caller drops it, once
         // the answer is through.
         let in_flight = balancer.and_then(|b| b.start(target));
-        let (mut conn, pooled) = match worker.take(target, sni) {
+        // After a pooled connection turned out closed, the next try opens a
+        // fresh one: the others in the pool sat idle as long or longer
+        // (it is last in, first out), so under a burst they are likely
+        // closed too, and trying them in turn can use up the retries.
+        let pooled_conn = if stale == 0 {
+            worker.take(target, sni)
+        } else {
+            None
+        };
+        let (mut conn, pooled) = match pooled_conn {
             Some(s) => (s, true),
             None => match connect(target, sni, connect_in).await {
                 Ok(c) => (c, false),
@@ -2811,7 +2820,7 @@ async fn exchange<R: AsyncRead + Unpin>(
             // it, so sending it again could run it twice.
             Err(e)
                 if pooled
-                    && stale < 2
+                    && stale == 0
                     && body == Framing::None
                     && ubuf.is_empty()
                     && closed_by_peer(&e) =>
