@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The dashboard's APIs tab: OpenAPI specs, the routes made from them, what
-// each spec let through and refused, and an import that turns a spec into
-// routes. Also adds an "OpenAPI check" setting to the route form. Loaded
+// each spec let through and refused (requests, and upstream answers on
+// routes that check them), and an import that turns a spec into routes.
+// Also adds an "OpenAPI check" setting to the route form. Loaded
 // after app.js and uses its helpers. All data goes in with textContent,
 // never as HTML.
 "use strict";
@@ -60,6 +61,8 @@
   const count = (n) => (n >= 1e6 ? Number((n / 1e6).toFixed(1)) + "M" : n >= 1e4 ? Math.round(n / 1000) + "k" : Number(n || 0).toLocaleString("en-US"));
   const time = (ms) => new Date(ms).toISOString().slice(11, 19);
   const modeText = (m) => (m === "enforce" ? "Enforce" : "Report only");
+  const routeText = (r) => r.name + " (" + modeText(r.mode).toLowerCase() +
+    (r.responses ? "; answers " + (r.responses === "enforce" ? "enforced" : "reported") : "") + ")";
 
   // Specs whose routes are in the picked project, or every spec.
   function visible() {
@@ -87,11 +90,11 @@
         "No specs yet. Import one below to make routes from it and check requests against it.", "muted"));
       return;
     }
-    const t = table(["Spec", "API", "Operations", "Routes", "Passed", "Refused", "Reported", ""]);
+    const t = table(["Spec", "API", "Operations", "Routes", "Passed", "Refused", "Reported", "Answers checked", ""]);
     const tb = t.querySelector("tbody");
     for (const s of list) {
       const routes = s.routes.length
-        ? s.routes.map((r) => r.name + " (" + modeText(r.mode).toLowerCase() + ")").join(", ")
+        ? s.routes.map(routeText).join(", ")
         : ["none check against it", "muted"];
       const actions = make("div", null, "detail-actions");
       const view = make("button", open === s.name ? "Hide" : "Operations", "secondary");
@@ -112,10 +115,24 @@
         count(s.stats.passed),
         [count(s.stats.refused), s.stats.refused ? "bad" : ""],
         [count(s.stats.reported), s.stats.reported ? "warn" : ""],
+        answers(s),
         actions,
       ]);
     }
     ui.list.appendChild(t);
+  }
+
+  // What the spec made of upstream answers: passed, refused, reported.
+  function answers(s) {
+    const a = s.stats.responses || {};
+    const checks = s.routes.some((r) => r.responses);
+    if (!checks && !a.passed && !a.refused && !a.reported) return ["not checked", "muted"];
+    const box = make("span", null, "answers");
+    box.style.whiteSpace = "nowrap";
+    box.append(make("span", count(a.passed) + " fit"));
+    if (a.refused) box.append(" · ", make("span", count(a.refused) + " refused", "bad"));
+    if (a.reported) box.append(" · ", make("span", count(a.reported) + " reported", "warn"));
+    return box;
   }
 
   async function drawDetail() {
@@ -124,24 +141,28 @@
     let s;
     try { s = await api("GET", "openapi/" + encodeURIComponent(open)); } catch (e) { ui.detail.appendChild(make("p", e.message, "error")); return; }
     ui.detail.appendChild(make("h3", "Operations of " + s.name));
-    const ops = table(["Method", "Path", "Operation", "Body checked"]);
+    const ops = table(["Method", "Path", "Operation", "Body checked", "Answers listed"]);
     for (const o of s.operations) {
-      row(ops.querySelector("tbody"), [o.method, [(s.base_path || "") + o.path, "mono"], o.summary || o.operation_id || "", o.body ? "yes" : "–"]);
+      row(ops.querySelector("tbody"), [o.method, [(s.base_path || "") + o.path, "mono"], o.summary || o.operation_id || "", o.body ? "yes" : "–",
+        o.responses && o.responses.length ? [o.responses.join(", "), "mono"] : ["any", "muted"]]);
     }
     ui.detail.appendChild(ops);
     if (s.skipped_patterns.length) {
       ui.detail.appendChild(make("p", "Not checked (pattern syntax Rust's regex lacks): " + s.skipped_patterns.join(", "), "muted small"));
     }
-    ui.detail.appendChild(make("h3", "Requests that did not fit"));
+    ui.detail.appendChild(make("h3", "Requests and answers that did not fit"));
     const recent = s.stats.recent.filter((r) => !window.dwarpalProject || !window.dwarpalProject.routeNames() || window.dwarpalProject.routeNames().has(r.route));
     if (!recent.length) {
       ui.detail.appendChild(make("p", "None since the gateway started.", "muted"));
       return;
     }
-    const t = table(["Time (UTC)", "Route", "Request", "Answer", "What was wrong"]);
+    const t = table(["Time (UTC)", "Route", "What", "Request", "Outcome", "What was wrong"]);
     for (const r of recent) {
-      row(t.querySelector("tbody"), [time(r.at), r.route, [r.method + " " + r.path, "mono"],
-        r.refused ? [String(r.status) + " refused", "bad"] : ["let through", "warn"], r.message]);
+      const answer = r.kind === "response";
+      const outcome = answer
+        ? (r.refused ? ["upstream " + r.status + ", sent 502", "bad"] : ["upstream " + r.status + ", let through", "warn"])
+        : (r.refused ? [String(r.status) + " refused", "bad"] : ["let through", "warn"]);
+      row(t.querySelector("tbody"), [time(r.at), r.route, answer ? "Answer" : "Request", [r.method + " " + r.path, "mono"], outcome, r.message]);
     }
     ui.detail.appendChild(t);
   }
@@ -158,6 +179,7 @@
     text.rows = 6;
     const layout = select([["single", "One route for the whole API"], ["per_path", "One route per path"]]);
     const validate = select([["report", "Check requests, report only"], ["enforce", "Check requests, refuse what does not fit"], ["", "Don't check, make routes only"]]);
+    const responses = select([["", "Don't check answers"], ["report", "Check answers, report only"], ["enforce", "Check answers, send 502 for what does not fit"]]);
     f.append(
       field("Name", make("input"), "name", { required: "", pattern: "[A-Za-z0-9._\\-]{1,64}", placeholder: "petstore" }),
       field("Spec file (JSON or YAML, OpenAPI 3.0 or 3.1)", file, "file"),
@@ -165,6 +187,7 @@
       field("Upstream", make("select"), "upstream"),
       field("Routes", layout, "layout"),
       field("Requests", validate, "validate"),
+      field("Upstream answers", responses, "responses"),
       field("Project", make("select"), "project"),
       field("Base path (empty = from the spec's servers)", make("input"), "base_path", { placeholder: "/v1" }),
       field("Largest body checked, KB", make("input"), "max_kb", { type: "number", min: "1", placeholder: "1024" }),
@@ -195,6 +218,10 @@
       const n = f.elements.namedItem("name");
       if (!n.value) n.value = fl.name.replace(/\.(json|ya?ml)$/i, "").replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 64);
     });
+    // Answers are checked only on routes that check requests.
+    const sync = () => { responses.disabled = !validate.value; if (!validate.value) responses.value = ""; };
+    validate.addEventListener("change", sync);
+    f.addEventListener("reset", () => setTimeout(sync));
     pv.addEventListener("click", () => preview(f).catch((e) => toast(e.message, true)));
     f.addEventListener("submit", (e) => { e.preventDefault(); saveSpec(f).catch((er) => toast(er.message, true)); });
     f.addEventListener("reset", () => { ui.preview.replaceChildren(); ui.editing = null; });
@@ -224,6 +251,7 @@
     if (withImport) {
       b.import = { upstream: v("upstream"), layout: v("layout"), project: v("project") };
       if (v("validate")) b.import.validate = v("validate");
+      if (v("validate") && v("responses")) b.import.responses = v("responses");
     }
     return b;
   }
@@ -234,10 +262,11 @@
     ui.preview.appendChild(make("p", (p.title || "untitled") + " " + (p.api_version || "") + " · OpenAPI " + p.openapi + " · " +
       p.operations.length + " operations" + (p.base_path ? " under " + p.base_path : "") +
       (p.exists ? " · replaces the saved spec" : "")));
-    const t = table(["Route", "Path", "Methods", "Check"]);
+    const t = table(["Route", "Path", "Methods", "Requests", "Answers"]);
     for (const r of p.routes) {
+      const o = r.openapi;
       row(t.querySelector("tbody"), [r.name, [r.path_prefix + (r.path_exact ? " (exact)" : ""), "mono"],
-        r.methods.length ? r.methods.join(", ") : "any", r.openapi ? modeText(r.openapi.mode) : "–"]);
+        r.methods.length ? r.methods.join(", ") : "any", o ? modeText(o.mode) : "–", o && o.responses ? modeText(o.responses) : "–"]);
     }
     ui.preview.appendChild(t);
     const gone = p.replaces.filter((n) => !p.routes.some((r) => r.name === n));
@@ -272,6 +301,8 @@
       f.elements.namedItem("upstream").value = r.upstream;
       f.elements.namedItem("project").value = r.project || "";
       f.elements.namedItem("validate").value = r.openapi.mode;
+      f.elements.namedItem("responses").value = r.openapi.responses || "";
+      f.elements.namedItem("responses").disabled = false;
       f.elements.namedItem("layout").value = state.config.routes.some((x) => x.name.startsWith(s.name + ".")) ? "per_path" : "single";
     }
     ui.preview.replaceChildren(make("p", "Leave the spec empty to keep the saved one, or choose a new file to replace it.", "muted"));
@@ -334,7 +365,12 @@
     cb.type = "checkbox";
     cb.name = "openapi_skip_body";
     skip.append(cb, " Don't read bodies for the check (path, method and parameters only)");
-    box.append(field("OpenAPI spec to check requests against", spec, "openapi_spec"), field("When a request does not fit", mode, "openapi_mode"), skip);
+    const answers = select([["", "Don't check them"], ["report", "Report only"], ["enforce", "Send a 502 in their place"]]);
+    box.append(field("OpenAPI spec to check requests against", spec, "openapi_spec"), field("When a request does not fit", mode, "openapi_mode"),
+      field("Upstream answers that do not fit", answers, "openapi_responses"), skip);
+    const note = make("p", "Answers: a status, header or content type the spec lacks can be refused; a body that does not fit is always only reported, because it streams to the client as it arrives.", "muted small");
+    note.style.gridColumn = "1 / -1";
+    box.appendChild(note);
     form.insertBefore(box, form.querySelector(".actions"));
   }
   const rf = (n) => form.elements.namedItem(n);
@@ -360,6 +396,7 @@
     rf("openapi_spec").value = o ? o.spec : "";
     rf("openapi_mode").value = o ? o.mode || "enforce" : "report";
     rf("openapi_skip_body").checked = !!(o && o.skip_body);
+    rf("openapi_responses").value = o && o.responses ? o.responses : "";
   }
 
   function read(route) {
@@ -369,12 +406,15 @@
     if (s) {
       route.openapi = { spec: s, mode: rf("openapi_mode").value };
       if (rf("openapi_skip_body").checked) route.openapi.skip_body = true;
+      if (rf("openapi_responses").value) route.openapi.responses = rf("openapi_responses").value;
     }
     return route;
   }
 
   function summary(r) {
-    return r.openapi ? "OpenAPI " + r.openapi.spec + (r.openapi.mode === "report" ? " (report)" : "") : "";
+    if (!r.openapi) return "";
+    const o = r.openapi;
+    return "OpenAPI " + o.spec + (o.mode === "report" ? " (report)" : "") + (o.responses ? " + answers" + (o.responses === "report" ? " (report)" : "") : "");
   }
 
   window.dwarpalOpenApi = { fill, read, summary, choices: fillRouteChoices };

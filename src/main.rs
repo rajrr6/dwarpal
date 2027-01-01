@@ -39,6 +39,7 @@ USAGE:
           --name <name>                  The spec's name in the config (default: file name)
           --layout single|per-path       One route for the API, or one per path (default single)
           --validate report|enforce|off  Check requests against the spec (default report)
+          --responses report|enforce|off Check the upstream's answers too (default off)
           --base-path <path>             Path in front of the spec's paths (default: servers[0])
           --project <name>               Put the routes in a project
     dwarpal secrets check --config <file>
@@ -178,6 +179,12 @@ fn openapi_command(args: &[String]) -> ExitCode {
         Some("off" | "none") => None,
         Some(o) => return fail(format!("--validate {o}: use report, enforce or off")),
     };
+    let responses = match flag("--responses").as_deref() {
+        None | Some("off" | "none") => None,
+        Some("report") => Some(Mode::Report),
+        Some("enforce") => Some(Mode::Enforce),
+        Some(o) => return fail(format!("--responses {o}: use report, enforce or off")),
+    };
     let base_path = flag("--base-path");
     let entry = SpecConfig {
         name: name.clone(),
@@ -199,6 +206,7 @@ fn openapi_command(args: &[String]) -> ExitCode {
             layout,
             project: flag("--project").unwrap_or_default(),
             validate,
+            responses,
             base_path,
             auth: None,
         },

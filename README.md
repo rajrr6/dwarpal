@@ -396,7 +396,7 @@ so any language can check it.
 | `PUT /api/slos/targets/{name}` / `DELETE` | create or replace / remove a reliability target, with the fields of `[[slo.target]]` |
 | `GET /api/openapi` / `GET /api/openapi/{name}` | every OpenAPI spec with the routes that check against it, what it let through, refused and reported, and its last 50 misfits / one spec with its operations |
 | `POST /api/openapi/preview` | what saving a spec would do: `{"name", "spec", "base_path"?, "import"?}`; changes nothing |
-| `PUT /api/openapi/{name}` / `DELETE` | save a spec in the config (`{"spec"?, "base_path"?, "max_body_bytes"?, "reject_unknown_query"?, "import"?: {"upstream", "layout"?, "project"?, "validate"?, "auth"?}}`), with `import` making its routes and replacing an earlier import's / remove one no route checks against |
+| `PUT /api/openapi/{name}` / `DELETE` | save a spec in the config (`{"spec"?, "base_path"?, "max_body_bytes"?, "reject_unknown_query"?, "import"?: {"upstream", "layout"?, "project"?, "validate"?, "responses"?, "auth"?}}`), with `import` making its routes and replacing an earlier import's / remove one no route checks against |
 | `POST /api/reload` | re-read the config file |
 | `GET /api/secrets` / `POST /api/secrets/refresh` | where each `[secrets.env]` entry comes from, its version, last fetch and error (never values) / fetch them all now and apply any change (Owner) |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
@@ -976,6 +976,7 @@ name = "petstore"
 path_prefix = "/v1/pets"
 upstream = "pets"
 openapi = { spec = "petstore", mode = "enforce" }   # or "report"
+# openapi = { spec = "petstore", mode = "enforce", responses = "report" }  # check answers too
 ```
 
 - **Import.** `dwarpal openapi import petstore.yaml --upstream pets`
@@ -997,6 +998,22 @@ openapi = { spec = "petstore", mode = "enforce" }   # or "report"
   did not fit, so a spec can be tried on real traffic before it is
   enforced. The APIs tab shows, per spec, what passed, was refused and was
   reported, with the latest requests that did not fit.
+- **Answers.** With `responses = "report"` or `"enforce"` on the route's
+  `openapi`, the upstream's answers are checked too: the status must be
+  one the operation lists (exactly, as a range like `4XX`, or through
+  `default`), required response headers must be there and fit their
+  schemas, the content type must be one the spec lists, and a JSON body
+  must fit its schema (a `writeOnly` property need not come back). In
+  `enforce` mode an answer whose status, headers or content type do not
+  fit is replaced by a 502 `response_not_in_spec` before anything reaches
+  the client, and no other target is tried; the details go to the log and
+  the APIs tab, not to the client. A body that does not fit is always
+  only reported, because it streams to the client as it arrives. Bodies
+  past `max_body_bytes` and compressed bodies are not read; an operation
+  that lists no responses takes any. `dwarpal openapi import
+  --responses report|enforce` and the import form's **Upstream answers**
+  choice set it on imported routes. This catches a service drifting from
+  its contract, such as a renamed field or an undocumented error status.
 - The check runs after sign-in and rate limits, before plugins and
   shaping rewrites: it describes the API as clients call it. A body is
   read whole only when the operation has a JSON schema for it (at most
@@ -1009,7 +1026,7 @@ openapi = { spec = "petstore", mode = "enforce" }   # or "report"
   `anyOf`, `oneOf`, `not` and `$ref`s inside the spec. A spec whose
   `$ref`s point at other files must be bundled into one first (for
   example with `redocly bundle`); Swagger 2.0 must be converted to
-  OpenAPI 3. Responses are not checked.
+  OpenAPI 3.
 
 ## gRPC
 
