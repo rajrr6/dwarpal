@@ -1,0 +1,5 @@
+{
+  "auto_merge": true,
+  "max_rounds": 3,
+  "merge_method": "squash"
+}
