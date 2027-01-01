@@ -291,7 +291,37 @@ pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64
             let _ = writeln!(out, "dwarpal_trace_spans_total{{result=\"{result}\"}} {n}");
         }
     }
+    if !rt.log_sinks.is_empty() {
+        render_log_sinks(&mut out, rt.log_sinks.counts());
+    }
     out
+}
+
+/// Adds each log sink's entries sent and dropped, and its failed sends.
+fn render_log_sinks<'a>(out: &mut String, counts: impl Iterator<Item = (&'a str, u64, u64, u64)>) {
+    let counts: Vec<_> = counts.collect();
+    for (name, help, pick) in [
+        (
+            "dwarpal_log_sink_entries_sent_total",
+            "Access log entries a log sink took.",
+            (|c: &(&str, u64, u64, u64)| c.1) as fn(&_) -> u64,
+        ),
+        (
+            "dwarpal_log_sink_entries_dropped_total",
+            "Access log entries dropped: the sink's queue was full, or every try to send them failed.",
+            |c| c.2,
+        ),
+        (
+            "dwarpal_log_sink_send_errors_total",
+            "Sends to a log sink that failed, each try counted.",
+            |c| c.3,
+        ),
+    ] {
+        header(out, name, "counter", help);
+        for c in &counts {
+            let _ = writeln!(out, "{name}{{sink=\"{}\"}} {}", label(c.0), pick(c));
+        }
+    }
 }
 
 /// Serves `GET /metrics`; everything else is 404.
@@ -364,6 +394,24 @@ mod tests {
     }
     use crate::config::Config;
     use crate::stats::{Event, Stats};
+
+    #[test]
+    fn log_sinks_are_counters_by_sink() {
+        let mut out = String::new();
+        render_log_sinks(&mut out, [("a", 5, 1, 2), ("b\"x", 0, 0, 0)].into_iter());
+        for line in [
+            "# TYPE dwarpal_log_sink_entries_sent_total counter\n",
+            "dwarpal_log_sink_entries_sent_total{sink=\"a\"} 5\n",
+            "dwarpal_log_sink_entries_dropped_total{sink=\"a\"} 1\n",
+            "dwarpal_log_sink_send_errors_total{sink=\"a\"} 2\n",
+            "dwarpal_log_sink_entries_sent_total{sink=\"b\\\"x\"} 0\n",
+        ] {
+            assert!(out.contains(line), "missing {line}\n{out}");
+        }
+        // Without sinks, nothing.
+        let text = render(&runtime(), &Stats::new().snapshot(), "core", None);
+        assert!(!text.contains("dwarpal_log_sink"));
+    }
 
     fn runtime() -> Runtime {
         let cfg = Config::from_toml(

@@ -58,6 +58,27 @@ listen = "0.0.0.0:8080"
 # sample_ratio = 0.1               # share of new traces kept; callers' choice wins
 # headers = { x-api-key = "..." }  # for a hosted collector
 
+# Log shipping: every access log entry (the stdout JSON) also goes to each
+# [[log_sink]], from a bounded queue that never slows a request. Kinds:
+# "http" (batched NDJSON or JSON array), "syslog" (RFC 5424), "tcp", "udp".
+# [[log_sink]]
+# name = "collector"
+# kind = "http"
+# url = "https://logs.example.com/ingest"
+# header_files = { authorization = "/run/secrets/logs-token" }  # or "secret:NAME"
+# format = "ndjson"                # or "json_array"
+# batch_max = 100
+# flush_ms = 1000
+# routes = ["orders"]              # empty: all routes
+# sample = 1.0
+#
+# [[log_sink]]
+# name = "syslog"
+# kind = "syslog"
+# address = "127.0.0.1:514"
+# transport = "udp"                # or "tcp" (octet-counted)
+# facility = "local0"
+
 [[upstream]]
 name = "users"
 targets = ["127.0.0.1:3001", "127.0.0.1:3002"]   # round robin

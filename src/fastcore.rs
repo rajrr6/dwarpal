@@ -1086,8 +1086,8 @@ impl ReqLog {
         }
         let ts_ms = access_log::now_ms();
         let duration_ms = self.start.elapsed().as_secs_f64() * 1000.0;
-        if rt.cfg.server.access_log {
-            access_log::write(&AccessLog {
+        access_log::emit(rt.cfg.server.access_log, &rt.log_sinks, self.route, || {
+            AccessLog {
                 ts: access_log::format_unix_millis(ts_ms as i64),
                 request_id: &self.request_id,
                 client_ip: Some(client_ip.to_string()),
@@ -1101,8 +1101,8 @@ impl ReqLog {
                 outcome: self.outcome,
                 error: self.error.clone(),
                 grpc_status: self.grpc_status,
-            });
-        }
+            }
+        });
         if rt.attacks_for(self.route).is_some()
             && !matches!(self.outcome, "health" | "acme_challenge")
             && let Ok(peer) = client_ip.parse::<std::net::IpAddr>()
