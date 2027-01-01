@@ -215,7 +215,11 @@ if r and samples:
     half = [x for x in samples if x["t"] >= end_t / 2] or samples
     n = max(len(half) // 10, 1)
     first, mid, last = med(warm[:n]), med(half[:n]), med(half[-n:])
-    fd_mid, fd_last = half[0]["fds"], half[-1]["fds"]
+    # Medians, not single samples: open files dip for a moment when the
+    # load generator reconnects between soak pieces.
+    def fds(rows):
+        return sorted(x["fds"] for x in rows)[len(rows) // 2]
+    fd_mid, fd_last = fds(half[:n]), fds(half[-n:])
     growth = last - mid
     mins = r["secs"] / 60
     lines = ["## Soak: a long run at a steady rate", "", HEAD, row(f"{mins:.0f} minutes", r), "",
