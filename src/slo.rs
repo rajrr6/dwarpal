@@ -393,7 +393,7 @@ pub struct Evaluator {
 }
 
 fn burn(total: u64, bad: u64, objective: f64) -> Option<f64> {
-    (total > 0).then(|| (bad as f64 / total as f64) / (1.0 - objective / 100.0))
+    (total > 0).then_some((bad as f64 / total as f64) / (1.0 - objective / 100.0))
 }
 
 impl Evaluator {
@@ -448,7 +448,7 @@ impl Evaluator {
         let window = t.window_days * 86400;
         let (total, bad) = h.sum(now_ms, window);
         let allowed = total as f64 * (1.0 - obj / 100.0);
-        let remaining = (total > 0).then(|| 100.0 * (1.0 - bad as f64 / allowed));
+        let remaining = (total > 0).then_some(100.0 * (1.0 - bad as f64 / allowed));
         let burn_of = |secs| {
             let (n, b) = h.sum(now_ms, secs);
             (n, burn(n, b, obj))
@@ -553,7 +553,7 @@ impl Evaluator {
             requests: total,
             bad,
             allowed_bad: allowed,
-            achieved: (total > 0).then(|| 100.0 * (1.0 - bad as f64 / total as f64)),
+            achieved: (total > 0).then_some(100.0 * (1.0 - bad as f64 / total as f64)),
             budget_remaining: remaining,
             burn: BURN_WINDOWS
                 .iter()
