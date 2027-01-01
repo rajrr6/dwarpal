@@ -26,7 +26,6 @@ use pingora::apps::http_app::ServeHttp;
 use pingora::protocols::http::ServerSession;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::Write;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -100,17 +99,21 @@ fn now_secs() -> u64 {
 }
 
 fn audit(client_ip: &str, action: &str, target: &str, ok: bool, detail: &str) {
-    let line = json!({
+    // Portal actions (redeeming an invite, rotating a key) go into the
+    // same chained history as the dashboard's, with no signed-in user.
+    let entry = json!({
         "ts": access_log::now_rfc3339(),
-        "kind": "portal_audit",
+        "user": null,
         "client_ip": client_ip,
         "action": action,
         "target": target,
         "ok": ok,
         "detail": detail,
+        "projects": [],
     });
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}");
+    if let serde_json::Value::Object(m) = entry {
+        crate::audit::record("portal_audit", m);
+    }
 }
 
 /// What an admin asks for when making an invite.

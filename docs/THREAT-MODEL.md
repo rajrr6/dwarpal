@@ -126,10 +126,15 @@ to the code they cover, weekly, and by hand. See [fuzz/README.md](../fuzz/README
   each allow the full limit.
 - **Keys have no expiry and no rotation flow.** Delete and re-create a key
   to rotate it. Invites do expire.
-- **One admin token, all powers.** No roles or per-operator tokens; the
-  audit log names the client IP, not a person.
-- **Audit lines go to stdout** with the access log. Ship them somewhere the
-  gateway host can't rewrite if that matters.
+- **The admin token has all powers.** It is kept as a break-glass Owner;
+  day-to-day access should use `[[admin.user]]` roles, which the history
+  names by person.
+- **The history is tamper-evident, not tamper-proof.** Entries are
+  hash-chained (HMAC with `admin.audit_key_env`), so edits, deletions and
+  reordering are found, but someone with root on the host can still delete
+  the whole file or hold the key. Lines cut off the end after a restart are
+  only caught against a head hash written down elsewhere or the stdout
+  copy, so ship stdout somewhere the gateway host can't rewrite.
 - **Metrics need no token.** They show route names and traffic, so keep the
   listener private.
 - **Trace ids are unique, not secret.** Don't use them for anything that

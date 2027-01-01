@@ -228,7 +228,9 @@ with `[admin.tls]` it serves HTTPS and may listen anywhere. Static dashboard fil
 the admin token (hashed in config, compared in constant time), checked before
 the request body is read; failed attempts are throttled per client IP with
 the same token buckets as the proxy. Each
-change writes an `admin_audit` JSON line. The dashboard is dependency-free
+change writes an `admin_audit` JSON line, hash-chained to the one before
+(`src/audit.rs`: `seq`, `prev`, `hash`, HMAC when `admin.audit_key_env` is
+set) so edits to the history are detectable. The dashboard is dependency-free
 JavaScript under a CSP that allows only its own files.
 
 | Module | Job |
@@ -244,6 +246,7 @@ JavaScript under a CSP that allows only its own files.
 | `runtime` | live config, atomic swap, saving, health checker |
 | `stats` | per-route counters and recent requests |
 | `admin` | admin API, dashboard files, audit log |
+| `audit` | the hash-chained change history: record, check, export |
 
 ### Routing
 
