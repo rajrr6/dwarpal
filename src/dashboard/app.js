@@ -278,7 +278,10 @@ async function loadConfig() {
     cell(tr, r.path_prefix + (r.path_exact ? " (exact)" : "") + (r.strip_prefix ? " (stripped)" : ""));
     cell(tr, r.methods.length ? r.methods.join(", ") : "any");
     cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : "") + (r.idempotency ? " · idempotency keys" + (r.idempotency.required ? " (required)" : "") : "") + (r.grpc_web ? " · gRPC-Web" : "") + (r.grpc_json ? " · JSON to gRPC" : ""));
-    cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : ""));
+    cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : "")
+      + (r.auth === "basic" && r.forward_credentials ? " · passes password on" : "")
+      + (r.allow_groups && r.allow_groups.length ? " · groups " + r.allow_groups.join(", ") : "")
+      + (r.deny_groups && r.deny_groups.length ? " · not " + r.deny_groups.join(", ") : ""));
     cell(tr, limitText(r.rate_limit));
     const shaped = [window.dwarpalShaping ? window.dwarpalShaping.summary(r) : "",
       window.dwarpalOpenApi ? window.dwarpalOpenApi.summary(r) : ""].filter(Boolean).join(", ");
@@ -350,9 +353,16 @@ async function loadConfig() {
   fill($("#t-key-list tbody"), c.api_keys.filter((k) => servesProject(k.routes)), (tr, k) => {
     cell(tr, k.name);
     cell(tr, k.routes.length ? k.routes.join(", ") : "all key routes");
+    cell(tr, (k.groups || []).length ? k.groups.join(", ") : "–", (k.groups || []).length ? "" : "muted");
     cell(tr, limitText(k.rate_limit) || "route's limit");
     const td = cell(tr, "");
     button(td, "Delete", "danger", () => remove("keys", k.name));
+  });
+  fill($("#t-basic-list tbody"), (c.basic_auth_users || []).filter((u) => servesProject(u.routes)), (tr, u) => {
+    cell(tr, u.name);
+    cell(tr, u.routes.length ? u.routes.join(", ") : "all basic routes");
+    cell(tr, u.groups.length ? u.groups.join(", ") : "–", u.groups.length ? "" : "muted");
+    cell(tr, limitText(u.rate_limit) || "route's limit");
   });
 }
 
@@ -380,6 +390,10 @@ function editRoute(r) {
   el(f, "jwt_issuers").value = (r.jwt_issuers || []).join(", ");
   el(f, "allow_ips").value = (r.allow_ips || []).join(", ");
   el(f, "deny_ips").value = (r.deny_ips || []).join(", ");
+  el(f, "allow_groups").value = (r.allow_groups || []).join(", ");
+  el(f, "deny_groups").value = (r.deny_groups || []).join(", ");
+  el(f, "realm").value = r.realm || "";
+  el(f, "forward_credentials").checked = !!r.forward_credentials;
   if (window.dwarpalShaping) window.dwarpalShaping.fill(r);
   if (window.dwarpalOpenApi) window.dwarpalOpenApi.fill(r);
   const cn = r.canary || {};
@@ -402,7 +416,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  for (const k of ["host", "rate_limit", "jwt_issuers", "allow_ips", "deny_ips", "project", "canary", "mirror", "idempotency"]) delete orig[k];
+  for (const k of ["host", "rate_limit", "jwt_issuers", "allow_ips", "deny_ips", "allow_groups", "deny_groups", "realm", "forward_credentials", "project", "canary", "mirror", "idempotency"]) delete orig[k];
   const origIdem = f._orig && f._orig.name === name ? f._orig.idempotency : null;
   const route = {
     ...orig,
@@ -415,9 +429,14 @@ $("#route-form").addEventListener("submit", async (e) => {
   };
   if (el(f, "host").value.trim()) route.host = el(f, "host").value.trim();
   if (el(f, "project").value) route.project = el(f, "project").value;
-  for (const k of ["jwt_issuers", "allow_ips", "deny_ips"]) {
+  for (const k of ["jwt_issuers", "allow_ips", "deny_ips", "allow_groups", "deny_groups"]) {
     const v = list(el(f, k).value);
     if (v.length) route[k] = v;
+  }
+  // Basic settings only go with basic auth, which the gateway checks.
+  if (route.auth === "basic") {
+    if (el(f, "realm").value.trim()) route.realm = el(f, "realm").value.trim();
+    if (el(f, "forward_credentials").checked) route.forward_credentials = true;
   }
   const l = limitFrom(f);
   if (l) route.rate_limit = l;
@@ -529,7 +548,7 @@ $("#up-form").addEventListener("submit", async (e) => {
 $("#key-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
-  const body = { name: el(f, "name").value.trim(), routes: list(el(f, "routes").value) };
+  const body = { name: el(f, "name").value.trim(), routes: list(el(f, "routes").value), groups: list(el(f, "groups").value) };
   const l = limitFrom(f);
   if (l) body.rate_limit = l;
   try {

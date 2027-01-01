@@ -272,7 +272,12 @@ struct Issuer {
     keys: Keys,
     routes: Vec<String>,
     rate_limit: Option<RateLimitConfig>,
+    groups: Vec<String>,
+    groups_claim: Option<String>,
 }
+
+/// Most groups read from a token's claim.
+const MAX_CLAIM_GROUPS: usize = 64;
 
 /// A caller whose token checked out.
 #[derive(Debug, Clone, PartialEq)]
@@ -283,6 +288,8 @@ pub struct Subject {
     pub issuer: String,
     pub rate_limit: Option<RateLimitConfig>,
     routes: Vec<String>,
+    /// The issuer's `groups` and those in its `groups_claim`.
+    pub groups: Vec<String>,
 }
 
 impl Subject {
@@ -345,6 +352,8 @@ impl Verifier {
                 keys,
                 routes: c.routes.clone(),
                 rate_limit: c.rate_limit,
+                groups: c.groups.clone(),
+                groups_claim: c.groups_claim.clone(),
             });
         }
         Ok(Verifier { issuers })
@@ -368,6 +377,8 @@ impl Verifier {
                 keys: Keys::Fixed(parse_jwks(jwks)?),
                 routes: Vec::new(),
                 rate_limit: None,
+                groups: Vec::new(),
+                groups_claim: None,
             }],
         })
     }
@@ -393,11 +404,16 @@ impl Verifier {
         {
             return Err("the token's subject cannot be passed on");
         }
+        let mut groups = issuer.groups.clone();
+        if let Some(claim) = &issuer.groups_claim {
+            claim_groups(&claims[claim.as_str()], &mut groups);
+        }
         Ok(Subject {
             name: sub.to_string(),
             issuer: issuer.name.clone(),
             rate_limit: issuer.rate_limit,
             routes: issuer.routes.clone(),
+            groups,
         })
     }
 
@@ -491,6 +507,21 @@ fn now() -> i64 {
 }
 
 /// The token in an `Authorization: Bearer` header value.
+/// Adds the groups in a claim: a list of strings, or one string of names
+/// separated by spaces (as OAuth's `scope`). Anything else adds none.
+fn claim_groups(v: &Value, into: &mut Vec<String>) {
+    let mut add = |g: &str| {
+        if !g.is_empty() && g.len() <= 256 && into.len() < MAX_CLAIM_GROUPS {
+            into.push(g.to_string());
+        }
+    };
+    match v {
+        Value::String(s) => s.split_ascii_whitespace().for_each(&mut add),
+        Value::Array(a) => a.iter().filter_map(Value::as_str).for_each(&mut add),
+        _ => {}
+    }
+}
+
 pub fn bearer(header: &str) -> &str {
     let h = header.trim();
     match h.split_once(' ') {
@@ -528,6 +559,8 @@ mod tests {
                 keys: Keys::Fixed(keys),
                 routes: vec!["orders".into()],
                 rate_limit: None,
+                groups: vec!["staff".into()],
+                groups_claim: Some("roles".into()),
             }],
         }
     }
@@ -595,6 +628,40 @@ mod tests {
             v.verify_at(&t, &[], NOW),
             Err("the token is not meant for this audience")
         );
+    }
+
+    #[test]
+    fn groups_from_the_issuer_and_a_claim() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let x = kp.public_key().as_ref().to_vec();
+        let jwks = serde_json::json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": enc(&x) }]});
+        let v = issuer(parse_jwks(jwks.to_string().as_bytes()).unwrap());
+        let groups = |roles: Value| {
+            let mut c = claims(NOW + 60);
+            if !roles.is_null() {
+                c["roles"] = roles;
+            }
+            let t = token(serde_json::json!({ "alg": "EdDSA" }), c, |m| {
+                kp.sign(m).as_ref().to_vec()
+            });
+            v.verify_at(&t, &[], NOW).unwrap().groups
+        };
+        // The issuer's own groups, then the claim's: a list or a string.
+        assert_eq!(groups(Value::Null), ["staff"]);
+        assert_eq!(
+            groups(serde_json::json!(["admins", 7, "ops"])),
+            ["staff", "admins", "ops"]
+        );
+        assert_eq!(
+            groups(serde_json::json!("read  write")),
+            ["staff", "read", "write"]
+        );
+        assert_eq!(groups(serde_json::json!({ "a": 1 })), ["staff"]);
+        // A huge claim adds a bounded number.
+        let many: Vec<String> = (0..500).map(|i| format!("g{i}")).collect();
+        assert_eq!(groups(serde_json::json!(many)).len(), MAX_CLAIM_GROUPS);
     }
 
     #[test]

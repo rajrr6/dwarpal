@@ -976,8 +976,8 @@ struct ReqLog {
     request_id: String,
     route: Option<usize>,
     consumer: Option<String>,
-    /// How the consumer proved who it is: `api_key`, `jwt:<issuer>` or
-    /// `mtls`. Names from different sources can be the same.
+    /// How the consumer proved who it is: `api_key`, `jwt:<issuer>`,
+    /// `mtls` or `basic`. Names from different sources can be the same.
     consumer_auth: Option<String>,
     status: u16,
     outcome: &'static str,
@@ -1675,6 +1675,9 @@ async fn prepare<'r>(
     let mut consumer_limit = None;
     // Who the rate limit counts: the consumer, under its kind of identity.
     let mut rate_who: Option<String> = None;
+    // The signed-in consumer's groups, for the route's group lists.
+    let mut consumer_groups: &[String] = &[];
+    let mut jwt_groups = Vec::new();
     if route.auth == AuthMode::ApiKey {
         let key_header = rt.cfg.server.api_key_header.as_str();
         let presented = head
@@ -1708,6 +1711,7 @@ async fn prepare<'r>(
                 log.consumer = Some(k.name.clone());
                 log.consumer_auth = Some("api_key".into());
                 consumer_limit = k.rate_limit;
+                consumer_groups = &k.groups;
             }
         }
     } else if route.auth == AuthMode::Jwt {
@@ -1749,6 +1753,7 @@ async fn prepare<'r>(
                 log.consumer_auth = Some(format!("jwt:{}", s.issuer));
                 log.consumer = Some(s.name);
                 consumer_limit = s.rate_limit;
+                jwt_groups = s.groups;
             }
         }
     } else if route.auth == AuthMode::Mtls {
@@ -1778,8 +1783,68 @@ async fn prepare<'r>(
                 log.consumer = Some(k.name.clone());
                 log.consumer_auth = Some("mtls".into());
                 consumer_limit = k.rate_limit;
+                consumer_groups = &k.groups;
             }
         }
+    } else if route.auth == AuthMode::Basic {
+        let header = head
+            .hdrs
+            .iter()
+            .find(|h| eq_ic(slice(b, h.name), "authorization"))
+            .map(|h| slice(b, h.value));
+        match rt.basic.authenticate(header).await {
+            Err(crate::auth::BasicRefusal::Busy) => {
+                return Plan::Answer(Answer::Error {
+                    status: 503,
+                    error: "busy",
+                    message: crate::auth::BasicRefusal::Busy.message(),
+                    extra: vec![("retry-after", "1".to_string())],
+                    reuse: can_reuse,
+                });
+            }
+            Err(why) => {
+                return Plan::Answer(Answer::Error {
+                    status: 401,
+                    error: "unauthorized",
+                    message: why.message(),
+                    extra: vec![("www-authenticate", route.basic_challenge())],
+                    reuse: can_reuse,
+                });
+            }
+            Ok(k) if !k.may_call(&route.name) => {
+                log.consumer = Some(k.name.clone());
+                log.consumer_auth = Some("basic".into());
+                return Plan::Answer(Answer::Error {
+                    status: 403,
+                    error: "forbidden",
+                    message: "this user may not call this route",
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
+            }
+            Ok(k) => {
+                rate_who = Some(format!("basic:{}", k.name));
+                log.consumer = Some(k.name.clone());
+                log.consumer_auth = Some("basic".into());
+                consumer_limit = k.rate_limit;
+                consumer_groups = &k.groups;
+            }
+        }
+    }
+    // The route's consumer groups, once someone signed in: deny first.
+    if !jwt_groups.is_empty() {
+        consumer_groups = &jwt_groups;
+    }
+    if let Err(why) =
+        crate::auth::check_groups(consumer_groups, &route.allow_groups, &route.deny_groups)
+    {
+        return Plan::Answer(Answer::Error {
+            status: 403,
+            error: "forbidden",
+            message: why,
+            extra: Vec::new(),
+            reuse: can_reuse,
+        });
     }
     let mut rate: Option<Decision> = None;
     let caller_limit = consumer_limit.or(rt.route_limits[route_idx]);
@@ -1857,10 +1922,12 @@ async fn prepare<'r>(
     let mut plugin = None;
     if plugins {
         let key_header = rt.cfg.server.api_key_header.as_str();
+        let strip_auth = route.strips_authorization();
         let headers: Vec<(String, String)> = head
             .hdrs
             .iter()
             .filter(|h| !eq_hdr(slice(b, h.name), key_header))
+            .filter(|h| !(strip_auth && eq_ic(slice(b, h.name), "authorization")))
             .filter_map(|h| {
                 Some((
                     std::str::from_utf8(slice(b, h.name)).ok()?.to_string(),
@@ -2154,6 +2221,8 @@ async fn prepare<'r>(
     // out as HTTP/1.0 too, so the upstream never answers it chunked.
     let api_key_header = rt.cfg.server.api_key_header.as_str();
     let consumer_header = rt.cfg.server.consumer_header.as_str();
+    // A Basic route's password stays here unless the route passes it on.
+    let strip_auth = route.strips_authorization();
     let out = &mut c.out;
     out.clear();
     out.extend_from_slice(method);
@@ -2177,6 +2246,7 @@ async fn prepare<'r>(
             || (log.trace.is_some() && (eq_hdr(name, "traceparent") || eq_hdr(name, "tracestate")))
             || eq_hdr(name, crate::signing::HEADER)
             || eq_hdr(name, CONSUMER_AUTH_HEADER)
+            || (strip_auth && eq_ic(name, "authorization"))
             || (llm && eq_hdr(name, "accept-encoding"))
             || plugin.as_ref().is_some_and(|a| {
                 a.remove_headers.iter().any(|n| eq_hdr(name, n))
@@ -2316,7 +2386,7 @@ pub(crate) fn gateway_sets(name: &str, api_key_header: &str, consumer_header: &s
 }
 
 /// Says how the consumer named in the consumer header was identified:
-/// `api_key`, `jwt:<issuer>` or `mtls`. The same name can come from an API
+/// `api_key`, `jwt:<issuer>`, `mtls` or `basic`. The same name can come from an API
 /// key, a token's subject and a client certificate, so an upstream that
 /// authorizes by consumer should check this too.
 pub const CONSUMER_AUTH_HEADER: &str = "x-consumer-auth";

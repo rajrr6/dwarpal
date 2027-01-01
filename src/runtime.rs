@@ -40,6 +40,8 @@ pub struct Runtime {
     pub jwt: crate::jwt::Verifier,
     /// Clients known by certificate, for `auth = "mtls"` routes.
     pub client_certs: crate::auth::CertStore,
+    /// Users and passwords for `auth = "basic"` routes.
+    pub basic: crate::auth::BasicStore,
     /// Signing secrets, by upstream name.
     pub signers: HashMap<String, Arc<Vec<u8>>>,
     pub balancers: HashMap<String, Arc<Balancer>>,
@@ -236,6 +238,7 @@ impl Runtime {
             keys: KeyStore::new(&cfg.api_keys),
             jwt: crate::jwt::Verifier::new(&cfg.jwt_issuers)?,
             client_certs: crate::auth::CertStore::new(&cfg.client_certs),
+            basic: crate::auth::BasicStore::new(&cfg.basic_auth_users),
             signers,
             balancers,
             cfg,

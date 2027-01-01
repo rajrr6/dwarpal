@@ -262,7 +262,7 @@ JavaScript under a CSP that allows only its own files.
 |---|---|
 | `config` | TOML types and validation |
 | `router` | compile routes, match host/method/path, strip prefixes |
-| `auth` | SHA-256 key store with constant-time lookup |
+| `auth` | SHA-256 key store, client certificates, Basic users with PBKDF2 and a short cache, consumer groups |
 | `ratelimit` | token buckets in a concurrent map, bounded memory |
 | `otel` | W3C trace context, spans, and the OTLP/HTTP JSON exporter |
 | `fastcore` | the `core` engine: workers, HTTP/1.x parsing, pools |
@@ -534,6 +534,52 @@ takes the fingerprint from the TLS session (and from QUIC's peer identity
 for HTTP/3); the Pingora engine from its TLS digest, which is the same
 SHA-256. A CA alone admits no one: every client must also be listed.
 
+HTTP Basic (`auth = "basic"`, `auth::BasicStore`) is the one mode with a
+real password, so it is the one with a slow hash: PBKDF2-HMAC-SHA256 from
+`ring` (no new crate; bcrypt and argon2 are not in the tree), stored as a
+PHC string `$pbkdf2-sha256$i=<n>$<salt>$<hash>`, 10,000 to 10,000,000
+iterations, 600,000 from `dwarpal hash-password`. `ring::pbkdf2::verify`
+compares in constant time, and an unknown user is checked against a dummy
+hash with the most iterations any user has, so a wrong name costs what a
+wrong password does. The header parser (`auth::parse_basic`) takes the
+scheme in any case, base64 with or without padding, and splits at the first
+colon, so passwords may hold colons; non-UTF-8, no colon or an empty user is
+malformed. The decoded bytes are zeroed when dropped.
+
+A slow hash on every request would make each request cost a fraction of a
+CPU second, and wrong passwords a cheap way to burn the gateway's CPU. So:
+
+- A credential that checked out is remembered for 60 seconds in a
+  `DashMap` keyed by HMAC-SHA256 of `user:password` under a random key made
+  with the store, so memory holds nothing a password can be guessed from
+  offline. At most 10,000 entries; when full, expired ones are dropped, and
+  if none are, the new one is not kept. Wrong passwords are never kept.
+  A hit costs a base64 decode into one small buffer, one HMAC and one
+  sharded map read, and no syscall.
+- A miss runs the hash on tokio's blocking pool (`spawn_blocking`), so no
+  core-engine worker or Pingora thread stalls, under one process-wide
+  semaphore of half the cores (1 to 16). A request that waits 2 seconds for
+  a permit gets `503 busy` with `retry-after: 1`; a flood of guesses takes
+  at most those cores.
+- The route's `ip_rate_limit` is checked before any of this, and the 401s
+  count for attack detection's brute-force threshold (which can block the
+  address) and `dwarpal_auth_failed_total`, as for the other modes.
+
+The store is part of the `Runtime`, so any config change forgets the cache
+and a removed user or changed hash takes effect at once. On `basic` routes
+both engines drop the `Authorization` header from the upstream request,
+from plugins' view of the request and from gRPC JSON calls' metadata,
+unless `forward_credentials` is set; the user is the consumer
+(`x-consumer-auth: basic`, rate limits under `basic:<name>`).
+
+Consumer groups (`groups` on API keys, Basic users, client certificates
+and JWT issuers, plus a JWT's `groups_claim`, at most 64 from a claim) are
+checked once a consumer has signed in and passed its own `routes`, in
+`auth::check_groups`: `deny_groups` first, then `allow_groups`. A route
+with neither list returns at once, so it costs nothing; a JWT's claim is
+read only when its issuer has `groups_claim`. Both engines keep a borrowed slice of
+the consumer's groups rather than cloning them.
+
 Signed upstream requests (`src/signing.rs`) are an HMAC over the parts of
 the request the gateway decided or wrote: method, target as sent, host,
 request id and consumer. A client's own `x-dwarpal-signature` is dropped.
@@ -554,7 +600,8 @@ their `v2` has an empty digest line.
 
 ### Rate limiting
 
-A token bucket per `(route, consumer)`, or `(route, client IP)` for public
+A token bucket per `(route, consumer)` (`jwt:<issuer>:<sub>`, `cert:<name>`,
+`basic:<name>`, or the key's name), or `(route, client IP)` for public
 routes, with IPv6 counted by /64. A consumer's own limit replaces the
 route's. Two more can be set on a route: `ip_rate_limit`, per client address
 and checked before auth, and `total_rate_limit`, one bucket for the route on
