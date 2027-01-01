@@ -39,6 +39,16 @@ real Redis servers and gateways; CI runs it on every change.
   across all of them too: the store checks the count and claims the key in
   one Lua script. Rate limits are shared with `[rate_limit_store]`, which can point
   at the same Redis.
+- The response cache is shared by the gateways of a site: an answer one
+  gateway keeps is copied to the others through the store (signed with the
+  fleet secret, bodies up to 1 MiB), and a purge on one empties them all.
+  `[cache] fleet = false` keeps each gateway's cache to itself.
+- Reliability targets count the whole site's traffic: each gateway adds
+  its counts to the store every 30 seconds and reads back everyone's, and
+  only the first gateway to see a warning emails it.
+- None of this is on a request's path: a request never waits for the
+  store, and when it is down every gateway goes on alone (its own keys,
+  cache and counts) and catches up when it is back.
 
 ## Set up
 
@@ -90,7 +100,9 @@ real Redis servers and gateways; CI runs it on every change.
 Run Redis with `maxmemory-policy noeviction`, so a key is never dropped
 before its TTL (a dropped idempotency key could let a retried payment
 through twice); when it is full, writes fail and each gateway falls back to
-its own keys. Turn on Redis persistence (`appendonly yes`) so a restarted store keeps its
+its own keys. Leave room for cached answers the gateways copy to each
+other: about one gateway's `[cache] max_bytes` is plenty, since each answer
+is kept once and expires with it (or set `[cache] fleet = false`). Turn on Redis persistence (`appendonly yes`) so a restarted store keeps its
 config and its role. If a store loses its data anyway, the next gateway of
 a primary site fills it again from its own config, and a standby copies
 the primary's again.

@@ -281,6 +281,7 @@
     if (!d.email) n.push(make("p", "Email is off: warnings are only logged and listed here. Set up email on the Alerts tab's config ([alerts.email]) to get them in your inbox.", "muted"));
     if (!d.state_file && d.targets.length) n.push(make("p", "Counts are kept in memory, so a restart starts every budget over. Set state_file in the [slo] section of the config to keep them.", "muted"));
     if (d.store && d.store.error) n.push(make("p", d.store.error, "error"));
+    if (d.shared && d.targets.length) n.push(d.shared.error ? make("p", d.shared.error, "error") : make("p", "Counts are shared with the site's other gateways, so each budget covers the whole site.", "muted"));
     box.replaceChildren(...n);
   }
 
@@ -323,7 +324,7 @@
     if (!ui) return;
     const d = await api("GET", "slos");
     const picked = window.dwarpalProject ? window.dwarpalProject.routeNames() : null;
-    for (const [part, data, draw] of [["notes", [d.email, d.state_file, d.store, d.targets.length > 0], drawNotes], ["cards", d.targets, drawCards], ["history", d.history, drawHistory]]) {
+    for (const [part, data, draw] of [["notes", [d.email, d.state_file, d.store, d.shared, d.targets.length > 0], drawNotes], ["cards", d.targets, drawCards], ["history", d.history, drawHistory]]) {
       const key = JSON.stringify([state.project, picked && [...picked], data]);
       if (ui[part].dataset.key === key) continue;
       draw(ui[part], d);

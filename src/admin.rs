@@ -1282,6 +1282,9 @@ impl AdminApp {
                         "entries": entries,
                         "bytes": bytes,
                         "cached_routes": cached,
+                        // Copied to and from the site's other gateways.
+                        "shared": self.shared.cluster().is_some()
+                            && rt.cfg.cache.as_ref().is_none_or(|c| c.fleet),
                         "routes": self.shared.cache.view(),
                     }),
                 )

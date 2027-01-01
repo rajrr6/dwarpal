@@ -157,4 +157,6 @@ jobs:
       # The drill moves a backend's name in /etc/hosts.
       - run: sudo chmod o+w /etc/hosts
       - run: cargo build --locked
+      # Tests against a real Redis (they pass without running elsewhere).
+      - run: cargo test --locked --lib fleet_
       - run: tests/cluster/drill.sh

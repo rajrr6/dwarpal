@@ -696,6 +696,12 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
                 shared: Arc::clone(&shared),
             },
         ));
+        server.add_service(background_service(
+            "cache sharing",
+            dwarpal::cacheshare::CacheShare {
+                shared: Arc::clone(&shared),
+            },
+        ));
     }
     // Always runs, so [secrets] added later by a reload is refreshed too.
     server.add_service(background_service(
