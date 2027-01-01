@@ -112,10 +112,11 @@ What the numbers mean, and don't:
 - **Reloads can stall a little.** No request failed, but p99 during
   reloads was 77 ms in this run and 1.9 ms in an earlier one; worth a look
   with more runs.
-- Not covered yet: the Pingora engine, HTTP/2 and gRPC upstreams, TLS to
-  clients, and many distinct API keys.
+- Not covered yet: the Pingora engine and TLS to clients. Many keys and
+  routes, hostile clients, HTTP/2 and gRPC, and several gateways are in
+  [More tests](#more-tests-scale-hostile-clients-features-several-gateways).
 
-## Each module on its own, against Kong and NGINX
+## Each module on its own, against other gateways
 
 [modules.py](modules.py) starts each gateway with one module on at a
 time, on one route, with the same settings on each as far as it has the
@@ -124,7 +125,8 @@ connections. It prints a table and writes it to
 `results/<timestamp>-modules/`.
 
 ```sh
-bench/load/modules.py                    # Dwarpal, Kong 3.9.5 and NGINX 1.29.8
+bench/load/modules.py                    # Dwarpal, Kong, NGINX, Envoy, Traefik and APISIX
+bench/load/modules.py dwarpal kong nginx
 bench/load/modules.py dwarpal nginx
 MODULES="bare api_key gzip" RUNS=3 bench/load/modules.py
 ```
@@ -160,6 +162,42 @@ gzip (20% behind NGINX) and cache hits, which are slower than proxying to
 this fast local upstream on NGINX too. p99 latencies are in
 [modules.md](results/2027-01-01-cloud-4vcpu-modules/modules.md).
 
+### All six gateways
+
+The same table with Envoy 1.40.2, Traefik 3.8.3 and APISIX 3.21.0 added,
+main with the fixes in this branch, single runs of 8 s (so about ±10%).
+Each checks the key it is given (401 or 403 without it). n/a: no
+open-source module for it (Envoy has no API-key filter, so its API key is
+an RBAC rule on the header; APISIX's stock image doesn't load its brotli
+plugin).
+
+| Module | Dwarpal | NGINX 1.29.8 | APISIX 3.21.0 | Kong 3.9.5 | Envoy 1.40.2 | Traefik 3.8.3 |
+|---|---:|---:|---:|---:|---:|---:|
+| No modules | 99,837/s | 119,444/s | 42,891/s | 38,473/s | 32,947/s | 21,823/s |
+| API key | 92,123/s | 81,244/s | 33,825/s | 26,538/s | 28,705/s | n/a |
+| API key + per-key rate limit | 88,659/s | 106,252/s | 24,905/s | 9,835/s | n/a | n/a |
+| Per-IP rate limit | 98,434/s | 97,144/s | 29,384/s | 10,240/s | 32,718/s | 20,865/s |
+| Route-wide rate limit | 98,052/s | 107,163/s | 31,065/s | 11,379/s | 31,411/s | 21,884/s |
+| IP allow list | 97,074/s | 99,893/s | 40,405/s | 35,001/s | 31,745/s | 20,188/s |
+| CORS | 101,729/s | 81,947/s | 34,104/s | 33,929/s | 33,154/s | 21,068/s |
+| Request header changes | 100,663/s | 98,605/s | 37,820/s | 26,012/s | 27,849/s | 20,472/s |
+| Response header changes | 114,509/s | 105,188/s | 43,698/s | 32,129/s | 30,809/s | 21,149/s |
+| Path rewrite | 105,602/s | 93,314/s | 39,301/s | 40,561/s | 35,329/s | 22,258/s |
+| Access log | 107,164/s | 111,816/s | 40,792/s | 36,425/s | 30,834/s | 15,895/s |
+| OpenAPI request checks | 113,487/s | n/a | n/a | n/a | n/a | n/a |
+| Response cache (hits) | 75,564/s | 78,954/s | 63,297/s | 39,982/s | n/a | n/a |
+| 8 KiB JSON, not compressed | 76,744/s | 74,725/s | 39,838/s | 36,096/s | 29,836/s | 21,247/s |
+| 8 KiB JSON, gzip | 25,159/s | 27,644/s | 20,396/s | 20,611/s | 16,131/s | 15,817/s |
+| 8 KiB JSON, brotli | 14,044/s | n/a | n/a | n/a | 12,229/s | 6,667/s |
+| 8 KiB JSON, cached, gzip | 76,331/s | 27,457/s | 17,442/s | 16,244/s | n/a | n/a |
+| 8 KiB JSON, cached, brotli | 68,816/s | n/a | n/a | n/a | n/a | n/a |
+
+No gateway failed a request. The load generator alone reached 109,966/s.
+Dwarpal and NGINX are both at this machine's ceiling, so the gap between
+them here is noise; the others are 2.3 to 5 times behind on plain proxying
+and further on rate limits (Kong). Full rows with p99 are in
+[modules.md](results/2027-01-01-cloud-4vcpu-six-gateways/modules.md).
+
 ### Cached and compressed
 
 The cache used to compress a kept answer again on every hit; now it keeps
@@ -175,3 +213,92 @@ and Kong compress every hit. 8 KiB JSON, cached, `accept-encoding: gzip`
 Dwarpal now serves cached gzip answers 2.2 times as fast as NGINX, and
 near this machine's ceiling. Answers that aren't cached still cost about
 the same on both, since both spend most of it in zlib at level 6.
+
+## More tests: scale, hostile clients, features, several gateways
+
+[extra.py](extra.py) runs four more parts, each on its own:
+
+```sh
+bench/load/extra.py scale       # 5,000 keys, 2,000 routes, 15,000 idle connections
+bench/load/extra.py hostile     # slowloris, 10 MiB uploads, SSE and WebSockets
+bench/load/extra.py features    # Redis-shared limits, JWT, plugin, tracing, HTTP/2, gRPC, AI gateway
+bench/load/extra.py fleet       # two gateways and a standby: config, limits, cache, takeover
+```
+
+It needs what modules.py needs, plus `redis-server` (fleet), Python's
+`websockets` (hostile) and `wasmtime` (features, to build the example
+plugin). 2027-01-01, same 4 vCPU cloud container, single runs of 10 s.
+
+### Scale
+
+| | Before | After the fixes here |
+|---|---:|---:|
+| 1 API key, per-key limit | 91,457/s | 85,827/s |
+| 5,000 API keys, per-key limit | 8,364/s | 103,971/s |
+| 1 route | 107,192/s | 101,850/s |
+| 2,000 routes, traffic spread over all | (first run hit missing routes) | 90,037/s |
+
+- Each API key was compared in turn on every request, in constant time, so
+  5,000 keys cost 11 times the work. Keys are now looked up by their
+  SHA-256 in a hash map, which leaks nothing a guess could use.
+- Routes were tried one by one. They are now grouped by the first path
+  segment, so a request tries only the routes that could match it.
+- 11,351 idle keep-alive connections stayed open at 37 KiB each (34 MiB
+  before, 446 MiB with them), and 10,000 requests/s beside them kept p99
+  at 2.4 ms. This machine allows 20,000 open files per process, and each
+  client in the middle of a request also needs an upstream socket, so past
+  about 11,000 at once the gateway ran out of sockets and 3,649 of 15,000
+  got 502. 50,000 connections need a higher `ulimit -n` than this
+  container has.
+
+### Slow and hostile clients
+
+- **Slowloris**: 2,000 connections sending a request head one byte every
+  5 s were never closed, since each byte reset the 60 s idle timer. A
+  request head must now arrive whole within 20 s (NGINX's
+  `client_header_timeout` is the same idea); all 2,000 are now closed and
+  10,000 requests/s beside them kept p99 under 3 ms.
+- **Large uploads**: 10 MiB bodies, 32 at a time: 244 uploads/s
+  (2.4 GB/s), none failed, gateway memory peaked at 37 MiB (bodies are
+  streamed). A route with a 1 MiB limit answered every one with 413.
+- **Long-lived streams**: 2,000 server-sent event streams (20 events, one a
+  second) and 2,000 WebSockets (20 echoes each) at once: all complete, p99
+  echo 45 ms, gateway memory 34 to 196 MiB.
+
+### Features
+
+| Feature, on its own | Requests/s | Share of nothing on |
+|---|---:|---:|
+| Nothing on (HTTP/1.1 upstream) | 95,581/s | 100% |
+| API key, per-key limit, counts shared through Redis | 92,682/s | 97% |
+| JWT (HS256) | 91,367/s | 96% |
+| AI gateway: token counts, spend, prompt check | 80,362/s | 84% |
+| HTTP/2 upstream (h2c) | 76,001/s | 80% |
+| Tracing, every request sampled | 69,340/s | 73% |
+| gRPC, unary calls, HTTP/2 both ways | 39,451/s | 41% |
+| WebAssembly plugin (the example security-headers) | 35,367/s | 37% |
+
+- Past 16 plugin calls at once, a call failed with 500 straight away: 2% of
+  requests under this load. A call now waits for a free slot within its
+  time limit; none failed after the change.
+- Plugins cost the most: every call starts a fresh instance and runs on
+  the blocking thread pool. Reusing instances is a follow-up.
+- gRPC carries the cost of HTTP/2 on both sides and of framing each
+  answer's trailers.
+
+### Several gateways
+
+Site main: gateways main1 and main2 with one Redis; site dr: gateway dr1
+with its own Redis, the standby. All on the same 2 CPUs, one thread each.
+
+- **Config**: 10 route changes on main1, while each gateway served
+  8,000 requests/s: main2 served each new route within 1.0 s and dr1
+  within 0.1 s. No request failed.
+- **Shared rate limit**: one key limited to 1,000/s, offered 3,000/s on
+  each of main1 and main2: 1,012/s got through in all.
+- **Shared cache**: 2,000 pages fetched once through main1 were all hits
+  on main2 (104,104/s reading them there).
+- **Standby takeover**: while dr1 served 10,000 requests/s, site main (both
+  gateways and its Redis) was stopped and dr1 promoted with `dwarpal
+  cluster promote`. dr1 took a config change 0.4 s after the loss, and
+  none of its requests failed (p99 2.9 ms).

@@ -1,0 +1,140 @@
+ceiling (oha straight to the upstream): 109,966/s p99 12.25
+bare           dwarpal  99,837/s p99 10.36 bad 0
+bare           kong     38,473/s p99 3.57 bad 0
+bare           nginx    119,444/s p99 7.08 bad 0
+bare           envoy    32,947/s p99 3.91 bad 0
+bare           traefik  21,823/s p99 10.54 bad 0
+bare           apisix   42,891/s p99 3.20 bad 0
+api_key        dwarpal  without the key: 401
+api_key        dwarpal  92,123/s p99 12.25 bad 0
+api_key        kong     without the key: 401
+api_key        kong     26,538/s p99 7.28 bad 0
+api_key        nginx    without the key: 401
+api_key        nginx    81,244/s p99 11.33 bad 0
+api_key        envoy    without the key: 403
+api_key        envoy    28,705/s p99 4.23 bad 0
+api_key        traefik  n/a
+api_key        apisix   without the key: 401
+api_key        apisix   33,825/s p99 3.64 bad 0
+key_limit      dwarpal  without the key: 401
+key_limit      dwarpal  88,659/s p99 8.72 bad 0
+key_limit      kong     without the key: 401
+key_limit      kong     9,835/s p99 29.66 bad 0
+key_limit      nginx    without the key: 401
+key_limit      nginx    106,252/s p99 5.09 bad 0
+key_limit      envoy    n/a
+key_limit      traefik  n/a
+key_limit      apisix   without the key: 401
+key_limit      apisix   24,905/s p99 8.63 bad 0
+ip_limit       dwarpal  98,434/s p99 7.06 bad 0
+ip_limit       kong     10,240/s p99 27.27 bad 0
+ip_limit       nginx    97,144/s p99 12.29 bad 0
+ip_limit       envoy    32,718/s p99 3.23 bad 0
+ip_limit       traefik  20,865/s p99 10.87 bad 0
+ip_limit       apisix   29,384/s p99 5.24 bad 0
+route_limit    dwarpal  98,052/s p99 11.21 bad 0
+route_limit    kong     11,379/s p99 26.88 bad 0
+route_limit    nginx    107,163/s p99 11.19 bad 0
+route_limit    envoy    31,411/s p99 4.36 bad 0
+route_limit    traefik  21,884/s p99 10.59 bad 0
+route_limit    apisix   31,065/s p99 4.93 bad 0
+allow_ips      dwarpal  97,074/s p99 12.15 bad 0
+allow_ips      kong     35,001/s p99 5.16 bad 0
+allow_ips      nginx    99,893/s p99 12.30 bad 0
+allow_ips      envoy    31,745/s p99 3.68 bad 0
+allow_ips      traefik  20,188/s p99 11.47 bad 0
+allow_ips      apisix   40,405/s p99 3.50 bad 0
+cors           dwarpal  101,729/s p99 10.93 bad 0
+cors           kong     33,929/s p99 5.26 bad 0
+cors           nginx    81,947/s p99 10.08 bad 0
+cors           envoy    33,154/s p99 3.38 bad 0
+cors           traefik  21,068/s p99 10.82 bad 0
+cors           apisix   34,104/s p99 4.49 bad 0
+req_headers    dwarpal  100,663/s p99 9.21 bad 0
+req_headers    kong     26,012/s p99 6.82 bad 0
+req_headers    nginx    98,605/s p99 12.29 bad 0
+req_headers    envoy    27,849/s p99 5.03 bad 0
+req_headers    traefik  20,472/s p99 11.48 bad 0
+req_headers    apisix   37,820/s p99 3.21 bad 0
+resp_headers   dwarpal  114,509/s p99 7.94 bad 0
+resp_headers   kong     32,129/s p99 4.99 bad 0
+resp_headers   nginx    105,188/s p99 8.88 bad 0
+resp_headers   envoy    30,809/s p99 3.90 bad 0
+resp_headers   traefik  21,149/s p99 10.96 bad 0
+resp_headers   apisix   43,698/s p99 3.23 bad 0
+rewrite        dwarpal  105,602/s p99 9.07 bad 0
+rewrite        kong     40,561/s p99 3.68 bad 0
+rewrite        nginx    93,314/s p99 12.32 bad 0
+rewrite        envoy    35,329/s p99 2.93 bad 0
+rewrite        traefik  22,258/s p99 10.28 bad 0
+rewrite        apisix   39,301/s p99 3.94 bad 0
+access_log     dwarpal  107,164/s p99 4.46 bad 0
+access_log     kong     36,425/s p99 3.85 bad 0
+access_log     nginx    111,816/s p99 10.64 bad 0
+access_log     envoy    30,834/s p99 3.30 bad 0
+access_log     traefik  15,895/s p99 13.87 bad 0
+access_log     apisix   40,792/s p99 5.27 bad 0
+openapi        dwarpal  113,487/s p99 4.37 bad 0
+openapi        kong     n/a
+openapi        nginx    n/a
+openapi        envoy    n/a
+openapi        traefik  n/a
+openapi        apisix   n/a
+cache          dwarpal  75,564/s p99 12.37 bad 0
+cache          kong     39,982/s p99 7.37 bad 0
+cache          nginx    78,954/s p99 12.37 bad 0
+cache          envoy    n/a
+cache          traefik  n/a
+cache          apisix   63,297/s p99 3.14 bad 0
+big            dwarpal  76,744/s p99 6.75 bad 0
+big            kong     36,096/s p99 4.20 bad 0
+big            nginx    74,725/s p99 2.18 bad 0
+big            envoy    29,836/s p99 3.96 bad 0
+big            traefik  21,247/s p99 10.46 bad 0
+big            apisix   39,838/s p99 3.86 bad 0
+gzip           dwarpal  25,159/s p99 3.55 bad 0
+gzip           kong     20,611/s p99 6.14 bad 0
+gzip           nginx    27,644/s p99 5.38 bad 0
+gzip           envoy    16,131/s p99 7.21 bad 0
+gzip           traefik  15,817/s p99 12.71 bad 0
+gzip           apisix   20,396/s p99 5.88 bad 0
+br             dwarpal  14,044/s p99 6.66 bad 0
+br             kong     n/a
+br             nginx    n/a
+br             envoy    12,229/s p99 9.16 bad 0
+br             traefik  6,667/s p99 24.00 bad 0
+br             apisix   n/a
+cache_gzip     dwarpal  76,331/s p99 12.39 bad 0
+cache_gzip     kong     16,244/s p99 8.82 bad 0
+cache_gzip     nginx    27,457/s p99 3.19 bad 0
+cache_gzip     envoy    n/a
+cache_gzip     traefik  n/a
+cache_gzip     apisix   17,442/s p99 8.13 bad 0
+cache_br       dwarpal  68,816/s p99 12.46 bad 0
+cache_br       kong     n/a
+cache_br       nginx    n/a
+cache_br       envoy    n/a
+cache_br       traefik  n/a
+cache_br       apisix   n/a
+| Module | dwarpal | kong | nginx | envoy | traefik | apisix |
+|---|---:|---:|---:|---:|---:|---:|
+| No modules | 99,837/s, p99 10.4 ms | 38,473/s, p99 3.6 ms | 119,444/s, p99 7.1 ms | 32,947/s, p99 3.9 ms | 21,823/s, p99 10.5 ms | 42,891/s, p99 3.2 ms |
+| API key | 92,123/s, p99 12.3 ms | 26,538/s, p99 7.3 ms | 81,244/s, p99 11.3 ms | 28,705/s, p99 4.2 ms | n/a | 33,825/s, p99 3.6 ms |
+| API key + per-key rate limit | 88,659/s, p99 8.7 ms | 9,835/s, p99 29.7 ms | 106,252/s, p99 5.1 ms | n/a | n/a | 24,905/s, p99 8.6 ms |
+| Per-IP rate limit | 98,434/s, p99 7.1 ms | 10,240/s, p99 27.3 ms | 97,144/s, p99 12.3 ms | 32,718/s, p99 3.2 ms | 20,865/s, p99 10.9 ms | 29,384/s, p99 5.2 ms |
+| Route-wide rate limit | 98,052/s, p99 11.2 ms | 11,379/s, p99 26.9 ms | 107,163/s, p99 11.2 ms | 31,411/s, p99 4.4 ms | 21,884/s, p99 10.6 ms | 31,065/s, p99 4.9 ms |
+| IP allow list | 97,074/s, p99 12.1 ms | 35,001/s, p99 5.2 ms | 99,893/s, p99 12.3 ms | 31,745/s, p99 3.7 ms | 20,188/s, p99 11.5 ms | 40,405/s, p99 3.5 ms |
+| CORS | 101,729/s, p99 10.9 ms | 33,929/s, p99 5.3 ms | 81,947/s, p99 10.1 ms | 33,154/s, p99 3.4 ms | 21,068/s, p99 10.8 ms | 34,104/s, p99 4.5 ms |
+| Request header changes | 100,663/s, p99 9.2 ms | 26,012/s, p99 6.8 ms | 98,605/s, p99 12.3 ms | 27,849/s, p99 5.0 ms | 20,472/s, p99 11.5 ms | 37,820/s, p99 3.2 ms |
+| Response header changes | 114,509/s, p99 7.9 ms | 32,129/s, p99 5.0 ms | 105,188/s, p99 8.9 ms | 30,809/s, p99 3.9 ms | 21,149/s, p99 11.0 ms | 43,698/s, p99 3.2 ms |
+| Path rewrite | 105,602/s, p99 9.1 ms | 40,561/s, p99 3.7 ms | 93,314/s, p99 12.3 ms | 35,329/s, p99 2.9 ms | 22,258/s, p99 10.3 ms | 39,301/s, p99 3.9 ms |
+| Access log | 107,164/s, p99 4.5 ms | 36,425/s, p99 3.8 ms | 111,816/s, p99 10.6 ms | 30,834/s, p99 3.3 ms | 15,895/s, p99 13.9 ms | 40,792/s, p99 5.3 ms |
+| OpenAPI request checks | 113,487/s, p99 4.4 ms | n/a | n/a | n/a | n/a | n/a |
+| Response cache (hits) | 75,564/s, p99 12.4 ms | 39,982/s, p99 7.4 ms | 78,954/s, p99 12.4 ms | n/a | n/a | 63,297/s, p99 3.1 ms |
+| 8 KiB JSON, not compressed | 76,744/s, p99 6.7 ms | 36,096/s, p99 4.2 ms | 74,725/s, p99 2.2 ms | 29,836/s, p99 4.0 ms | 21,247/s, p99 10.5 ms | 39,838/s, p99 3.9 ms |
+| 8 KiB JSON, gzip | 25,159/s, p99 3.6 ms | 20,611/s, p99 6.1 ms | 27,644/s, p99 5.4 ms | 16,131/s, p99 7.2 ms | 15,817/s, p99 12.7 ms | 20,396/s, p99 5.9 ms |
+| 8 KiB JSON, brotli | 14,044/s, p99 6.7 ms | n/a | n/a | 12,229/s, p99 9.2 ms | 6,667/s, p99 24.0 ms | n/a |
+| 8 KiB JSON, cached, gzip | 76,331/s, p99 12.4 ms | 16,244/s, p99 8.8 ms | 27,457/s, p99 3.2 ms | n/a | n/a | 17,442/s, p99 8.1 ms |
+| 8 KiB JSON, cached, brotli | 68,816/s, p99 12.5 ms | n/a | n/a | n/a | n/a | n/a |
+
+Ceiling of this machine (oha straight to the upstream, no gateway): 109,966/s. Gateways close to it are limited by the load generator, not by themselves.
