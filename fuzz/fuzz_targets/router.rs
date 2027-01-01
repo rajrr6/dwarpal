@@ -40,6 +40,7 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         canary: None,
         mirror: None,
         idempotency: None,
+        openapi: None,
         kubernetes: None,
     }
 }

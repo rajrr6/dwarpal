@@ -286,6 +286,7 @@ mod tests {
             canary: None,
             mirror: None,
             idempotency: None,
+            openapi: None,
             kubernetes: None,
         }
     }

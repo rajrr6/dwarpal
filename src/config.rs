@@ -82,6 +82,10 @@ pub struct Config {
     /// [`crate::kube`] and [`crate::gateway_api`]. Belongs to this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<KubernetesConfig>,
+    /// OpenAPI specs routes check requests against. See
+    /// [`crate::openapi`].
+    #[serde(default, rename = "openapi", skip_serializing_if = "Vec::is_empty")]
+    pub openapi: Vec<crate::openapi::SpecConfig>,
 }
 
 /// `[kubernetes]`: where the Kubernetes API is and what to take from it.
@@ -1820,6 +1824,9 @@ pub struct RouteConfig {
     /// client's idempotency key, so a payment is never made twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency: Option<Idempotency>,
+    /// Checks requests against an OpenAPI spec (see `openapi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openapi: Option<crate::openapi::RouteOpenApi>,
     /// Set on routes made from Kubernetes objects; see
     /// [`KubernetesSource`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2778,6 +2785,7 @@ impl Config {
 
     /// Check everything that would otherwise fail at request time.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        crate::openapi::check_config(&self.openapi, &self.routes).map_err(ConfigError)?;
         if let Some(k) = &self.kubernetes {
             if !(1..=300).contains(&k.sync_secs) {
                 return err("kubernetes.sync_secs must be 1 to 300");

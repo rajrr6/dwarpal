@@ -1750,6 +1750,47 @@ async fn prepare<'r>(
         }
     }
 
+    // The route's OpenAPI spec, after sign-in and rate limits and before
+    // plugins: it describes the API as clients call it.
+    let mut openapi = None;
+    if let Some(v) = rt.openapi[route_idx].as_ref() {
+        let content_length = match framing {
+            Framing::None => Some(0),
+            Framing::Length(n) => Some(n),
+            _ => None,
+        };
+        let verdict = v.head(
+            &crate::openapi::Head {
+                method: method_str,
+                path,
+                query: target_str.split_once('?').map(|(_, q)| q),
+                headers: &find_header,
+                has_body: framing != Framing::None,
+            },
+            content_length,
+        );
+        match verdict {
+            crate::openapi::Verdict::Pass => {}
+            crate::openapi::Verdict::Body { check, max } => {
+                openapi = Some(Box::new(OpenApiBody {
+                    v,
+                    check,
+                    max,
+                    content_type: find_header("content-type").map(str::to_string),
+                }));
+            }
+            crate::openapi::Verdict::Refuse(x) => {
+                return Plan::Answer(Answer::Refused {
+                    status: x.status,
+                    error: x.error,
+                    message: x.message,
+                    extra: x.allow.map(|a| ("allow", a)).into_iter().collect(),
+                    reuse: can_reuse,
+                });
+            }
+        }
+    }
+
     // Plugins, after auth and rate limits: they may change the request
     // head or answer it themselves. They never see the gateway's API key.
     let plugins = rt.plugins.applies_to(&route.name);
@@ -2056,6 +2097,7 @@ async fn prepare<'r>(
         && upgrade_to.is_none()
         && (up_cfg.is_some_and(|u| u.sign_body)
             || idem_key.is_some()
+            || openapi.is_some()
             || (framing == Framing::Chunked && shape.is_some_and(|s| s.max_body().is_some())));
     if let Some(secret) = rt.signers.get(up_name)
         && !whole_body
@@ -2104,6 +2146,7 @@ async fn prepare<'r>(
         accept_encoding,
         idem_key,
         idem_client,
+        openapi,
     })
 }
 
@@ -2498,6 +2541,17 @@ struct Forward<'r> {
     /// The client's address past trusted proxies, which keys are kept
     /// under on a route without sign-in.
     idem_client: String,
+    /// A body to check against the route's OpenAPI spec once read.
+    openapi: Option<Box<OpenApiBody<'r>>>,
+}
+
+/// A request body the route's OpenAPI spec checks once it is read whole.
+struct OpenApiBody<'r> {
+    v: &'r crate::openapi::Validator,
+    check: crate::openapi::BodyCheck,
+    /// The most the spec check reads.
+    max: usize,
+    content_type: Option<String>,
 }
 
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
@@ -2821,8 +2875,15 @@ async fn body_gate<R: AsyncRead + Unpin>(
         .shape
         .and_then(|s| s.max_body())
         .map(|m| usize::try_from(m).unwrap_or(usize::MAX));
+    let signs = f.up.is_some_and(|u| u.sign_body);
+    // The OpenAPI check's own limit.
+    let max = match &f.openapi {
+        Some(o) if signs || idem.is_some() => max.min(o.max),
+        Some(o) => o.max,
+        None => max,
+    };
     let max = match route_max {
-        Some(r) if f.up.is_some_and(|u| u.sign_body) || idem.is_some() => max.min(r),
+        Some(r) if signs || idem.is_some() || f.openapi.is_some() => max.min(r),
         Some(r) => r,
         None => max,
     };
@@ -2862,6 +2923,23 @@ async fn body_gate<R: AsyncRead + Unpin>(
             });
         }
     };
+    if let Some(o) = &f.openapi
+        && let Some(x) = o.v.body(
+            method,
+            &log.path,
+            &o.check,
+            o.content_type.as_deref(),
+            &body,
+        )
+    {
+        return Err(Answer::Refused {
+            status: x.status,
+            error: x.error,
+            message: x.message,
+            extra: Vec::new(),
+            reuse: false,
+        });
+    }
     write_whole_head(
         c,
         method,

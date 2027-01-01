@@ -311,6 +311,41 @@ pub fn need(cfg: &Config, method: &str, segments: &[&str], body: &[u8]) -> Need 
         ("DELETE", ["routes", name]) => {
             Projects(Perm::Routes, vec![route_project(cfg, name).to_string()])
         }
+        // Reads a spec and answers what saving it would do.
+        ("POST", ["openapi", "preview"]) => Anywhere(Perm::Routes),
+        ("PUT", ["openapi", name]) | ("DELETE", ["openapi", name]) => {
+            // A spec changes what every route checking against it lets
+            // through; an import also makes and replaces routes, sending
+            // to its upstream.
+            let b = body_json(body);
+            let mut ps: Vec<String> = cfg
+                .routes
+                .iter()
+                .filter(|r| {
+                    r.openapi.as_ref().is_some_and(|o| o.spec == *name)
+                        || (b["import"].is_object() && crate::openapi::imported_by(&r.name, name))
+                })
+                .map(|r| r.project.clone())
+                .collect();
+            if let Some(i) = b["import"].as_object() {
+                ps.push(
+                    i.get("project")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                if let Some(u) = i.get("upstream").and_then(Value::as_str) {
+                    ps.extend(upstream_projects(cfg, u));
+                }
+            }
+            ps.sort();
+            ps.dedup();
+            if ps.is_empty() {
+                Anywhere(Perm::Routes)
+            } else {
+                Projects(Perm::Routes, ps)
+            }
+        }
         ("PUT", ["upstreams", name]) | ("DELETE", ["upstreams", name]) => {
             let ps = upstream_projects(cfg, name);
             if llm_provider(cfg, name) {

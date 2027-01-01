@@ -94,6 +94,9 @@ pub struct Ctx {
     mirrored: bool,
     /// The answer to keep for this request's idempotency key.
     idem: Option<crate::idempotency::Recorder>,
+    /// The body, already read whole for the route's OpenAPI check; what
+    /// reads it whole again starts from here.
+    read_body: Option<Vec<u8>>,
     /// A gRPC request: the gateway's own refusals go out as gRPC status.
     grpc: bool,
     /// The `grpc-status` of the answer, from its head or trailers.
@@ -325,7 +328,7 @@ impl Gateway {
         };
         ctx.sign_permit = Some(permit);
         session.enable_retry_buffering();
-        let mut body = Vec::new();
+        let mut body = ctx.read_body.take().unwrap_or_default();
         while let Some(chunk) = session.read_request_body().await? {
             body.extend_from_slice(&chunk);
             if body.len() > max {
@@ -337,6 +340,74 @@ impl Gateway {
         }
         ctx.body_digest = Some(crate::signing::content_digest(&body));
         ctx.signed_body_len = Some(body.len());
+        Ok(false)
+    }
+
+    /// Checks the request against the route's OpenAPI spec, reading a JSON
+    /// body whole when the spec describes it. `true`: it was answered.
+    async fn openapi_check(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        v: &crate::openapi::Validator,
+    ) -> Result<bool> {
+        use crate::openapi::Verdict;
+        let req = session.req_header();
+        let headers = |n: &str| req.headers.get(n).and_then(|v| v.to_str().ok());
+        let content_length = headers("content-length").and_then(|v| v.trim().parse::<u64>().ok());
+        let chunked = req.headers.contains_key("transfer-encoding");
+        let method = req.method.as_str().to_string();
+        let path = req.uri.path().to_string();
+        let llm = ctx
+            .rt
+            .llm
+            .as_ref()
+            .is_some_and(|l| l.applies(&v.route, method.as_bytes()));
+        let verdict = v.head(
+            &crate::openapi::Head {
+                method: &method,
+                path: &path,
+                query: req.uri.query(),
+                headers: &headers,
+                has_body: chunked || content_length.is_some_and(|n| n > 0),
+            },
+            if chunked {
+                None
+            } else {
+                Some(content_length.unwrap_or(0))
+            },
+        );
+        let content_type = headers("content-type").map(str::to_string);
+        let (check, max) = match verdict {
+            Verdict::Pass => return Ok(false),
+            // An LLM route's body is read and checked by its own rules.
+            Verdict::Body { .. } if llm || session.is_upgrade_req() => return Ok(false),
+            Verdict::Body { check, max } => (check, max.min(PINGORA_LLM_BODY)),
+            Verdict::Refuse(x) => {
+                let extra: Vec<(&'static str, String)> =
+                    x.allow.map(|a| ("allow", a)).into_iter().collect();
+                return self
+                    .respond_json(session, ctx, x.status, x.error, &x.message, &extra)
+                    .await;
+            }
+        };
+        session.enable_retry_buffering();
+        let mut body = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > max {
+                let message = format!("the request body is larger than {max} bytes");
+                return self
+                    .respond_json(session, ctx, 413, "body_too_large", &message, &[])
+                    .await;
+            }
+        }
+        if let Some(x) = v.body(&method, &path, &check, content_type.as_deref(), &body) {
+            return self
+                .respond_json(session, ctx, x.status, x.error, &x.message, &[])
+                .await;
+        }
+        ctx.read_body = Some(body);
         Ok(false)
     }
 
@@ -362,7 +433,7 @@ impl Gateway {
             })
             .min(PINGORA_LLM_BODY);
         session.enable_retry_buffering();
-        let mut body = Vec::new();
+        let mut body = ctx.read_body.take().unwrap_or_default();
         while let Some(chunk) = session.read_request_body().await? {
             body.extend_from_slice(&chunk);
             if body.len() > max {
@@ -478,7 +549,7 @@ impl Gateway {
         ctx.llm_permit = Some(permit);
         let max = llm.max_body_bytes().min(PINGORA_LLM_BODY);
         session.enable_retry_buffering();
-        let mut body = Vec::new();
+        let mut body = ctx.read_body.take().unwrap_or_default();
         while let Some(chunk) = session.read_request_body().await? {
             body.extend_from_slice(&chunk);
             if body.len() > max {
@@ -615,6 +686,7 @@ impl ProxyHttp for Gateway {
             canary: false,
             mirrored: false,
             idem: None,
+            read_body: None,
             grpc: false,
             grpc_status: None,
             logged_status: None,
@@ -1105,6 +1177,11 @@ impl ProxyHttp for Gateway {
                 },
             );
             ctx.plugin = Some(crate::shaping::merge_request(a, ctx.plugin.take()));
+        }
+        if let Some(v) = rt.openapi[index].as_ref()
+            && self.openapi_check(session, ctx, v).await?
+        {
+            return Ok(true);
         }
         if let Some(c) = &route.canary
             && crate::fastcore::upstream_available(&rt, &c.upstream)

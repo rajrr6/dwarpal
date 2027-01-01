@@ -33,6 +33,10 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   sign-in, headers set, removed or renamed both ways, regex path rewrites,
   redirects (including HTTP to HTTPS), a request body size limit and
   brotli or gzip compression of answers.
+- **OpenAPI import and request validation:** turn an OpenAPI 3.0 or 3.1
+  spec (JSON or YAML) into routes, and check each request's path, method,
+  parameters and JSON body against it before it reaches the upstream,
+  refusing what does not fit or only reporting it. See [OpenAPI](#openapi).
 - **Headers the gateway sets can't be forged.** A client's copy of the key,
   consumer, request id and forwarding headers is dropped, under the
   underscore spelling too (`x_consumer_name`), which many upstreams read as
@@ -331,6 +335,9 @@ Security notes:
 | `POST /api/alerts/test` | send a test email and wait for the SMTP server's answer |
 | `GET /api/slos` | reliability targets with their budget left, burn rates, warnings firing and budget chart, and recent warnings |
 | `PUT /api/slos/targets/{name}` / `DELETE` | create or replace / remove a reliability target, with the fields of `[[slo.target]]` |
+| `GET /api/openapi` / `GET /api/openapi/{name}` | every OpenAPI spec with the routes that check against it, what it let through, refused and reported, and its last 50 misfits / one spec with its operations |
+| `POST /api/openapi/preview` | what saving a spec would do: `{"name", "spec", "base_path"?, "import"?}`; changes nothing |
+| `PUT /api/openapi/{name}` / `DELETE` | save a spec in the config (`{"spec"?, "base_path"?, "max_body_bytes"?, "reject_unknown_query"?, "import"?: {"upstream", "layout"?, "project"?, "validate"?, "auth"?}}`), with `import` making its routes and replacing an earlier import's / remove one no route checks against |
 | `POST /api/reload` | re-read the config file |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
 | `GET /api/users` / `PUT /api/users/{email}` / `DELETE` | list / add or change (`{"name"?, "role"?, "projects"?}`) / remove dashboard users |
@@ -880,6 +887,60 @@ timeout_ms = 1000       # longest wait for one call; past it the call has failed
 - The ABI is described at the top of `src/plugins.rs`;
   [`examples/plugins/security-headers.wat`](examples/plugins/security-headers.wat)
   is a complete plugin.
+
+## OpenAPI
+
+Give the gateway your API's OpenAPI spec and it can make the routes for
+it and check every request against it, so a malformed request is refused
+at the edge with a clear reason instead of reaching your service.
+
+```toml
+[[openapi]]
+name = "petstore"
+file = "specs/petstore.yaml"   # JSON or YAML, OpenAPI 3.0 or 3.1
+# base_path = "/v1"            # default: the path of the spec's first servers URL
+# max_body_bytes = 1048576     # largest body checked against a schema
+# reject_unknown_query = true  # refuse query parameters the spec does not list
+
+[[route]]
+name = "petstore"
+path_prefix = "/v1/pets"
+upstream = "pets"
+openapi = { spec = "petstore", mode = "enforce" }   # or "report"
+```
+
+- **Import.** `dwarpal openapi import petstore.yaml --upstream pets`
+  prints the `[[openapi]]` entry and routes to paste into the config:
+  one route for the whole API (`--layout single`, the default) or one
+  per path (`--layout per-path`: exact for a fixed path, a prefix for a
+  templated one, each taking only that path's methods). In the
+  dashboard's **APIs** tab, choose the spec file, preview the routes and
+  save: the spec is kept inside the config, so every gateway of a fleet
+  has it, and importing it again replaces the routes the last import made.
+- **What is checked.** The path and method must be an operation of the
+  spec (404 `not_in_spec`, or 405 `method_not_in_spec` with `allow`), its
+  path, query, header and cookie parameters must fit their schemas, and a
+  JSON body must fit the request body schema (400 `invalid_request`, with
+  up to five problems such as `body.name: must be at least 1 characters`).
+  A body of another content type than the spec lists is 415. A fixed path
+  wins over a templated one (`/pets/mine` over `/pets/{id}`).
+- **Report mode** lets every request through and counts and keeps what
+  did not fit, so a spec can be tried on real traffic before it is
+  enforced. The APIs tab shows, per spec, what passed, was refused and was
+  reported, with the latest requests that did not fit.
+- The check runs after sign-in and rate limits, before plugins and
+  shaping rewrites: it describes the API as clients call it. A body is
+  read whole only when the operation has a JSON schema for it (at most
+  `max_body_bytes`, and 64 KiB on the Pingora engine); `skip_body = true`
+  on the route's `openapi` checks only the path, method and parameters.
+- Schemas support `type` (3.0 `nullable`, 3.1 type lists), `enum`,
+  `const`, number and length bounds, `pattern`, `format` (date-time,
+  date, time, uuid, email, ipv4, ipv6, int32, int64), array and object
+  keywords, `additionalProperties`, `patternProperties`, `allOf`,
+  `anyOf`, `oneOf`, `not` and `$ref`s inside the spec. A spec whose
+  `$ref`s point at other files must be bundled into one first (for
+  example with `redocly bundle`); Swagger 2.0 must be converted to
+  OpenAPI 3. Responses are not checked.
 
 ## gRPC
 

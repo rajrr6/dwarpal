@@ -4726,3 +4726,194 @@ min_bytes = 50
     };
     assert!(!head.contains("content-encoding"), "{head}");
 }
+
+#[test]
+fn openapi_checks_requests_core() {
+    openapi_checks_requests("core");
+}
+
+#[test]
+fn openapi_checks_requests_pingora() {
+    openapi_checks_requests("pingora");
+}
+
+/// A route checked against an OpenAPI spec: requests that fit go on, the
+/// rest are refused (or, in report mode, let through); then a spec imported
+/// through the admin API makes its own route.
+fn openapi_checks_requests(engine: &str) {
+    const SPEC: &str = r#"{"openapi":"3.0.3","info":{"title":"Pets","version":"1"},
+      "servers":[{"url":"http://pets.internal/v1"}],
+      "paths":{
+        "/pets":{
+          "get":{"parameters":[{"name":"limit","in":"query","schema":{"type":"integer","maximum":50}}]},
+          "post":{"requestBody":{"required":true,"content":{"application/json":{"schema":{
+            "type":"object","required":["name"],"additionalProperties":false,
+            "properties":{"name":{"type":"string","minLength":1},"age":{"type":"integer","minimum":0}}}}}}}},
+        "/pets/{id}":{"get":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}}]}}}}"#;
+    let (backend, seen) = start_body_backend(Duration::ZERO);
+    let inline = SPEC.replace('\n', " ").replace('\'', "");
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "pets"
+targets = ["127.0.0.1:{backend}"]
+health_check_interval_secs = 0
+
+[[openapi]]
+name = "pets"
+inline = '{inline}'
+max_body_bytes = 200
+
+[[route]]
+name = "pets"
+path_prefix = "/v1/pets"
+upstream = "pets"
+openapi = {{ spec = "pets" }}
+
+[[route]]
+name = "pets-report"
+path_prefix = "/v1/report"
+upstream = "pets"
+openapi = {{ spec = "pets", mode = "report" }}
+"#
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let json = [("content-type", "application/json")];
+
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/v1/pets",
+        &json,
+        r#"{"name":"Rex","age":3}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.body, r#"{"name":"Rex","age":3}"#,
+        "the upstream got the body whole"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+    for (method, path, headers, body, status, needle) in [
+        (
+            "POST",
+            "/v1/pets",
+            &json[..],
+            r#"{"name":"","color":"red"}"#,
+            400,
+            "'color' is not allowed",
+        ),
+        (
+            "POST",
+            "/v1/pets",
+            &json[..],
+            r#"{"age":-1}"#,
+            400,
+            "'name' is required",
+        ),
+        (
+            "POST",
+            "/v1/pets",
+            &json[..],
+            "{oops",
+            400,
+            "not valid JSON",
+        ),
+        (
+            "POST",
+            "/v1/pets",
+            &[("content-type", "text/plain")][..],
+            "hi",
+            415,
+            "application/json",
+        ),
+        ("POST", "/v1/pets", &json[..], "", 400, "body is required"),
+        ("GET", "/v1/pets?limit=500", &[][..], "", 400, "at most 50"),
+        (
+            "GET",
+            "/v1/pets/abc",
+            &[][..],
+            "",
+            400,
+            "path parameter 'id'",
+        ),
+        ("GET", "/v1/pets/1/toys", &[][..], "", 404, "not_in_spec"),
+        ("DELETE", "/v1/pets", &[][..], "", 405, "method_not_in_spec"),
+    ] {
+        let r = request_with_body(gw.port, method, path, headers, body).unwrap();
+        assert_eq!(r.status, status, "{method} {path} {body}: {}", r.body);
+        assert!(r.body.contains(needle), "{method} {path}: {}", r.body);
+        if status == 405 {
+            assert_eq!(r.header("allow"), Some("GET, POST"));
+        }
+    }
+    let big = format!(r#"{{"name":"{}"}}"#, "x".repeat(300));
+    let r = request_with_body(gw.port, "POST", "/v1/pets", &json, &big).unwrap();
+    assert_eq!(r.status, 413, "{}", r.body);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "nothing refused reached the upstream"
+    );
+    assert_eq!(
+        request(gw.port, "GET", "/v1/pets/7?limit=1", &[])
+            .unwrap()
+            .status,
+        200
+    );
+
+    // Report mode: the spec's paths sit under /v1, so nothing on this route
+    // fits, yet every request goes on and is counted.
+    let r = request_with_body(gw.port, "POST", "/v1/report", &json, "{}").unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    let list = request(gw.admin, "GET", "/api/openapi", &h).unwrap();
+    assert_eq!(list.status, 200, "{}", list.body);
+    let v: serde_json::Value = serde_json::from_str(&list.body).unwrap();
+    let st = &v["specs"][0]["stats"];
+    assert!(st["refused"].as_u64().unwrap() >= 10, "{st}");
+    assert!(st["reported"].as_u64().unwrap() >= 1, "{st}");
+    assert_eq!(v["specs"][0]["routes"].as_array().unwrap().len(), 2);
+
+    // Import the spec again under another name, one route per path, with
+    // its own base path.
+    let body = serde_json::json!({
+        "spec": SPEC,
+        "base_path": "/shop",
+        "import": { "upstream": "pets", "layout": "per_path", "validate": "enforce" },
+    })
+    .to_string();
+    let mut preview: serde_json::Value = serde_json::from_str(&body).unwrap();
+    preview["name"] = "shop".into();
+    let p = request_with_body(
+        gw.admin,
+        "POST",
+        "/api/openapi/preview",
+        &h,
+        &preview.to_string(),
+    )
+    .unwrap();
+    assert_eq!(p.status, 200, "{}", p.body);
+    let pv: serde_json::Value = serde_json::from_str(&p.body).unwrap();
+    assert_eq!(pv["routes"].as_array().unwrap().len(), 2, "{pv}");
+    let r = request_with_body(gw.admin, "PUT", "/api/openapi/shop", &h, &body).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = request_with_body(gw.port, "POST", "/shop/pets", &json, r#"{"name":"Tom"}"#).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        request(gw.port, "GET", "/shop/pets/x", &[]).unwrap().status,
+        400
+    );
+    let cfg = std::fs::read_to_string(&gw.config).unwrap();
+    assert!(cfg.contains("name = \"shop.pets\""), "{cfg}");
+    // A spec routes still check against cannot go.
+    assert_eq!(
+        request(gw.admin, "DELETE", "/api/openapi/shop", &h)
+            .unwrap()
+            .status,
+        400
+    );
+}

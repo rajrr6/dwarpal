@@ -55,6 +55,11 @@ pub struct Runtime {
     /// Each route's request shaping, by route index; `None` for a route
     /// without any.
     pub shapes: Vec<Option<crate::shaping::Shape>>,
+    /// Each route's OpenAPI check, by route index; `None` for a route
+    /// without one.
+    pub openapi: Vec<Option<crate::openapi::Validator>>,
+    /// Every `[[openapi]]` spec, compiled.
+    pub openapi_specs: Vec<Arc<crate::openapi::Spec>>,
     /// Clients that attack detection never reports.
     pub attack_ignore: Vec<crate::iplist::Block>,
     /// The global and project policies, with templates applied.
@@ -170,6 +175,10 @@ impl Runtime {
             .map(crate::shaping::Shape::build)
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
+        let crate::openapi::Built {
+            specs: openapi_specs,
+            routes: openapi,
+        } = crate::openapi::build(&cfg.openapi, &cfg.routes).map_err(std::io::Error::other)?;
         let route_limits = (0..cfg.routes.len())
             .map(|i| policy.for_route(i).rate_limit)
             .collect();
@@ -199,6 +208,8 @@ impl Runtime {
         let rt = Runtime {
             ip_rules,
             shapes,
+            openapi,
+            openapi_specs,
             attack_ignore,
             policy,
             route_limits,

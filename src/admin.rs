@@ -43,9 +43,13 @@ const SHAPING_JS: &str = include_str!("dashboard/shaping.js");
 const POLICIES_JS: &str = include_str!("dashboard/policies.js");
 const ACCESS_JS: &str = include_str!("dashboard/access.js");
 const GATEWAYS_JS: &str = include_str!("dashboard/gateways.js");
+const OPENAPI_JS: &str = include_str!("dashboard/openapi.js");
 
-/// Largest request body the admin API reads.
-const MAX_BODY: usize = 1024 * 1024;
+/// Largest request body the admin API reads (an OpenAPI spec can be
+/// large).
+const MAX_BODY: usize = 4 * 1024 * 1024;
+
+mod openapi_api;
 
 /// Failed admin logins allowed per client IP: a burst of 10, then one
 /// every 6 seconds.
@@ -554,6 +558,7 @@ fn static_file(method: &str, path: &str) -> Option<AdminResponse> {
         ("GET", "/shaping.js") => ("text/javascript; charset=utf-8", SHAPING_JS),
         ("GET", "/policies.js") => ("text/javascript; charset=utf-8", POLICIES_JS),
         ("GET", "/gateways.js") => ("text/javascript; charset=utf-8", GATEWAYS_JS),
+        ("GET", "/openapi.js") => ("text/javascript; charset=utf-8", OPENAPI_JS),
         ("GET", "/access.js") => ("text/javascript; charset=utf-8", ACCESS_JS),
         ("GET", "/app.css") => ("text/css; charset=utf-8", APP_CSS),
         _ => return None,
@@ -907,6 +912,12 @@ impl AdminApp {
                     Err(e) => apply_error(e),
                 }
             }
+
+            ("GET", ["openapi"]) => self.openapi_list(&rt),
+            ("GET", ["openapi", name]) => self.openapi_get(&rt, name),
+            ("POST", ["openapi", "preview"]) => self.openapi_preview(&rt, &req.body),
+            ("PUT", ["openapi", name]) => self.openapi_put(ip, &rt, name, &req.body).await,
+            ("DELETE", ["openapi", name]) => self.openapi_delete(ip, name).await,
 
             ("PUT", ["routes", name]) => {
                 let route: RouteConfig = match parse(&req.body) {

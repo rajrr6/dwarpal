@@ -167,3 +167,14 @@ rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route'
 # template = "standard"                 # block high-severity attacks, 100 req/s per client
 # [policy.attacks]
 # brute_force = 20                      # auth failures from one client per minute
+
+# OpenAPI: check requests against your API's spec (JSON or YAML, 3.0 or
+# 3.1). `dwarpal openapi import spec.yaml --upstream users` prints routes
+# for a spec; the dashboard's APIs tab imports one too.
+# [[openapi]]
+# name = "users-api"
+# file = "specs/users.yaml"
+# # base_path = "/v1"                   # default: the path of servers[0].url
+#
+# ...and on a route:
+# openapi = { spec = "users-api", mode = "report" }   # "enforce" refuses misfits
