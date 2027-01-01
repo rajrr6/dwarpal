@@ -1,0 +1,69 @@
+ceiling (oha straight to the upstream): 114,702/s p99 12.22  114,724/s p99 12.23
+bare           dwarpal  91,304/s p99 12.34 bad 0  99,982/s p99 10.74 bad 0
+bare           kong     40,404/s p99 3.39 bad 0  39,578/s p99 3.50 bad 0
+bare           nginx    100,365/s p99 10.82 bad 0  99,138/s p99 11.08 bad 0
+api_key        dwarpal  105,983/s p99 10.13 bad 0  104,021/s p99 12.16 bad 0
+api_key        kong     29,788/s p99 6.51 bad 0  29,729/s p99 5.97 bad 0
+api_key        nginx    102,610/s p99 9.30 bad 0  97,444/s p99 8.38 bad 0
+key_limit      dwarpal  96,563/s p99 7.83 bad 0  94,264/s p99 6.72 bad 0
+key_limit      kong     10,098/s p99 28.44 bad 0  10,820/s p99 28.45 bad 0
+key_limit      nginx    94,501/s p99 7.80 bad 0  91,117/s p99 8.52 bad 0
+ip_limit       dwarpal  98,191/s p99 12.21 bad 0  87,543/s p99 12.33 bad 0
+ip_limit       kong     11,936/s p99 24.04 bad 0  13,293/s p99 19.31 bad 0
+ip_limit       nginx    85,110/s p99 12.08 bad 0  90,959/s p99 10.01 bad 0
+route_limit    dwarpal  101,864/s p99 10.36 bad 0  97,916/s p99 9.72 bad 0
+route_limit    kong     10,834/s p99 26.31 bad 0  10,923/s p99 26.66 bad 0
+route_limit    nginx    97,016/s p99 9.60 bad 0  88,722/s p99 12.33 bad 0
+allow_ips      dwarpal  88,555/s p99 12.32 bad 0  99,124/s p99 12.24 bad 0
+allow_ips      kong     33,392/s p99 5.31 bad 0  33,481/s p99 6.14 bad 0
+allow_ips      nginx    98,426/s p99 12.27 bad 0  99,693/s p99 8.32 bad 0
+cors           dwarpal  87,915/s p99 12.22 bad 0  92,090/s p99 8.48 bad 0
+cors           kong     32,820/s p99 4.99 bad 0  34,624/s p99 5.20 bad 0
+cors           nginx    100,165/s p99 10.36 bad 0  100,037/s p99 8.49 bad 0
+req_headers    dwarpal  102,920/s p99 7.80 bad 0  99,659/s p99 10.01 bad 0
+req_headers    kong     26,416/s p99 7.61 bad 0  27,406/s p99 6.64 bad 0
+req_headers    nginx    100,427/s p99 12.27 bad 0  97,210/s p99 12.01 bad 0
+resp_headers   dwarpal  100,544/s p99 10.98 bad 0  101,509/s p99 12.24 bad 0
+resp_headers   kong     32,950/s p99 4.93 bad 0  33,084/s p99 5.10 bad 0
+resp_headers   nginx    99,601/s p99 9.75 bad 0  92,168/s p99 11.32 bad 0
+rewrite        dwarpal  105,040/s p99 7.44 bad 0  103,305/s p99 9.49 bad 0
+rewrite        kong     37,453/s p99 4.55 bad 0  37,036/s p99 3.67 bad 0
+rewrite        nginx    98,535/s p99 12.24 bad 0  97,507/s p99 12.25 bad 0
+access_log     dwarpal  94,878/s p99 6.74 bad 0  96,251/s p99 8.72 bad 0
+access_log     kong     37,523/s p99 3.86 bad 0  36,968/s p99 4.51 bad 0
+access_log     nginx    104,583/s p99 10.98 bad 0  101,770/s p99 9.84 bad 0
+openapi        dwarpal  107,039/s p99 5.06 bad 0  96,593/s p99 9.15 bad 0
+openapi        kong     n/a
+openapi        nginx    n/a
+cache          dwarpal  68,265/s p99 12.42 bad 0  75,784/s p99 12.34 bad 0
+cache          kong     39,339/s p99 6.05 bad 0  37,906/s p99 6.91 bad 0
+cache          nginx    74,958/s p99 12.40 bad 0  79,364/s p99 12.34 bad 0
+big            dwarpal  72,672/s p99 2.81 bad 0  71,555/s p99 2.65 bad 0
+big            kong     34,503/s p99 4.13 bad 0  34,012/s p99 4.33 bad 0
+big            nginx    75,734/s p99 3.49 bad 0  72,202/s p99 3.34 bad 0
+gzip           dwarpal  22,429/s p99 6.09 bad 0  17,946/s p99 12.38 bad 0
+gzip           kong     17,415/s p99 9.01 bad 0  18,188/s p99 8.03 bad 0
+gzip           nginx    28,065/s p99 3.77 bad 0  27,057/s p99 4.05 bad 0
+br             dwarpal  12,375/s p99 9.62 bad 0  11,817/s p99 9.16 bad 0
+br             kong     n/a
+br             nginx    n/a
+| Module | dwarpal | kong | nginx |
+|---|---:|---:|---:|
+| No modules | 99,982/s, p99 12.3 ms | 40,404/s, p99 3.5 ms | 100,365/s, p99 11.1 ms |
+| API key | 105,983/s, p99 12.2 ms | 29,788/s, p99 6.5 ms | 102,610/s, p99 9.3 ms |
+| API key + per-key rate limit | 96,563/s, p99 7.8 ms | 10,820/s, p99 28.5 ms | 94,501/s, p99 8.5 ms |
+| Per-IP rate limit | 98,191/s, p99 12.3 ms | 13,293/s, p99 24.0 ms | 90,959/s, p99 12.1 ms |
+| Route-wide rate limit | 101,864/s, p99 10.4 ms | 10,923/s, p99 26.7 ms | 97,016/s, p99 12.3 ms |
+| IP allow list | 99,124/s, p99 12.3 ms | 33,481/s, p99 6.1 ms | 99,693/s, p99 12.3 ms |
+| CORS | 92,090/s, p99 12.2 ms | 34,624/s, p99 5.2 ms | 100,165/s, p99 10.4 ms |
+| Request header changes | 102,920/s, p99 10.0 ms | 27,406/s, p99 7.6 ms | 100,427/s, p99 12.3 ms |
+| Response header changes | 101,509/s, p99 12.2 ms | 33,084/s, p99 5.1 ms | 99,601/s, p99 11.3 ms |
+| Path rewrite | 105,040/s, p99 9.5 ms | 37,453/s, p99 4.5 ms | 98,535/s, p99 12.3 ms |
+| Access log | 96,251/s, p99 8.7 ms | 37,523/s, p99 4.5 ms | 104,583/s, p99 11.0 ms |
+| OpenAPI request checks | 107,039/s, p99 9.2 ms | n/a | n/a |
+| Response cache (hits) | 75,784/s, p99 12.4 ms | 39,339/s, p99 6.9 ms | 79,364/s, p99 12.4 ms |
+| 8 KiB JSON, not compressed | 72,672/s, p99 2.8 ms | 34,503/s, p99 4.3 ms | 75,734/s, p99 3.5 ms |
+| 8 KiB JSON, gzip | 22,429/s, p99 12.4 ms | 18,188/s, p99 9.0 ms | 28,065/s, p99 4.0 ms |
+| 8 KiB JSON, brotli | 12,375/s, p99 9.6 ms | n/a | n/a |
+
+Ceiling of this machine (oha straight to the upstream, no gateway): 114,724/s. Gateways close to it are limited by the load generator, not by themselves.
