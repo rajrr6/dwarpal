@@ -180,8 +180,28 @@ if r:
     verdict("failover", share <= 0.1, f"{r['bad']} of {r['total']:,} failed ({share:.3f}%, limit 0.1%)")
     sections.append("\n".join(lines))
 
-# soak
-r = oha("soak")
+# soak: one file, or pieces soak-001.json, soak-002.json, ... run back to
+# back. The pieces' p99 is the worst piece's.
+def soak():
+    pieces = [oha(f.stem) for f in sorted(OUT.glob("soak-*.json"))]
+    pieces = [p for p in pieces if p]
+    if not pieces:
+        return oha("soak")
+    codes, errors = {}, {}
+    for p in pieces:
+        for k, v in p["codes"].items():
+            codes[k] = codes.get(k, 0) + v
+        for k, v in p["errors"].items():
+            errors[k] = errors.get(k, 0) + v
+    secs = sum(p["secs"] for p in pieces)
+    total = sum(p["total"] for p in pieces)
+    return {"rps": total / secs if secs else 0, "secs": secs, "p50": max(p["p50"] for p in pieces),
+            "p99": max(p["p99"] for p in pieces), "max": max(p["max"] for p in pieces), "codes": codes,
+            "total": total, "ok": codes.get(200, 0), "errors": errors,
+            "bad": sum(v for k, v in codes.items() if k != 200) + sum(errors.values())}
+
+
+r = soak()
 samples = proc("soak")
 if r and samples:
     # A leak keeps growing; a pool or the allocator settling steps up once

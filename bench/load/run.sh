@@ -20,7 +20,7 @@
 # reload and failover), RATES (the capacity steps, requests a second),
 # STEP (10s per capacity step), NO_BASELINE (set: skip the capacity steps
 # straight to the upstream), P99_MS (50, the latency a step must stay
-# under), SPIKE_CONNECTIONS (2048), SOAK (10m), SOAK_RATE (20000),
+# under), SPIKE_CONNECTIONS (2048), SOAK (10m), SOAK_PIECE (10m), SOAK_RATE (20000),
 # ACCESS_LOG (where the access log goes, default /dev/null), OUT.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -37,6 +37,7 @@ P99_MS=${P99_MS:-50}
 SPIKE_CONNECTIONS=${SPIKE_CONNECTIONS:-2048}
 SOAK=${SOAK:-10m}
 SOAK_RATE=${SOAK_RATE:-20000}
+SOAK_PIECE=${SOAK_PIECE:-10m}
 ACCESS_LOG=${ACCESS_LOG:-/dev/null}
 OUT=${OUT:-results/$(date -u +%Y%m%dT%H%M%SZ)}
 UPSTREAM_IMAGE=nginx:1.29.8-alpine
@@ -116,6 +117,15 @@ sample() {
 # oha, pinned to its CPU, JSON out. Latency is corrected for the requests
 # a fixed rate should have sent while the gateway was slow (-q with
 # --latency-correction), so a stall can't hide in the numbers.
+# 90s, 10m, 2h or a bare number of seconds, in seconds.
+secs() {
+    case $1 in
+    *h) echo $(( ${1%h} * 3600 )) ;;
+    *m) echo $(( ${1%m} * 60 )) ;;
+    *s) echo "${1%s}" ;;
+    *) echo "$1" ;;
+    esac
+}
 load() {
     local out=$1; shift
     taskset -c "$LOADGEN_CPUS" oha --no-tui --output-format json "$@" > "$out"
@@ -223,7 +233,16 @@ for t in $TESTS; do
     soak)
         kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true
         SAMPLE_EVERY=5 sample "$OUT/soak.proc.csv" & sampler=$!
-        load "$OUT/soak.json" -z "$SOAK" -c 256 -q "$SOAK_RATE" --latency-correction "${KEY[@]}" "${BROWSER[@]}" "$GW/api/"
+        # oha keeps every request's latency in memory (about 100 bytes
+        # each: 13 GiB after an hour at 20,000/s), so a long soak runs as
+        # back-to-back pieces of SOAK_PIECE, one file each; report.py adds
+        # them up.
+        left=$(secs "$SOAK"); piece=$(secs "$SOAK_PIECE"); n=0
+        while [ "$left" -gt 0 ]; do
+            n=$((n + 1)); this=$((left < piece ? left : piece))
+            load "$OUT/soak-$(printf %03d $n).json" -z "${this}s" -c 256 -q "$SOAK_RATE" --latency-correction "${KEY[@]}" "${BROWSER[@]}" "$GW/api/"
+            left=$((left - this))
+        done
         ;;
     *) echo "unknown test: $t" >&2; exit 1 ;;
     esac
