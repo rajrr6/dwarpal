@@ -4368,7 +4368,11 @@ async fn serve_h2<C: AsyncRead + AsyncWrite + Unpin + 'static>(
                     let mut log = ReqLog::new();
                     log.proto = "2";
                     let rt = shared.current();
-                    let result = handle_h2(
+                    // Boxed: the request's state machine is large, and
+                    // held in the task itself it was copied whole as the
+                    // task was spawned and as it finished (7% of the CPU
+                    // time of gRPC calls, perf).
+                    let result = Box::pin(handle_h2(
                         req,
                         respond,
                         &ip,
@@ -4378,7 +4382,7 @@ async fn serve_h2<C: AsyncRead + AsyncWrite + Unpin + 'static>(
                         &rt,
                         &shared,
                         &worker,
-                    )
+                    ))
                     .await;
                     if let Err(e) = &result {
                         if log.status == 0 {

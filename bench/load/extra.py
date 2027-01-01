@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import resource
+import shutil
 import socket
 import subprocess
 import sys
@@ -408,11 +409,14 @@ http {
     server {
         listen 127.0.0.1:9102;
         http2 on;
-        location /grpc. {
+        # The static module refuses POST with 405; error_page serves the
+        # file anyway, as a 200 with the trailers.
+        location = /grpc.Echo/Say {
             default_type application/grpc;
             add_trailer grpc-status 0;
             add_trailer grpc-message "";
             alias /srv/empty.grpc;
+            error_page 405 =200 $uri;
         }
         location / { return 200 'ok'; }
     }
@@ -519,7 +523,7 @@ def features(work):
         ("HTTP/2 upstream (h2c)", side_upstream("h2", 9102, "http2 = true")
          + '[[route]]\nname = "h2"\npath_prefix = "/h2"\nupstream = "h2"\n', "", "/h2/", [], []),
         ("gRPC, unary calls, HTTP/2 both ways", side_upstream("grpc", 9102, "http2 = true")
-         + '[[route]]\nname = "grpc"\npath_prefix = "/grpc."\nupstream = "grpc"\n',
+         + '[[route]]\nname = "grpc"\npath_prefix = "/grpc.Echo"\nupstream = "grpc"\n',
          "", "/grpc.Echo/Say", ["content-type: application/grpc", "te: trailers"],
          ["--http2", "-m", "POST", "-D", str(grpc_body)]),
         ("AI gateway: token counts, spend, prompt check", side_upstream("llm", 9103) + LLM_TOML,
@@ -551,10 +555,45 @@ def features(work):
                 say(f"| {name} | did not run: {str(e)[:300]} | | |")
             finally:
                 g.stop()
+        if shutil.which("h2load"):
+            grpc_vs_nginx(work, grpc_body)
     finally:
         stop_side()
     data["features"] = rows
     say()
+
+
+def grpc_vs_nginx(work, body):
+    """gRPC through the gateway next to NGINX alone, with h2load: oha's
+    HTTP/2 client tops out near 45k/s on one CPU, below what either can do."""
+    say()
+    say("gRPC with h2load (64 connections, 1 or 10 calls at once on each), "
+        "through the gateway and straight to the NGINX upstream:")
+    say()
+    say("| Calls at once per connection | NGINX alone | Through the gateway | Share |")
+    say("|---:|---:|---:|---:|")
+    toml = server(extra=side_upstream("grpc", 9102, "http2 = true")
+                  + '[[route]]\nname = "grpc"\npath_prefix = "/grpc.Echo"\nupstream = "grpc"\n')
+    toml = toml.replace('health_path = "/__health"', 'health_path = "/__health"\nh2c = true')
+    g = Gateway(work, toml)
+    try:
+        wait_up("/__health")
+
+        def h2load(port, m):
+            out = M.sh("taskset", "-c", "3", "h2load", "-c", "64", "-m", str(m), "-t", "1",
+                       "-D", DURATION.rstrip("s"), "-d", str(body), "-H", "content-type: application/grpc",
+                       "-H", "te: trailers", f"http://127.0.0.1:{port}/grpc.Echo/Say")
+            rps = float(out.split(" req/s")[0].rsplit(" ", 1)[1])
+            ok = int(out.split("status codes: ")[1].split(" 2xx")[0])
+            return rps, ok
+        rows = {}
+        for m in (1, 10):
+            (direct, _), (via, ok) = h2load(9102, m), h2load(PORT, m)
+            say(f"| {m} | {direct:,.0f}/s | {via:,.0f}/s ({ok:,} answered 200) | {via / direct:.0%} |")
+            rows[m] = {"nginx": direct, "gateway": via}
+        data["grpc_h2load"] = rows
+    finally:
+        g.stop()
 
 
 # --- 7. Several gateways ------------------------------------------------------
