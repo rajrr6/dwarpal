@@ -67,13 +67,14 @@ cleanup() {
 trap cleanup EXIT
 
 # --- upstreams: one NGINX per target, so failover can stop one ----------
-head -c 8192 /dev/zero | tr '\0' 'a' | fold -w 63 > "$WORK/big.txt"
+# About 8 KiB of JSON, like an API answer.
+python3 -c 'import json; print(json.dumps([{"id": i, "name": f"item number {i}", "tags": ["alpha", "beta"], "price": i * 37 % 1000 + 0.99, "in_stock": i % 3 > 0} for i in range(80)]))' > "$WORK/big.json"
 start_upstream() {
     local n=$1 port=$2
     sed "s/PORT/$port/" upstream.conf > "$WORK/up$n.conf"
     docker rm -f "dwarpal-load-up$n" >/dev/null 2>&1 || true
     docker run -d --name "dwarpal-load-up$n" --network host --cpuset-cpus "$UPSTREAM_CPUS" \
-        -v "$WORK/up$n.conf:/etc/nginx/nginx.conf:ro" -v "$WORK/big.txt:/srv/big.txt:ro" \
+        -v "$WORK/up$n.conf:/etc/nginx/nginx.conf:ro" -v "$WORK/big.json:/srv/big.json:ro" \
         "$UPSTREAM_IMAGE" >/dev/null
 }
 
@@ -151,7 +152,7 @@ for t in $TESTS; do
     case "$t" in
     # What the features cost: the same load on the bare route, the full
     # route (key, limits, CORS, headers, access log), the full route with
-    # an 8 KiB answer compressed with gzip and with brotli, and a cached
+    # an 8 KiB JSON answer compressed with gzip and with brotli, and a cached
     # route.
     features)
         warm "${KEY[@]}" "$GW/api/"

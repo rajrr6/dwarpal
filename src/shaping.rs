@@ -209,20 +209,38 @@ pub enum Encoder {
     Br(Box<brotli::CompressorWriter<Vec<u8>>>),
 }
 
+/// The brotli window, as a power of two: the answer's size when it is
+/// known, from 64 KiB up to 4 MiB, else 256 KiB. A window far larger than
+/// the answer buys nothing, and brotli sets the whole window up at the
+/// second piece of a stream: with a 4 MiB window that cost ten times the
+/// compressing itself on an 8 KiB answer (bench/load).
+fn brotli_window(len: Option<u64>) -> u32 {
+    match len {
+        Some(n) => (64 - n.saturating_sub(1).leading_zeros()).clamp(16, 22),
+        None => 18,
+    }
+}
+
 impl Encoder {
+    /// An encoder for an answer of unknown size.
     pub fn new(e: Encoding) -> Encoder {
+        Encoder::sized(e, None)
+    }
+
+    /// An encoder for an answer of `len` bytes, when the upstream said.
+    pub fn sized(e: Encoding, len: Option<u64>) -> Encoder {
         match e {
             Encoding::Gzip => Encoder::Gzip(flate2::write::GzEncoder::new(
                 Vec::new(),
                 flate2::Compression::new(6),
             )),
-            // Quality 4 and a 4 MiB window: fast enough for a proxy, and
-            // still well ahead of gzip on text.
+            // Quality 4: fast enough for a proxy, and still well ahead of
+            // gzip on text.
             Encoding::Br => Encoder::Br(Box::new(brotli::CompressorWriter::new(
                 Vec::new(),
                 16 * 1024,
                 4,
-                22,
+                brotli_window(len),
             ))),
         }
     }
@@ -1241,5 +1259,16 @@ mod tests {
             ]
         );
         assert_eq!(m.remove_headers, vec!["cookie".to_string()]);
+    }
+
+    #[test]
+    fn brotli_window_fits_the_answer() {
+        assert_eq!(brotli_window(Some(0)), 16);
+        assert_eq!(brotli_window(Some(8 * 1024)), 16);
+        assert_eq!(brotli_window(Some(64 * 1024)), 16);
+        assert_eq!(brotli_window(Some(64 * 1024 + 1)), 17);
+        assert_eq!(brotli_window(Some(1 << 20)), 20);
+        assert_eq!(brotli_window(Some(1 << 30)), 22);
+        assert_eq!(brotli_window(None), 18);
     }
 }

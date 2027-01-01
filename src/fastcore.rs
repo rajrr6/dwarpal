@@ -561,6 +561,16 @@ enum Framing {
     UntilClose,
 }
 
+impl Framing {
+    /// The body's size, when the head said it.
+    fn length(self) -> Option<u64> {
+        match self {
+            Framing::Length(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
 /// One parsed request head, as ranges into the client buffer.
 struct ReqHead {
     len: usize,
@@ -2480,7 +2490,7 @@ async fn compressed_h1<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     read_in: Duration,
     mut tap: Tap<'_>,
 ) -> io::Result<()> {
-    let mut e = crate::shaping::Encoder::new(enc);
+    let mut e = crate::shaping::Encoder::sized(enc, framing.length());
     let mut pieces = Pieces::new(framing);
     let mut out = Vec::new();
     while let Some(p) = pieces.next(src, buf, read_in).await? {
@@ -2517,7 +2527,7 @@ async fn compressed_mux<R: Responder>(
     mut tap: Tap<'_>,
     read_in: Duration,
 ) -> io::Result<()> {
-    let mut e = crate::shaping::Encoder::new(enc);
+    let mut e = crate::shaping::Encoder::sized(enc, framing.length());
     let mut pieces = Pieces::new(framing);
     while let Some(p) = pieces.next(upstream, ubuf, read_in).await? {
         if let Some(t) = tap.as_mut() {

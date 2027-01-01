@@ -95,11 +95,16 @@ What the numbers mean, and don't:
   2.7 s. At 80,000/s it kept p99 at 6 ms without a gateway against 395 ms
   through one, so about 60,000 to 80,000/s on 2 CPUs, at a fixed rate on
   512 connections, is Dwarpal's; dedicated hardware would pin it down.
-- **Brotli is slow on small answers.** An 8 KiB answer compressed with
-  brotli served 8,872/s, with gzip 44,278/s: five times slower. The
-  likely cause (not yet measured) is the fixed 4 MiB window (`lgwin` 22)
-  in `shaping::Encoder::new`, which is far larger than the answer. Browsers
-  ask for brotli first, so this is the common case.
+- **Brotli was slow on small answers** (fixed since). An 8 KiB answer
+  compressed with brotli served 8,872/s, with gzip 44,278/s. Brotli used a
+  4 MiB window whatever the answer's size, and sets the whole window up at
+  a stream's second piece: on a small answer that cost ten times the
+  compressing itself. The window now fits the answer (64 KiB up to 4 MiB,
+  256 KiB when the size isn't known). Since then the compressed answer in
+  these tests is 8 KiB of JSON rather than repeated letters; on it, three
+  runs each, brotli went from about 5,900/s (p99 20 ms) to 14,100/s
+  (p99 6.6 ms), against about 25,000/s for gzip, whose answers are about
+  twice as large.
 - **A cache hit is slower than proxying** to this very fast local
   upstream: 74,746/s and p99 12 ms against 131,796/s bare. Against a real
   backend a hit still wins, but the hit path has room to improve; one hot
