@@ -124,3 +124,30 @@ One gap is real wherever more than one way to sign in is used (item 1), and one 
    - At most four plugin calls per CPU (16 or more) run at once, those past their time limit included, so slow plugins can't fill the blocking pool; a call past that fails as a timed-out one does.
    - Response-only plugin routes no longer log a timeout on every request (fixed earlier).
 3. Re-run this review after each feature that adds a new way to sign in or a new listener.
+
+## 2027-01-01: features added since `be8da04` (main @ `826fa80`)
+
+An internal review, by reading code and reproducing findings against a running gateway. It doesn't replace an outside review. It covered shared config and standby sites, the AI and MCP gateway, the Kubernetes controller and service discovery, gRPC (HTTP/2 upstreams, gRPC-Web, JSON transcoding), reliability targets, the hash-chained change history, the response cache and its fleet sharing, OpenAPI import and validation, and secrets from Vault and the cloud KMSs. Slow-client connections are fixed separately (PR 84).
+
+### Fixed
+
+1. **High: a project Editor could read any of the gateway's secrets.** `PUT /api/upstreams/<new>` needed only Routes on some project, and an upstream's `discovery` may be a Consul lookup with `address` and `token_env`. The gateway then sent the variable named by `token_env` (any environment variable or `[secrets.env]` entry: the admin token, an LLM provider key, the fleet secret) as `X-Consul-Token` to the address the Editor chose. Reproduced: the Editor's server received the gateway's `PATH`. `sign_secret_file` (which may be `secret:NAME` or any file) let an Editor sign requests with another project's signing key in the same way. Now setting or changing either, on a new upstream or an existing one, needs Gateway on every project; editing the rest of an upstream that already has them stays project work.
+2. **High (Pingora engine): an idempotency key skipped the MCP tool rules.** On a route with both `idempotency` and `[[mcp.route]]`, Pingora answered the key before the MCP check read the body, so a denied `tools/call` with an `Idempotency-Key` header reached the MCP server. Reproduced; the core engine was not affected. A config that puts idempotency keys on an MCP route, or `grpc_json` on an LLM or MCP route (which skips the rules the same way), is now refused. Such a config stops loading after this upgrade, by design.
+3. **Medium: a change history rewritten without its key checked out.** With `audit_key_env` set, an entry with no `key` was still checked as plain SHA-256, so someone who could write the file could drop the keys, change entries and recompute the chain; `dwarpal audit verify` said `intact` (the running gateway's head check caught it only until a restart). Now, checked with a key, an unsigned entry after signed ones is `broken`, and a file with no entry signed by the key is `unverified`.
+4. **Low: the OpenAPI views showed project users other projects' routes.** `GET /api/openapi` listed every route checking against a spec to a user scoped to one project, and the general trim dropped specs that had routes instead. Each spec now lists only the routes the user may see.
+
+### Open, not fixed here
+
+- Response cache: the key doesn't include the canary choice, so a canary answer can be served to non-canary callers (consistency, not access). Unkeyed headers the upstream reflects (such as `X-Forwarded-Host`) can poison a shared entry, as in any cache: list them in `key_headers`.
+- LLM prompt cache: its per-caller scope is the consumer name without how it signed in (the response cache includes both). Only matters where an API key name and a JWT subject can be equal on one route.
+- OpenAPI: `oneOf` and `anyOf` are checked branch by branch, up to 64 levels deep, so a spec with nested `oneOf` over recursive objects could make one body costly to check. Bounded by the body limit; an overall step budget would close it.
+- Reliability counts shared through Redis are not signed (known): a store writer can raise false burn-rate warnings.
+
+### Checked and found sound
+
+- Shared config and cache copies are HMAC-signed with the fleet secret and checked with `ring::hmac::verify` (constant time); an unsigned or older config is never applied, and purges are signed too.
+- The Kubernetes controller honours `allowedRoutes` and needs a ReferenceGrant to reach a Service in another namespace.
+- The response cache lets requests with unchecked cookies or `Authorization` by, keeps answers per consumer unless `shared`, and never keeps `Set-Cookie`, `private`, `no-store`, `no-cache` or `Vary: *` answers.
+- MCP checks fail closed on bodies that aren't JSON-RPC (including compressed ones).
+- gRPC-Web text decoding streams; transcoding is bounded by `max_body_bytes`, serde_json's and prost's nesting limits.
+- The secrets status API shows sources, versions and errors, never values; error text names fields, not their contents.

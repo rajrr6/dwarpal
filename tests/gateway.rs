@@ -5401,6 +5401,64 @@ fn response_cache(engine: &str) {
     assert!(plain.body.starts_with("n-"), "{engine}: {}", plain.body);
 }
 
+/// A project Editor may not add an upstream whose Consul lookup sends one
+/// of the gateway's variables, as its token, to an address they choose.
+#[test]
+fn editors_cannot_send_gateway_secrets_to_consul() {
+    let editor_hash = dwarpal::auth::hash_key_hex("editor-token-0123456789");
+    let extra = format!(
+        r#"
+[[project]]
+name = "web"
+
+[[admin.user]]
+email = "ed@example.com"
+projects = {{ web = "editor" }}
+token_sha256 = "{editor_hash}"
+"#
+    );
+    let gw = start_gateway_with("core", start_echo_backend(), free_port(), &extra);
+    let ed = [("authorization", "Bearer editor-token-0123456789")];
+    let consul = |token_env: &str| {
+        format!(
+            r#"{{"name":"found","targets":["127.0.0.1:9"],"discovery":{{"kind":"consul","service":"x","address":"http://127.0.0.1:9","token_env":"{token_env}"}}}}"#
+        )
+    };
+    let r = request_with_body(
+        gw.admin,
+        "PUT",
+        "/api/upstreams/found",
+        &ed,
+        &consul("PATH"),
+    )
+    .unwrap();
+    assert_eq!(r.status, 403, "{}", r.body);
+    let r = request_with_body(
+        gw.admin,
+        "PUT",
+        "/api/upstreams/found",
+        &ed,
+        r#"{"name":"found","targets":["127.0.0.1:9"],"sign_secret_file":"/etc/hostname"}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 403, "{}", r.body);
+    // Without a token, it is ordinary upstream work.
+    let r = request_with_body(gw.admin, "PUT", "/api/upstreams/found", &ed, &consul("")).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    // An Owner may.
+    let owner = [("authorization", format!("Bearer {ADMIN_TOKEN}"))];
+    let owner: Vec<(&str, &str)> = owner.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r = request_with_body(
+        gw.admin,
+        "PUT",
+        "/api/upstreams/found",
+        &owner,
+        &consul("PATH"),
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
 /// A client that trickles a request head in a byte at a time is cut off
 /// once 20 s have passed since the head began (slowloris; bench/load/extra.py
 /// found such connections were kept for ever).
