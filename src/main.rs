@@ -453,6 +453,16 @@ fn secrets_command(args: &[String]) -> ExitCode {
 }
 
 fn run(cfg: Config, path: PathBuf) -> ExitCode {
+    // Before any TLS setup: Pingora's listener and connector take the
+    // process default, and would otherwise offer P-384 to clients, which
+    // rustls then picks (see `certs::server_crypto_provider`). The core
+    // engine passes its providers explicitly.
+    dwarpal::certs::install_crypto_provider(match &cfg.server.tls {
+        Some(t) if cfg.server.engine == Engine::Pingora => {
+            dwarpal::certs::server_crypto_provider(&t.key_exchange)
+        }
+        _ => dwarpal::certs::crypto_provider(),
+    });
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
         // Pingora's own health-check warnings print its whole connection
         // setup; Dwarpal logs each change as one `upstream_health` line.
@@ -640,9 +650,14 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
                             Arc::clone(&certs),
                             t.http2,
                             verifier.clone(),
+                            &t.key_exchange,
                         )?;
                         let quic = if t.http3 {
-                            Some(fastcore::quic_server_config(certs, verifier)?)
+                            Some(fastcore::quic_server_config(
+                                certs,
+                                verifier,
+                                &t.key_exchange,
+                            )?)
                         } else {
                             None
                         };

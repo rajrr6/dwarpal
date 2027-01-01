@@ -1209,6 +1209,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `propagation_secs` | seconds to wait after adding the records before the certificate authority looks (default `30`) |
 | | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
+| | `key_exchange` | TLS key exchanges offered to clients, from `"x25519"`, `"p256"` and `"p384"` (default `["x25519", "p256"]`, which every current browser and HTTP library speaks). With `"p384"` listed, the TLS library picks it for any client that lists it too, at about five times the CPU per new connection: add it only for clients that need it |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
 | | `audit_file` | append the change history to this file (owner-only), read back at start |

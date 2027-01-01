@@ -1252,6 +1252,16 @@ pub struct ServerTls {
     /// `false`). Core engine only.
     #[serde(default)]
     pub http3: bool,
+    /// Key exchanges offered to clients, from `x25519`, `p256` and `p384`.
+    /// Default `["x25519", "p256"]`, which every current browser and HTTP
+    /// library speaks. Adding `p384` makes the TLS library choose it
+    /// whenever a client lists it, which costs about five times the CPU of
+    /// X25519 per new connection: add it only for clients that need it.
+    #[serde(
+        default = "default_key_exchange",
+        skip_serializing_if = "is_default_key_exchange"
+    )]
+    pub key_exchange: Vec<KeyExchange>,
     /// Get the certificate over ACME instead of from files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acme: Option<AcmeConfig>,
@@ -1259,6 +1269,23 @@ pub struct ServerTls {
     /// `auth = "mtls"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_auth: Option<ClientAuthConfig>,
+}
+
+/// A TLS key exchange group, for `[server.tls] key_exchange`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyExchange {
+    X25519,
+    P256,
+    P384,
+}
+
+fn default_key_exchange() -> Vec<KeyExchange> {
+    vec![KeyExchange::X25519, KeyExchange::P256]
+}
+
+fn is_default_key_exchange(k: &[KeyExchange]) -> bool {
+    k == default_key_exchange().as_slice()
 }
 
 /// Client certificates on the HTTPS listener.
@@ -2991,6 +3018,9 @@ impl Config {
             if t.http3 && self.server.engine == Engine::Pingora {
                 return err("server.tls.http3 needs the core engine");
             }
+            if t.key_exchange.is_empty() {
+                return err("server.tls.key_exchange needs at least one of x25519, p256, p384");
+            }
         }
         if self.server.grace_period_secs > MAX_SHUTDOWN_SECS
             || self.server.shutdown_timeout_secs > MAX_SHUTDOWN_SECS
@@ -4450,6 +4480,35 @@ upstream = "u"
         assert_eq!(tls.listen, "127.0.0.1:8443");
         assert!(tls.http2, "HTTP/2 is on unless turned off");
         assert!(!tls.http3, "HTTP/3 is off unless turned on");
+        assert_eq!(tls.key_exchange, [KeyExchange::X25519, KeyExchange::P256]);
+        let p384 = ok.replace(
+            "key_file = \"k.pem\"",
+            "key_file = \"k.pem\"\nkey_exchange = [\"p384\"]",
+        );
+        assert_eq!(
+            Config::from_toml(&p384)
+                .unwrap()
+                .server
+                .tls
+                .unwrap()
+                .key_exchange,
+            [KeyExchange::P384]
+        );
+        let none = ok.replace(
+            "key_file = \"k.pem\"",
+            "key_file = \"k.pem\"\nkey_exchange = []",
+        );
+        assert!(
+            Config::from_toml(&none)
+                .unwrap_err()
+                .0
+                .contains("key_exchange")
+        );
+        let bad = ok.replace(
+            "key_file = \"k.pem\"",
+            "key_file = \"k.pem\"\nkey_exchange = [\"p521\"]",
+        );
+        assert!(Config::from_toml(&bad).is_err());
         let h3 = |engine: &str| {
             with("listen = \"127.0.0.1:8443\"\ncert_file = \"c\"\nkey_file = \"k\"\nhttp3 = true")
                 .replace(
