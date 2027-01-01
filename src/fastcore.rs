@@ -54,6 +54,12 @@ const POOL_PER_TARGET: usize = 256;
 /// their head.
 const COALESCE: u64 = 64 * 1024;
 const CLIENT_IDLE: Duration = Duration::from_secs(60);
+/// Once a request head has begun, all of it must arrive within this,
+/// however slowly it trickles in. Without it a client sending one byte
+/// every few seconds (slowloris) kept a connection for ever: 2,000 such
+/// connections all stayed open in bench/load/extra.py. NGINX's
+/// client_header_timeout is the same idea (60 s there).
+const HEAD_DEADLINE: Duration = Duration::from_secs(20);
 /// Connect and read timeouts for an upstream the config doesn't name, as
 /// its defaults are.
 const UPSTREAM_CONNECT: Duration = Duration::from_secs(5);
@@ -1279,6 +1285,7 @@ async fn serve<C: AsyncRead + AsyncWrite + Unpin>(
     let mut log = ReqLog::new();
     loop {
         // Read until a whole request head is in the buffer.
+        let mut head_started = (!c.buf.is_empty()).then(std::time::Instant::now);
         let head = loop {
             if !c.buf.is_empty() {
                 match parse_request(&c.buf, &mut c.hdrs) {
@@ -1314,9 +1321,18 @@ async fn serve<C: AsyncRead + AsyncWrite + Unpin>(
             if c.buf.capacity() - c.buf.len() < 2048 {
                 c.buf.reserve(8 * 1024);
             }
-            match timeout(CLIENT_IDLE, client.read_buf(&mut c.buf)).await {
+            let wait = match head_started {
+                None => CLIENT_IDLE,
+                Some(t) => match HEAD_DEADLINE.checked_sub(t.elapsed()) {
+                    Some(left) if !left.is_zero() => left,
+                    _ => return Ok(()),
+                },
+            };
+            match timeout(wait, client.read_buf(&mut c.buf)).await {
                 Ok(Ok(0)) | Err(_) => return Ok(()),
-                Ok(Ok(_)) => {}
+                Ok(Ok(_)) => {
+                    head_started.get_or_insert_with(std::time::Instant::now);
+                }
                 Ok(Err(e)) => return Err(e),
             }
         };

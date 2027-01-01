@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 The Dwarpal Authors
 # SPDX-License-Identifier: Apache-2.0
-"""What each module costs, on Dwarpal, Kong and NGINX.
+"""What each module costs, on Dwarpal, Kong, NGINX, Envoy, Traefik and APISIX.
 
 For each module (API key, rate limits, CORS, header changes, rewrite,
 access log, OpenAPI checks, response cache, compression), each gateway is
@@ -9,7 +9,7 @@ started with only that module on, on one route, and loaded with oha. The
 same settings are used on each gateway as far as it has the module; a
 module a gateway lacks in its open-source build is marked n/a.
 
-    bench/load/modules.py                      # all three, every module
+    bench/load/modules.py                      # all six, every module
     bench/load/modules.py dwarpal kong         # some gateways
     MODULES="bare api_key gzip" bench/load/modules.py
 
@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -250,7 +251,183 @@ http {{
     return lambda: sh("docker", "rm", "-f", "modules-gw")
 
 
-GATEWAYS = {"dwarpal": dwarpal, "kong": kong, "nginx": nginx}
+# --- Envoy, Traefik, APISIX (open source) --------------------------------------
+
+ENVOY_IMAGE = "envoyproxy/envoy:v1.40.2"
+TRAEFIK_IMAGE = "traefik:v3.8.3"
+APISIX_IMAGE = "apache/apisix:3.21.0-debian"
+NOT_IN = {
+    # Modules each has no open-source equivalent for, so they are n/a.
+    "envoy": {"key_limit", "openapi", "cache", "cache_gzip", "cache_br"},
+    "traefik": {"api_key", "key_limit", "openapi", "cache", "cache_gzip", "cache_br"},
+    "apisix": {"openapi", "br", "cache_br"},  # brotli is not among the stock image's plugins
+}
+
+
+def envoy_typed(name, kind, **cfg):
+    return {"name": name, "typed_config": {"@type": kind, **cfg}}
+
+
+def envoy_bucket():
+    return {"max_tokens": HUGE, "tokens_per_fill": HUGE, "fill_interval": "1s"}
+
+
+def envoy(module, work):
+    if module in NOT_IN["envoy"]:
+        return None
+    filters, route, vhost = [], {"cluster": "backend"}, {}
+    match = {"prefix": "/api"}
+    per_route = {}
+    rbac = "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC"
+    if module == "api_key":
+        # No API-key filter in Envoy: an RBAC rule on the header's value is
+        # the closest.
+        filters.append(envoy_typed("envoy.filters.http.rbac", rbac, rules={"action": "ALLOW", "policies": {"key": {
+            "permissions": [{"any": True}],
+            "principals": [{"header": {"name": "x-api-key", "string_match": {"exact": KEY}}}]}}}))
+    if module == "allow_ips":
+        filters.append(envoy_typed("envoy.filters.http.rbac", rbac, rules={"action": "ALLOW", "policies": {"ips": {
+            "permissions": [{"any": True}],
+            "principals": [{"remote_ip": {"address_prefix": "127.0.0.0", "prefix_len": 8}},
+                           {"remote_ip": {"address_prefix": "10.0.0.0", "prefix_len": 8}}]}}}))
+    if module in ("ip_limit", "route_limit"):
+        lrl = "type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit"
+        cfg = {"stat_prefix": "rl", "token_bucket": envoy_bucket(),
+               "filter_enabled": {"default_value": {"numerator": 100, "denominator": "HUNDRED"}, "runtime_key": "rl_on"},
+               "filter_enforced": {"default_value": {"numerator": 100, "denominator": "HUNDRED"}, "runtime_key": "rl_enf"}}
+        if module == "ip_limit":
+            # One bucket per client address (a wildcard descriptor).
+            cfg["descriptors"] = [{"entries": [{"key": "remote_address"}], "token_bucket": envoy_bucket()}]
+            route["rate_limits"] = [{"actions": [{"remote_address": {}}]}]
+        filters.append(envoy_typed("envoy.filters.http.local_ratelimit", lrl, **cfg))
+    if module == "cors":
+        filters.append(envoy_typed("envoy.filters.http.cors", "type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors"))
+        per_route["envoy.filters.http.cors"] = {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy",
+            "allow_origin_string_match": [{"exact": "https://app.example.com"}]}
+    if module in ("gzip", "br"):
+        lib = ({"name": "gzip", "typed_config": {"@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip",
+                                                  "compression_level": "COMPRESSION_LEVEL_6"}} if module == "gzip" else
+               {"name": "br", "typed_config": {"@type": "type.googleapis.com/envoy.extensions.compression.brotli.compressor.v3.Brotli",
+                                                "quality": 4}})
+        filters.append(envoy_typed("envoy.filters.http.compressor",
+                                   "type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor",
+                                   response_direction_config={"common_config": {"min_content_length": 512,
+                                                                                "content_type": ["application/json"]}},
+                                   compressor_library=lib))
+    if module == "rewrite":
+        match = {"prefix": "/api/v1/"}
+        route["prefix_rewrite"] = "/api/"
+    r = {"match": match, "route": route}
+    if per_route:
+        r["typed_per_filter_config"] = per_route
+    if module == "req_headers":
+        r["request_headers_to_add"] = [{"header": {"key": "x-env", "value": "prod"}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}]
+        r["request_headers_to_remove"] = ["cookie"]
+    if module == "resp_headers":
+        r["response_headers_to_add"] = [{"header": {"key": "x-served-by", "value": "gateway"}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}]
+        r["response_headers_to_remove"] = ["server"]
+    filters.append(envoy_typed("envoy.filters.http.router", "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"))
+    hcm = {"stat_prefix": "bench", "http_filters": filters,
+           "route_config": {"virtual_hosts": [{"name": "all", "domains": ["*"], "routes": [r], **vhost}]}}
+    if module == "access_log":
+        hcm["access_log"] = [envoy_typed("envoy.access_loggers.file",
+                                         "type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog", path="/dev/null")]
+    doc = {"static_resources": {
+        "listeners": [{"name": "bench", "address": {"socket_address": {"address": "127.0.0.1", "port_value": PORT}},
+                       "filter_chains": [{"filters": [envoy_typed(
+                           "envoy.filters.network.http_connection_manager",
+                           "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+                           **hcm)]}]}],
+        "clusters": [{"name": "backend", "type": "STATIC", "connect_timeout": "1s",
+                      "load_assignment": {"cluster_name": "backend", "endpoints": [{"lb_endpoints": [
+                          {"endpoint": {"address": {"socket_address": {"address": "127.0.0.1", "port_value": 9100}}}}]}]}}]}}
+    (work / "envoy.json").write_text(json.dumps(doc))
+    sh("docker", "run", "-d", "--name", "modules-gw", "--network", "host", "--cpuset-cpus", "0,1",
+       "-v", f"{work / 'envoy.json'}:/etc/envoy/envoy.json:ro", ENVOY_IMAGE,
+       "envoy", "-c", "/etc/envoy/envoy.json", "--concurrency", "2", "--log-level", "warn", "--disable-hot-restart")
+    return lambda: sh("docker", "rm", "-f", "modules-gw")
+
+
+def traefik(module, work):
+    if module in NOT_IN["traefik"]:
+        return None
+    mw = {}
+    rule = "PathPrefix(`/api`)"
+    if module == "ip_limit":
+        mw["m"] = {"rateLimit": {"average": HUGE, "burst": HUGE, "period": "1s"}}
+    if module == "route_limit":
+        mw["m"] = {"rateLimit": {"average": HUGE, "burst": HUGE, "period": "1s", "sourceCriterion": {"requestHost": True}}}
+    if module == "allow_ips":
+        mw["m"] = {"ipAllowList": {"sourceRange": ["127.0.0.0/8", "10.0.0.0/8"]}}
+    if module == "cors":
+        mw["m"] = {"headers": {"accessControlAllowOriginList": ["https://app.example.com"], "addVaryHeader": True}}
+    if module == "req_headers":
+        mw["m"] = {"headers": {"customRequestHeaders": {"x-env": "prod", "cookie": ""}}}
+    if module == "resp_headers":
+        mw["m"] = {"headers": {"customResponseHeaders": {"x-served-by": "gateway", "server": ""}}}
+    if module == "rewrite":
+        rule = "PathPrefix(`/api/v1/`)"
+        mw["m"] = {"replacePathRegex": {"regex": "^/api/v1/(.*)", "replacement": "/api/$1"}}
+    if module in ("gzip", "br"):
+        mw["m"] = {"compress": {"encodings": [module], "minResponseBodyBytes": 512}}
+    router = {"rule": rule, "entryPoints": ["web"], "service": "backend"}
+    if mw:
+        router["middlewares"] = list(mw)
+    dyn = {"http": {"routers": {"api": router}, "services": {"backend": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:9100"}]}}}}}
+    if mw:
+        dyn["http"]["middlewares"] = mw
+    static = {"entryPoints": {"web": {"address": f"127.0.0.1:{PORT}"}},
+              "providers": {"file": {"filename": "/etc/traefik/dynamic.yml"}},
+              "log": {"level": "WARN"}, "global": {"checkNewVersion": False, "sendAnonymousUsage": False}}
+    if module == "access_log":
+        static["accessLog"] = {"filePath": "/dev/null"}
+    (work / "traefik.yml").write_text(json.dumps(static))
+    (work / "dynamic.yml").write_text(json.dumps(dyn))
+    sh("docker", "run", "-d", "--name", "modules-gw", "--network", "host", "--cpuset-cpus", "0,1", "-e", "GOMAXPROCS=2",
+       "-v", f"{work / 'traefik.yml'}:/etc/traefik/traefik.yml:ro", "-v", f"{work / 'dynamic.yml'}:/etc/traefik/dynamic.yml:ro",
+       TRAEFIK_IMAGE, "traefik", "--configfile=/etc/traefik/traefik.yml")
+    return lambda: sh("docker", "rm", "-f", "modules-gw")
+
+
+def apisix(module, work):
+    if module in NOT_IN["apisix"]:
+        return None
+    count = lambda key_type, key: {"limit-count": {"count": HUGE, "time_window": 1, "key_type": key_type, "key": key,
+                                                   "policy": "local", "rejected_code": 429}}
+    plugins = {
+        "api_key": {"key-auth": {"header": "x-api-key"}},
+        "key_limit": {"key-auth": {"header": "x-api-key"}, **count("var", "consumer_name")},
+        "ip_limit": count("var", "remote_addr"),
+        "route_limit": count("constant", "route"),
+        "allow_ips": {"ip-restriction": {"whitelist": ["127.0.0.0/8", "10.0.0.0/8"]}},
+        "cors": {"cors": {"allow_origins": "https://app.example.com"}},
+        "req_headers": {"proxy-rewrite": {"headers": {"set": {"x-env": "prod"}, "remove": ["cookie"]}}},
+        "resp_headers": {"response-rewrite": {"headers": {"set": {"x-served-by": "gateway"}, "remove": ["server"]}}},
+        "rewrite": {"proxy-rewrite": {"regex_uri": ["^/api/v1/(.*)", "/api/$1"]}},
+        "cache": {"proxy-cache": {"cache_strategy": "memory", "cache_zone": "memory_cache", "cache_ttl": 60}},
+        "gzip": {"gzip": {"types": ["application/json"], "comp_level": 6, "min_length": 512}},
+        "br": {"brotli": {"types": ["application/json"], "comp_level": 4, "min_length": 512}},
+        "cache_gzip": {"proxy-cache": {"cache_strategy": "memory", "cache_zone": "memory_cache", "cache_ttl": 60},
+                       "gzip": {"types": ["application/json"], "comp_level": 6, "min_length": 512}},
+    }.get(module, {})
+    route = {"id": "api", "uri": "/api/*", "plugins": plugins,
+             "upstream": {"type": "roundrobin", "nodes": {"127.0.0.1:9100": 1}, "keepalive_pool": {"size": 256}}}
+    doc = {"routes": [route], "consumers": [{"username": "loadtest", "plugins": {"key-auth": {"key": KEY}}}]}
+    (work / "apisix.yaml").write_text(json.dumps(doc) + "\n#END\n")
+    conf = {"apisix": {"node_listen": PORT, "enable_ipv6": False, "enable_admin": False, "enable_control": False},
+            "deployment": {"role": "data_plane", "role_data_plane": {"config_provider": "yaml"}},
+            "nginx_config": {"worker_processes": 2, "error_log_level": "warn",
+                             "http": {"enable_access_log": module == "access_log", "access_log": "/dev/null"}}}
+    (work / "apisix-config.yaml").write_text(json.dumps(conf))
+    sh("docker", "run", "-d", "--name", "modules-gw", "--network", "host", "--cpuset-cpus", "0,1", "-e", "APISIX_STAND_ALONE=true",
+       "-v", f"{work / 'apisix-config.yaml'}:/usr/local/apisix/conf/config.yaml:ro",
+       "-v", f"{work / 'apisix.yaml'}:/usr/local/apisix/conf/apisix.yaml:ro", APISIX_IMAGE)
+    return lambda: sh("docker", "rm", "-f", "modules-gw")
+
+
+GATEWAYS = {"dwarpal": dwarpal, "kong": kong, "nginx": nginx, "envoy": envoy, "traefik": traefik, "apisix": apisix}
+DEFAULT_GATEWAYS = ["dwarpal", "kong", "nginx", "envoy", "traefik", "apisix"]
 
 
 def ready(path, headers):
@@ -264,6 +441,17 @@ def ready(path, headers):
             pass
         time.sleep(0.5)
     return False
+
+
+def status(path, headers):
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", headers=dict(h.split(": ", 1) for h in headers))
+    try:
+        with urllib.request.urlopen(req, timeout=2) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except OSError as e:
+        return str(e)
 
 
 def load(path, headers, duration=None, port=PORT):
@@ -280,7 +468,7 @@ def load(path, headers, duration=None, port=PORT):
 
 
 def main():
-    gateways = sys.argv[1:] or list(GATEWAYS)
+    gateways = sys.argv[1:] or DEFAULT_GATEWAYS
     modules = os.environ.get("MODULES", " ".join(MODULES)).split()
     out = Path(os.environ.get("OUT", HERE / "results" / time.strftime("%Y%m%dT%H%M%SZ-modules", time.gmtime())))
     out.mkdir(parents=True, exist_ok=True)
@@ -310,7 +498,14 @@ def main():
                     continue
                 try:
                     if not ready(path, headers):
-                        raise RuntimeError(f"{g} never answered 200 on {path} for {m}")
+                        logs = subprocess.run(["docker", "logs", "modules-gw"], capture_output=True, text=True)
+                        print(f"{m:14} {g:8} never answered 200 on {path}: {(logs.stdout + logs.stderr)[-600:]}", flush=True)
+                        results[(m, g)] = "failed"
+                        continue
+                    if m in ("api_key", "key_limit"):
+                        # The module is really on: without the key, no 200.
+                        code = status(path, [h for h in headers if not h.startswith("x-api-key")])
+                        print(f"{m:14} {g:8} without the key: {code}", flush=True)
                     load(path, headers, "3s")  # warm-up
                     runs = [load(path, headers) for _ in range(RUNS)]
                 finally:
@@ -325,6 +520,9 @@ def main():
         cells = []
         for g in gateways:
             runs = results.get((m, g))
+            if runs == "failed":
+                cells.append("did not start")
+                continue
             if not runs:
                 cells.append("n/a")
                 continue
