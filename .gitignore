@@ -1,3 +1,4 @@
 /target
 *.local.toml
 /bench/h3load/target
+__pycache__/

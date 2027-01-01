@@ -41,7 +41,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The answer header that says how the cache served a request: `HIT`,
@@ -214,6 +214,11 @@ pub struct Entry {
     stored_ms: u64,
     fresh_until: Instant,
     keep_until: Instant,
+    /// The body compressed, brotli then gzip, made at the first hit that
+    /// asks for it, so later hits send it without compressing again.
+    /// Smaller than `body`, and not counted in `size`: at most about as
+    /// much again on top of a compressible answer.
+    compressed: [OnceLock<Option<Vec<u8>>>; 2],
 }
 
 /// An answer as it goes to the site's other gateways: its parts, with
@@ -250,6 +255,22 @@ pub enum Share {
 }
 
 impl Entry {
+    /// The body compressed with `enc`, made once and kept; `None` if
+    /// compressing failed, and the answer then goes as it is.
+    fn compressed(&self, enc: crate::shaping::Encoding) -> Option<&[u8]> {
+        let slot = match enc {
+            crate::shaping::Encoding::Br => &self.compressed[0],
+            crate::shaping::Encoding::Gzip => &self.compressed[1],
+        };
+        slot.get_or_init(|| {
+            let mut w = crate::shaping::Encoder::sized(enc, Some(self.body.len() as u64));
+            let mut out = w.feed(&self.body).ok()?;
+            out.extend(w.finish().ok()?);
+            Some(out)
+        })
+        .as_deref()
+    }
+
     /// The entry's bytes for the site's other gateways, and until when (in
     /// Unix milliseconds) they may keep it.
     fn to_wire(&self, now: Instant, now_ms: u64) -> (Vec<u8>, u64) {
@@ -299,6 +320,7 @@ impl Entry {
             stored_ms: w.stored_ms,
             fresh_until: at(w.fresh_ms),
             keep_until: at(w.keep_ms),
+            compressed: Default::default(),
         })
     }
 
@@ -1036,6 +1058,7 @@ impl Recorder {
             stored_ms: crate::access_log::now_ms(),
             fresh_until: now + fresh,
             keep_until: now + fresh + Duration::from_secs(self.fill.rule.stale_if_error_secs),
+            compressed: Default::default(),
         };
         store.insert(self.fill.key, e, max_bytes, false);
     }
@@ -1066,19 +1089,10 @@ pub fn answer(
         action = s.response(None, &pairs());
     }
     let enc = accept.and_then(|a| s.compression(Some(a), e.status, &pairs()));
-    let body = match enc {
-        Some(enc) => {
-            let mut w = crate::shaping::Encoder::new(enc);
-            match w.feed(&e.body).and_then(|mut out| {
-                out.extend(w.finish()?);
-                Ok(out)
-            }) {
-                Ok(b) => {
-                    crate::shaping::compressed_headers(enc, &pairs(), &mut action);
-                    b
-                }
-                Err(_) => e.body.clone(),
-            }
+    let body = match enc.and_then(|enc| e.compressed(enc).map(|b| (enc, b))) {
+        Some((enc, b)) => {
+            crate::shaping::compressed_headers(enc, &pairs(), &mut action);
+            b.to_vec()
         }
         None => e.body.clone(),
     };
@@ -1233,6 +1247,44 @@ mod tests {
         assert_eq!(v[0].counts.hits, 1);
         assert_eq!(v[0].counts.misses, 2);
         assert_eq!(v[0].counts.stored, 1);
+    }
+
+    #[test]
+    fn keeps_each_compressed_copy_once() {
+        use std::io::Read;
+        let s = Store::new();
+        let rule = RouteCache::default();
+        let body = br#"{"items":[1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10]}"#.repeat(40);
+        keep(
+            &s,
+            get(&rule, "/z", &[]),
+            200,
+            &[("content-type", "application/json")],
+            &body,
+        );
+        let e = hit(&s, &get(&rule, "/z", &[])).expect("hit");
+        let gz = e
+            .compressed(crate::shaping::Encoding::Gzip)
+            .unwrap()
+            .to_vec();
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_end(&mut plain)
+            .unwrap();
+        assert_eq!(plain, body);
+        assert!(gz.len() < body.len());
+        // The second ask gets the same bytes, kept, not made again.
+        let again = e.compressed(crate::shaping::Encoding::Gzip).unwrap();
+        assert_eq!(
+            again.as_ptr(),
+            e.compressed[1].get().unwrap().as_ref().unwrap().as_ptr()
+        );
+        let br = e.compressed(crate::shaping::Encoding::Br).unwrap();
+        let mut plain = Vec::new();
+        brotli::Decompressor::new(br, 4096)
+            .read_to_end(&mut plain)
+            .unwrap();
+        assert_eq!(plain, body);
     }
 
     #[test]
