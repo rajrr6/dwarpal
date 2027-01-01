@@ -4253,6 +4253,85 @@ fn core_does_not_resend_a_post_after_a_timeout() {
     assert_eq!(seen.load(Ordering::SeqCst), 2, "the POST was sent again");
 }
 
+/// A keep-alive backend that answers each request after `delay` and closes
+/// a connection once it has sat idle for `idle`, as NGINX does with
+/// `keepalive_timeout`.
+fn start_idle_closing_backend(delay: Duration, idle: Duration) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            thread::spawn(move || {
+                let mut s = s;
+                s.set_read_timeout(Some(idle)).unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        buf.drain(..end + 4);
+                        thread::sleep(delay);
+                        if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    match s.read(&mut chunk) {
+                        // Closed, or idle too long: close it.
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// After a burst fills the pool, the backend closes the idle connections.
+/// The next requests find several closed ones in a row in the pool; each
+/// must still be answered, even with no retries left to spend, because a
+/// closed pooled connection is followed by a fresh one. (Found by the soak
+/// in bench/load: a few 502s in millions when NGINX timed out idle
+/// connections.)
+#[test]
+fn core_survives_a_pool_of_connections_the_upstream_closed() {
+    let gw = start_gateway("core", start_echo_backend(), free_port());
+    let backend =
+        start_idle_closing_backend(Duration::from_millis(200), Duration::from_millis(300));
+    add_route(
+        &gw,
+        "idle",
+        &format!(
+            r#"{{"name":"idle","targets":["127.0.0.1:{backend}"],"health_check_interval_secs":0,"retries":0}}"#
+        ),
+    );
+    let port = gw.port;
+    let burst: Vec<_> = (0..16)
+        .map(|_| {
+            thread::spawn(move || {
+                raw(
+                    port,
+                    b"GET /idle/a HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+                )
+            })
+        })
+        .collect();
+    for b in burst {
+        let r = b.join().unwrap();
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    }
+    // Every pooled connection is now closed at the backend's end.
+    thread::sleep(Duration::from_millis(800));
+    for i in 0..16 {
+        let r = raw(
+            port,
+            b"GET /idle/b HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "request {i}: {r}");
+    }
+}
+
 #[test]
 fn llm_budgets_cache_and_guard_core() {
     llm_budgets_cache_and_guard("core");

@@ -1,0 +1,1 @@
+[{"checks_enabled":true,"targets":[{"address":"127.0.0.1:9100","healthy":true},{"address":"127.0.0.1:9101","healthy":true}],"upstream":"backend"}]

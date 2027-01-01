@@ -1,0 +1,119 @@
+# HELP dwarpal_build_info Version and engine of this gateway.
+# TYPE dwarpal_build_info gauge
+dwarpal_build_info{version="0.18.0",engine="core"} 1
+# HELP dwarpal_uptime_seconds Seconds since the gateway started.
+# TYPE dwarpal_uptime_seconds gauge
+dwarpal_uptime_seconds 2151
+# HELP dwarpal_requests_in_flight Requests being served now.
+# TYPE dwarpal_requests_in_flight gauge
+dwarpal_requests_in_flight 0
+# HELP dwarpal_requests_total Requests by route and status class; route "(no route)" matched none.
+# TYPE dwarpal_requests_total counter
+dwarpal_requests_total{route="api",code="2xx"} 45678271
+dwarpal_requests_total{route="api",code="3xx"} 0
+dwarpal_requests_total{route="api",code="4xx"} 0
+dwarpal_requests_total{route="api",code="5xx"} 0
+dwarpal_requests_total{route="bare",code="2xx"} 2836289
+dwarpal_requests_total{route="bare",code="3xx"} 0
+dwarpal_requests_total{route="bare",code="4xx"} 0
+dwarpal_requests_total{route="bare",code="5xx"} 0
+dwarpal_requests_total{route="cached",code="2xx"} 1496019
+dwarpal_requests_total{route="cached",code="3xx"} 0
+dwarpal_requests_total{route="cached",code="4xx"} 0
+dwarpal_requests_total{route="cached",code="5xx"} 0
+dwarpal_requests_total{route="limited",code="2xx"} 40229
+dwarpal_requests_total{route="limited",code="3xx"} 0
+dwarpal_requests_total{route="limited",code="4xx"} 1659575
+dwarpal_requests_total{route="limited",code="5xx"} 0
+# HELP dwarpal_rate_limited_total Requests refused by a rate limit.
+# TYPE dwarpal_rate_limited_total counter
+dwarpal_rate_limited_total{route="api"} 0
+dwarpal_rate_limited_total{route="bare"} 0
+dwarpal_rate_limited_total{route="cached"} 0
+dwarpal_rate_limited_total{route="limited"} 1659575
+# HELP dwarpal_auth_failed_total Requests refused for a missing, wrong or out-of-scope API key.
+# TYPE dwarpal_auth_failed_total counter
+dwarpal_auth_failed_total{route="api"} 0
+dwarpal_auth_failed_total{route="bare"} 0
+dwarpal_auth_failed_total{route="cached"} 0
+dwarpal_auth_failed_total{route="limited"} 0
+# HELP dwarpal_upstream_errors_total Requests that failed because the upstream did not answer properly.
+# TYPE dwarpal_upstream_errors_total counter
+dwarpal_upstream_errors_total{route="api"} 0
+dwarpal_upstream_errors_total{route="bare"} 0
+dwarpal_upstream_errors_total{route="cached"} 0
+dwarpal_upstream_errors_total{route="limited"} 0
+# HELP dwarpal_request_duration_seconds Time from the request head to the end of the response, by route.
+# TYPE dwarpal_request_duration_seconds histogram
+dwarpal_request_duration_seconds_bucket{route="api",le="0.0005"} 42133232
+dwarpal_request_duration_seconds_bucket{route="api",le="0.001"} 43551539
+dwarpal_request_duration_seconds_bucket{route="api",le="0.0025"} 44708177
+dwarpal_request_duration_seconds_bucket{route="api",le="0.005"} 45270472
+dwarpal_request_duration_seconds_bucket{route="api",le="0.01"} 45447516
+dwarpal_request_duration_seconds_bucket{route="api",le="0.025"} 45671297
+dwarpal_request_duration_seconds_bucket{route="api",le="0.05"} 45677412
+dwarpal_request_duration_seconds_bucket{route="api",le="0.1"} 45677976
+dwarpal_request_duration_seconds_bucket{route="api",le="0.25"} 45678232
+dwarpal_request_duration_seconds_bucket{route="api",le="0.5"} 45678271
+dwarpal_request_duration_seconds_bucket{route="api",le="1"} 45678271
+dwarpal_request_duration_seconds_bucket{route="api",le="2.5"} 45678271
+dwarpal_request_duration_seconds_bucket{route="api",le="5"} 45678271
+dwarpal_request_duration_seconds_bucket{route="api",le="10"} 45678271
+dwarpal_request_duration_seconds_bucket{route="api",le="+Inf"} 45678271
+dwarpal_request_duration_seconds_sum{route="api"} 16616.342471
+dwarpal_request_duration_seconds_count{route="api"} 45678271
+dwarpal_request_duration_seconds_bucket{route="bare",le="0.0005"} 2778576
+dwarpal_request_duration_seconds_bucket{route="bare",le="0.001"} 2819658
+dwarpal_request_duration_seconds_bucket{route="bare",le="0.0025"} 2828892
+dwarpal_request_duration_seconds_bucket{route="bare",le="0.005"} 2835217
+dwarpal_request_duration_seconds_bucket{route="bare",le="0.01"} 2836215
+dwarpal_request_duration_seconds_bucket{route="bare",le="0.025"} 2836289
+dwarpal_request_duration_seconds_bucket{route="bare",le="0.05"} 2836289
+dwarpal_request_duration_seconds_bucket{route="bare",le="0.1"} 2836289
+dwarpal_request_duration_seconds_bucket{route="bare",le="0.25"} 2836289
+dwarpal_request_duration_seconds_bucket{route="bare",le="0.5"} 2836289
+dwarpal_request_duration_seconds_bucket{route="bare",le="1"} 2836289
+dwarpal_request_duration_seconds_bucket{route="bare",le="2.5"} 2836289
+dwarpal_request_duration_seconds_bucket{route="bare",le="5"} 2836289
+dwarpal_request_duration_seconds_bucket{route="bare",le="10"} 2836289
+dwarpal_request_duration_seconds_bucket{route="bare",le="+Inf"} 2836289
+dwarpal_request_duration_seconds_sum{route="bare"} 436.239828
+dwarpal_request_duration_seconds_count{route="bare"} 2836289
+dwarpal_request_duration_seconds_bucket{route="cached",le="0.0005"} 1496015
+dwarpal_request_duration_seconds_bucket{route="cached",le="0.001"} 1496018
+dwarpal_request_duration_seconds_bucket{route="cached",le="0.0025"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="0.005"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="0.01"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="0.025"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="0.05"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="0.1"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="0.25"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="0.5"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="1"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="2.5"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="5"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="10"} 1496019
+dwarpal_request_duration_seconds_bucket{route="cached",le="+Inf"} 1496019
+dwarpal_request_duration_seconds_sum{route="cached"} 7.988881
+dwarpal_request_duration_seconds_count{route="cached"} 1496019
+dwarpal_request_duration_seconds_bucket{route="limited",le="0.0005"} 1699661
+dwarpal_request_duration_seconds_bucket{route="limited",le="0.001"} 1699746
+dwarpal_request_duration_seconds_bucket{route="limited",le="0.0025"} 1699777
+dwarpal_request_duration_seconds_bucket{route="limited",le="0.005"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="0.01"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="0.025"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="0.05"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="0.1"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="0.25"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="0.5"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="1"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="2.5"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="5"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="10"} 1699804
+dwarpal_request_duration_seconds_bucket{route="limited",le="+Inf"} 1699804
+dwarpal_request_duration_seconds_sum{route="limited"} 11.182869
+dwarpal_request_duration_seconds_count{route="limited"} 1699804
+# HELP dwarpal_upstream_target_healthy 1 when the target passes its health check (or checks are off), else 0.
+# TYPE dwarpal_upstream_target_healthy gauge
+dwarpal_upstream_target_healthy{upstream="backend",target="127.0.0.1:9100"} 1
+dwarpal_upstream_target_healthy{upstream="backend",target="127.0.0.1:9101"} 1

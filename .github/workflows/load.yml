@@ -1,0 +1,55 @@
+name: Load test
+
+# Started by hand from the Actions tab ("Run workflow"). Runs
+# bench/load/run.sh: features on, capacity, a connection spike, the rate
+# limit, config reloads and failover under load, then a soak. Fails if any
+# test misses its threshold. GitHub's hosted runners are shared virtual
+# machines, so treat the capacity number as a second opinion.
+on:
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: "Tests to run (any of: features capacity spike limit reload failover soak)"
+        default: "features capacity spike limit reload failover soak"
+      soak:
+        description: "How long the soak runs"
+        default: "10m"
+      soak_rate:
+        description: "Requests a second during the soak"
+        default: "20000"
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install oha and taskset
+        run: |
+          cargo install oha --locked --version 1.17.0
+          sudo apt-get install -y util-linux
+      - name: Check the runner
+        run: |
+          nproc
+          if [ "$(nproc)" -lt 4 ]; then echo "needs at least 4 CPUs" >&2; exit 1; fi
+      - name: Build Dwarpal
+        run: cargo build --release --locked
+      - name: Run the load tests
+        env:
+          TESTS: ${{ inputs.tests }}
+          SOAK: ${{ inputs.soak }}
+          SOAK_RATE: ${{ inputs.soak_rate }}
+          OUT: results/actions-${{ github.run_id }}
+        run: bench/load/run.sh $TESTS
+      - name: Show the results
+        if: always()
+        run: cat bench/load/results/actions-${{ github.run_id }}/results.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: load-test-results
+          path: bench/load/results/actions-${{ github.run_id }}

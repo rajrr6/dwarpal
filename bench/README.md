@@ -4,6 +4,10 @@ A repeatable test of Dwarpal against NGINX, Kong, Envoy, Traefik and Apache
 APISIX (all open source, stock images), each in front of the same upstream
 on the same machine.
 
+For how Dwarpal holds up with its features on, at its limit, under a
+spike, during reloads and failover and over a long run, see the
+[load tests](load/README.md).
+
 ## What is measured
 
 - One route, `GET /api/`, proxied to one upstream that returns `ok`.
