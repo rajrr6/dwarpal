@@ -535,17 +535,18 @@ pub struct Cluster {
     copied: Mutex<String>,
 }
 
-/// Reads `[cluster]`'s secret and passwords from the environment.
+/// Reads `[cluster]`'s secret and passwords from the environment, or
+/// from where `[secrets.env]` says.
 pub fn from_config(c: &ClusterConfig) -> Result<Cluster, String> {
-    let secret = std::env::var(&c.secret_env)
-        .map_err(|_| format!("cluster.secret_env: variable {} is not set", c.secret_env))?;
+    let secret = crate::secrets::var(&c.secret_env)
+        .ok_or_else(|| format!("cluster.secret_env: variable {} is not set", c.secret_env))?;
     let env = |name: &str| -> Result<Option<String>, String> {
         if name.is_empty() {
             return Ok(None);
         }
-        std::env::var(name)
+        crate::secrets::var(name)
             .map(Some)
-            .map_err(|_| format!("variable {name} is not set"))
+            .ok_or_else(|| format!("variable {name} is not set"))
     };
     Cluster::new(
         c,

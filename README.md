@@ -29,6 +29,11 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   routes, with their status written back. Upstreams can follow the ready
   pods of a Kubernetes Service, the healthy instances of a Consul service,
   or DNS SRV records. See [docs/KUBERNETES.md](docs/KUBERNETES.md).
+- **Secrets from Vault and cloud key services.** Any setting that names an
+  environment variable or a secret file can take its value from HashiCorp
+  Vault, AWS Secrets Manager or KMS, Google Secret Manager or Cloud KMS, or
+  Azure Key Vault, fetched again as it rotates and applied without a
+  restart. See [docs/SECRETS.md](docs/SECRETS.md).
 - **Request shaping per route:** CORS with preflights answered before
   sign-in, headers set, removed or renamed both ways, regex path rewrites,
   redirects (including HTTP to HTTPS), a request body size limit and
@@ -386,6 +391,7 @@ so any language can check it.
 | `GET /api/slos` | reliability targets with their budget left, burn rates, warnings firing and budget chart, and recent warnings |
 | `PUT /api/slos/targets/{name}` / `DELETE` | create or replace / remove a reliability target, with the fields of `[[slo.target]]` |
 | `POST /api/reload` | re-read the config file |
+| `GET /api/secrets` / `POST /api/secrets/refresh` | where each `[secrets.env]` entry comes from, its version, last fetch and error (never values) / fetch them all now and apply any change (Owner) |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
 | `GET /api/users` / `PUT /api/users/{email}` / `DELETE` | list / add or change (`{"name"?, "role"?, "projects"?}`) / remove dashboard users |
 | `GET /api/audit` | who changed what, newest first (Auditor, Security, Admin and Owner). Kept in memory (the last 2,000) and printed to stdout; set `[admin] audit_file = "/var/lib/dwarpal/audit.jsonl"` to also append each entry to a file (owner-only) that is read back at start, so history outlives a restart. Each entry has `seq`, `prev` and `hash` (see Tamper-evident history) |
@@ -1101,6 +1107,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `https_only` | redirect plain HTTP requests to the same URL over HTTPS with 308, which keeps the method and body |
 | | `compress` | `{ min_bytes = 1024, types = [] }`: compress answers for clients that accept it, brotli or gzip on the core engine (gzip on Pingora). Only uncompressed bodies of the listed types (default text, JSON, JavaScript, XML, SVG, `+json`, `+xml`) at least `min_bytes` long, never a `206`, a `no-transform` answer or an HTTP/1.0 client. The body goes chunked, `vary: accept-encoding` is added and a strong ETag turns weak. Each piece is flushed, so streamed answers still stream |
 | | `max_body_bytes` | largest request body the route takes; past it, 413. A chunked body is counted before any of it goes upstream (the core engine reads it whole, up to the limit) |
+| `[secrets]` | `refresh_secs`, `vault`, `aws`, `gcp`, `azure`, `env` | where variables named by `*_env` settings come from, and `secret:NAME` for file settings: see [docs/SECRETS.md](docs/SECRETS.md). Belongs to each machine |
 | `[[project]]` | `name`, `description` | a project, such as one module of a product: a group of routes the dashboard tracks and configures on its own or together with the others. A project that still has routes can't be deleted from the dashboard API |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
 | | `routes` | routes this key may call (empty = all) |

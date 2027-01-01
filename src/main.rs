@@ -34,6 +34,9 @@ USAGE:
                                        Show this site's and the other site's store
     dwarpal cluster promote --config <file> --site <name>
                                        Make this site the primary (disaster recovery)
+    dwarpal secrets check --config <file>
+                                       Fetch each [secrets.env] entry and show where
+                                       it came from (never its value)
     dwarpal audit verify [--config <file>] [--file <history.jsonl>] [--head <hash>]
                                        Check the change history's hash chain; the key
                                        comes from admin.audit_key_env or --key-env <var>
@@ -90,6 +93,7 @@ fn main() -> ExitCode {
             }
         }
         Some("cluster") => cluster_command(&args),
+        Some("secrets") => secrets_command(&args),
         Some("audit") => audit_command(&args),
         Some("hash-key") => {
             let mut key = String::new();
@@ -140,6 +144,14 @@ fn audit_command(args: &[String]) -> ExitCode {
     }
     let admin = match config_path(args) {
         Some(p) => match Config::from_file(&p) {
+            // The key may come from Vault or a cloud key service.
+            Ok(cfg) if cfg.secrets.is_some() => {
+                if let Err(e) = dwarpal::secrets::load(cfg.secrets.as_ref()) {
+                    eprintln!("dwarpal: {e}");
+                    return ExitCode::from(3);
+                }
+                cfg.admin
+            }
             Ok(cfg) => cfg.admin,
             Err(e) => {
                 eprintln!("dwarpal: {e}");
@@ -219,6 +231,10 @@ fn cluster_command(args: &[String]) -> ExitCode {
         eprintln!("dwarpal: {} has no [cluster] section", path.display());
         return ExitCode::from(1);
     };
+    if let Err(e) = dwarpal::secrets::load(cfg.secrets.as_ref()) {
+        eprintln!("dwarpal: {e}");
+        return ExitCode::from(1);
+    }
     let cluster = match dwarpal::cluster::from_config(cc) {
         Ok(c) => c,
         Err(e) => {
@@ -273,6 +289,53 @@ fn cluster_command(args: &[String]) -> ExitCode {
     }
 }
 
+/// `dwarpal secrets check`: fetches every `[secrets.env]` entry once and
+/// prints where each came from, its version or its error. Exit 0 when all
+/// were fetched.
+fn secrets_command(args: &[String]) -> ExitCode {
+    let (Some("check"), Some(path)) = (args.get(1).map(String::as_str), config_path(args)) else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let cfg = match Config::from_file(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("dwarpal: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(sc) = &cfg.secrets else {
+        println!(
+            "{} has no [secrets] section: every variable comes from the environment",
+            path.display()
+        );
+        return ExitCode::SUCCESS;
+    };
+    let (ok, all) = dwarpal::secrets::check(sc);
+    for s in &all {
+        match &s.error {
+            None => println!(
+                "ok    {:<24} {}{}",
+                s.name,
+                s.source,
+                s.version
+                    .as_ref()
+                    .map(|v| format!(" (version {v})"))
+                    .unwrap_or_default()
+            ),
+            Some(e) => println!("FAIL  {:<24} {}: {e}", s.name, s.source),
+        }
+    }
+    if all.is_empty() {
+        println!("[secrets.env] lists nothing");
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn run(cfg: Config, path: PathBuf) -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
         // Pingora's own health-check warnings print its whole connection
@@ -280,6 +343,16 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
         "warn,pingora_load_balancing=error",
     ))
     .init();
+
+    // Before anything reads a secret: the fleet's secret, Redis
+    // passwords, LLM keys. A secret that can't be fetched stops the start.
+    if let Some(sc) = &cfg.secrets {
+        if let Err(e) = dwarpal::secrets::load(Some(sc)) {
+            eprintln!("dwarpal: {e}");
+            return ExitCode::from(1);
+        }
+        eprintln!("dwarpal: {} secrets fetched", sc.env.len());
+    }
 
     let listen = cfg.server.listen.clone();
     let threads = cfg.server.threads;
@@ -508,6 +581,13 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
             },
         ));
     }
+    // Always runs, so [secrets] added later by a reload is refreshed too.
+    server.add_service(background_service(
+        "secrets",
+        dwarpal::secrets::Refresher {
+            shared: Arc::clone(&shared),
+        },
+    ));
     server.add_service(background_service(
         "health checks",
         HealthChecker {

@@ -283,6 +283,8 @@ pub fn need(cfg: &Config, method: &str, segments: &[&str], body: &[u8]) -> Need 
         // The whole history, every project: only for all-project auditors.
         ("GET", ["audit", "verify"]) | ("GET", ["audit", "export"]) => Global(Perm::Audit),
         ("GET", ["users"]) => Anywhere(Perm::Access),
+        // Where the gateway's secrets come from is gateway-wide.
+        ("GET", ["secrets"]) => Global(Perm::Read),
         ("PUT", ["users", _]) | ("DELETE", ["users", _]) => Anywhere(Perm::Access),
         ("GET", _) => Anywhere(Perm::Read),
 

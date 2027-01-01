@@ -26,7 +26,7 @@
   };
   const NEED_ROLE = { routes: "Editor", security: "Security", access: "Admin", gateway: "Owner" };
   // Controls that change something, by their label.
-  const WRITE_LABEL = /^(Edit|Delete|Revoke|Remove|Turn off|Unblock|Block|Save|Create|Add|Send a test email|Clear|Reload|Promote)/;
+  const WRITE_LABEL = /^(Edit|Delete|Revoke|Remove|Turn off|Unblock|Block|Save|Create|Add|Send a test email|Clear|Reload|Promote|Fetch)/;
 
   function make(tag, text, cls) {
     const n = document.createElement(tag);

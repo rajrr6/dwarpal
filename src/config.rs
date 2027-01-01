@@ -86,6 +86,11 @@ pub struct Config {
     /// [`crate::kube`] and [`crate::gateway_api`]. Belongs to this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<KubernetesConfig>,
+    /// Where variables named by `*_env` settings come from: Vault, AWS,
+    /// Google Cloud or Azure instead of the environment. Belongs to this
+    /// machine. See [`crate::secrets`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<crate::secrets::SecretsConfig>,
 }
 
 /// `[kubernetes]`: where the Kubernetes API is and what to take from it.
@@ -385,6 +390,7 @@ impl Config {
         self.rate_limit_store = local.rate_limit_store.clone();
         self.cluster = local.cluster.clone();
         self.kubernetes = local.kubernetes.clone();
+        self.secrets = local.secrets.clone();
         // Where a gateway keeps its own traffic counts is its own business.
         if let Some(slo) = self.slo.as_mut() {
             slo.state_file = local
@@ -2790,12 +2796,56 @@ impl Config {
             || self.upstreams.iter().any(|u| u.kubernetes.is_some())
     }
 
+    /// The settings that read a secret from a file, with their values, so
+    /// `secret:NAME` in any of them can be checked.
+    fn secret_file_settings(&self) -> Vec<(String, &str)> {
+        let mut v = Vec::new();
+        for u in &self.upstreams {
+            if let Some(f) = &u.sign_secret_file {
+                v.push((
+                    format!("upstream '{}' sign_secret_file", u.name),
+                    f.as_str(),
+                ));
+            }
+        }
+        for j in &self.jwt_issuers {
+            if let Some(f) = &j.hmac_secret_file {
+                v.push((
+                    format!("jwt_issuer '{}' hmac_secret_file", j.name),
+                    f.as_str(),
+                ));
+            }
+        }
+        if let Some(s) = self.admin.as_ref().and_then(|a| a.sso.as_ref()) {
+            v.push((
+                "admin.sso.client_secret_file".into(),
+                s.client_secret_file.as_str(),
+            ));
+        }
+        if let Some(f) = self
+            .server
+            .tls
+            .as_ref()
+            .and_then(|t| t.acme.as_ref())
+            .and_then(|a| a.dns.as_ref())
+            .and_then(|d| d.api_token_file.as_deref())
+        {
+            v.push(("server.tls.acme.dns.api_token_file".into(), f));
+        }
+        v
+    }
+
     pub fn upstream(&self, name: &str) -> Option<&UpstreamConfig> {
         self.upstreams.iter().find(|u| u.name == name)
     }
 
     /// Check everything that would otherwise fail at request time.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(s) = &self.secrets {
+            crate::secrets::validate(s).map_err(ConfigError)?;
+        }
+        crate::secrets::validate_file_refs(self.secrets.as_ref(), self.secret_file_settings())
+            .map_err(ConfigError)?;
         if let Some(k) = &self.kubernetes {
             if !(1..=300).contains(&k.sync_secs) {
                 return err("kubernetes.sync_secs must be 1 to 300");

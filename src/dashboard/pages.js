@@ -362,6 +362,7 @@
           ["Password", yesNo(s.password)],
         ]));
       }
+      out.push(...(await secretsCard()));
       const certs = await api("GET", "certificates");
       if (certs.length) {
         out.push(make("h3", "Certificates"));
@@ -377,6 +378,46 @@
       }
       return out;
     });
+  }
+
+  // Where each secret in [secrets.env] comes from, its version and last
+  // fetch. Values never reach the dashboard.
+  async function secretsCard() {
+    let s;
+    // Only those who see every project may see where secrets come from.
+    try { s = await api("GET", "secrets"); } catch (_) { return []; }
+    if (!s.configured) return [];
+    const out = [make("h3", "Secrets")];
+    out.push(make("p", s.refresh_secs
+      ? "Fetched from their stores every " + s.refresh_secs + " s; a change is applied at once. A failed fetch keeps the last good value."
+      : "Fetched at start and on each reload that changes [secrets].", "muted"));
+    const { table: t, tbody } = table(["Variable", "From", "Version", "Fetched", "Changed", "Status"]);
+    const when = (iso) => (iso ? date(Date.parse(iso) / 1000) : "");
+    fill(tbody, s.secrets, (tr, x) => {
+      cell(tr, x.name);
+      cell(tr, x.source);
+      cell(tr, x.version || "");
+      cell(tr, when(x.fetched_at));
+      cell(tr, when(x.changed_at));
+      cell(tr, x.error ? "last fetch failed: " + x.error : "ok", x.error ? "bad" : "ok");
+    });
+    out.push(t);
+    const me = state.me;
+    const mayFetch = !(window.dwarpalAccess && me) || window.dwarpalAccess.can("gateway");
+    if (mayFetch) {
+      const p = make("p");
+      button(p, "Fetch secrets now", "", async () => {
+        try {
+          const r = await api("POST", "secrets/refresh");
+          toast(r.changed && r.changed.length ? "Changed and applied: " + r.changed.join(", ") : "Fetched; nothing changed");
+        } catch (e) {
+          toast(e.message, true);
+        }
+        settings();
+      });
+      out.push(p);
+    }
+    return out;
   }
 
   // ---- projects --------------------------------------------------------------
