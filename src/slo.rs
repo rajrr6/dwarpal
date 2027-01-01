@@ -31,7 +31,18 @@
 //!
 //! With `state_file` the counts are written to disk every few minutes and
 //! at shutdown, and read back at start, so a restart keeps the budget.
-//! Each gateway counts its own traffic.
+//!
+//! With `[cluster]`, the gateways of a site count together. After each
+//! check a gateway sends the site's store what it counted since the last
+//! one and reads back every gateway's counts, in one short Lua script per
+//! target, so each gateway judges the site's whole traffic and the budget
+//! is spent once, not once per gateway. This runs in the background, never
+//! on a request. When the store can't be reached a gateway goes on with
+//! what it last read plus its own new counts, keeps those to send later,
+//! and says so on the dashboard. The recent minutes are read back on every
+//! check, and everything every 5 minutes, so counts a gateway sends late
+//! (after being cut off) are seen within 5 minutes. Only one gateway emails
+//! each warning: the first to record it in the store.
 
 use crate::alerts::format_value;
 use crate::config::{AlertEmailConfig, AlertMetric, Config, SloConfig, SloTarget};
@@ -63,6 +74,20 @@ const HOURS_KEPT: u64 = 90 * 24 + 1;
 
 /// How often the counts are written to `state_file`.
 const SAVE_EVERY_MS: u64 = 5 * 60_000;
+
+/// With `[cluster]`: how often every count is read back from the site's
+/// store, not just the recent ones.
+const FULL_READ_EVERY_MS: u64 = 5 * 60_000;
+
+/// With `[cluster]`: minutes read back on every check.
+const RECENT_MINUTES: u64 = 10;
+
+/// With `[cluster]`: most minutes of unsent counts kept per target while
+/// the store can't be reached (30 days); older ones are dropped.
+const OUTBOX_LIMIT: usize = 30 * 24 * 60;
+
+/// Counts sent to the store in one script call, at most.
+const SEND_CHUNK: usize = 1000;
 
 /// The windows the dashboard shows burn rates for.
 pub const BURN_WINDOWS: [(&str, u64); 5] = [
@@ -157,6 +182,17 @@ struct History {
     hours: VecDeque<Bucket>,
 }
 
+/// Puts the counts read from the store in place of a bucket's.
+fn set_in(list: &mut VecDeque<Bucket>, at: u64, total: u64, bad: u64) {
+    match list.binary_search_by_key(&at, |b| b.at) {
+        Ok(i) => {
+            list[i].total = total;
+            list[i].bad = bad;
+        }
+        Err(i) => list.insert(i, Bucket { at, total, bad }),
+    }
+}
+
 fn add_to(list: &mut VecDeque<Bucket>, at: u64, keep: u64, total: u64, bad: u64) {
     match list.back_mut() {
         Some(b) if b.at == at => {
@@ -228,6 +264,14 @@ pub fn scope(t: &SloTarget) -> String {
     } else {
         "all routes".to_string()
     }
+}
+
+/// The target's name in the site's store: its name and what it counts, so
+/// a changed target starts over there too.
+pub fn fleet_id(t: &SloTarget) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(format!("{}\u{0}{}", t.name, history_key(t)).as_bytes());
+    hex::encode(&h[..12])
 }
 
 fn history_key(t: &SloTarget) -> String {
@@ -374,6 +418,9 @@ pub struct SloEvent {
     /// Whether this target emails at all.
     #[serde(skip)]
     pub email: bool,
+    /// The target's [`fleet_id`], so only one gateway of a site emails.
+    #[serde(skip)]
+    pub fleet_id: String,
     /// `sending`, `sent`, `failed: ...` or `log only`.
     pub delivery: String,
 }
@@ -390,6 +437,23 @@ pub struct Evaluator {
     /// Warnings firing, by target, with when each started.
     firing: HashMap<String, BTreeMap<Warning, u64>>,
     statuses: Vec<TargetStatus>,
+    /// With `[cluster]`: what each target counted here and hasn't sent to
+    /// the site's store yet, by minute.
+    outbox: HashMap<String, BTreeMap<u64, (u64, u64)>>,
+    /// Whether counts go to the site's store.
+    sharing: bool,
+    /// When every count was last read back from the store.
+    full_read_ms: u64,
+}
+
+/// What one target sends the site's store and reads back.
+pub struct SyncJob {
+    pub name: String,
+    pub id: String,
+    /// (minute, total, bad), oldest first.
+    pub adds: Vec<(u64, u64, u64)>,
+    /// First minute and hour to read back.
+    pub from: (u64, u64),
 }
 
 fn burn(total: u64, bad: u64, objective: f64) -> Option<f64> {
@@ -406,13 +470,24 @@ impl Evaluator {
         cfg: &Config,
         targets: &[SloTarget],
     ) -> Vec<SloEvent> {
+        self.count(now_ms, snap, cfg, targets);
+        self.check_all(now_ms, targets)
+    }
+
+    /// Sends counts to the site's store from now on (`[cluster]`).
+    pub fn share(&mut self) {
+        self.sharing = true;
+    }
+
+    /// Adds the traffic since the last check, to each target's counts and,
+    /// when sharing, to what is to be sent to the site's store.
+    pub fn count(&mut self, now_ms: u64, snap: &Snapshot, cfg: &Config, targets: &[SloTarget]) {
         let names: HashSet<&str> = targets.iter().map(|t| t.name.as_str()).collect();
         self.histories.retain(|n, _| names.contains(n.as_str()));
         self.last.retain(|n, _| names.contains(n.as_str()));
         self.firing.retain(|n, _| names.contains(n.as_str()));
+        self.outbox.retain(|n, _| names.contains(n.as_str()));
 
-        let mut events = Vec::new();
-        let mut statuses = Vec::new();
         for t in targets {
             let key = history_key(t);
             let h = self.histories.entry(t.name.clone()).or_default();
@@ -422,18 +497,98 @@ impl Evaluator {
                     ..History::default()
                 };
                 self.firing.remove(&t.name);
+                self.outbox.remove(&t.name);
             }
             let (total, bad) = totals(t, cfg, snap);
             match self.last.get(&t.name) {
                 Some((k, t0, b0)) if *k == key => {
-                    h.add(now_ms, total.saturating_sub(*t0), bad.saturating_sub(*b0));
+                    let (dt, db) = (total.saturating_sub(*t0), bad.saturating_sub(*b0));
+                    h.add(now_ms, dt, db);
+                    if self.sharing && dt + db > 0 {
+                        let out = self.outbox.entry(t.name.clone()).or_default();
+                        let slot = out.entry(now_ms / 60_000).or_default();
+                        slot.0 += dt;
+                        slot.1 += db;
+                        while out.len() > OUTBOX_LIMIT {
+                            out.pop_first();
+                        }
+                    }
                 }
                 // First sight: only the start line, or everything the
                 // route had before would land in this minute.
                 _ => h.add(now_ms, 0, 0),
             }
             self.last.insert(t.name.clone(), (key, total, bad));
+        }
+    }
 
+    /// What each target sends the site's store, and from when it reads
+    /// back: the recent minutes, or every count now and then.
+    pub fn sync_jobs(&mut self, now_ms: u64, targets: &[SloTarget]) -> Vec<SyncJob> {
+        let full = now_ms.saturating_sub(self.full_read_ms) >= FULL_READ_EVERY_MS;
+        let minute = now_ms / 60_000;
+        let hour = now_ms / 3_600_000;
+        targets
+            .iter()
+            .map(|t| {
+                let adds: Vec<(u64, u64, u64)> = self
+                    .outbox
+                    .get(&t.name)
+                    .map(|o| o.iter().map(|(m, (a, b))| (*m, *a, *b)).collect())
+                    .unwrap_or_default();
+                let from = if full {
+                    (
+                        minute.saturating_sub(MINUTES_KEPT - 1),
+                        hour.saturating_sub(t.window_days * 24),
+                    )
+                } else {
+                    // Counts sent now for older minutes are read back too.
+                    let oldest = adds.first().map_or(minute, |a| a.0);
+                    let m = oldest.min(minute.saturating_sub(RECENT_MINUTES));
+                    (
+                        m.max(minute.saturating_sub(MINUTES_KEPT - 1)),
+                        (m / 60).min(hour.saturating_sub(1)),
+                    )
+                };
+                SyncJob {
+                    name: t.name.clone(),
+                    id: fleet_id(t),
+                    adds,
+                    from,
+                }
+            })
+            .collect()
+    }
+
+    /// Takes what the store answered for one target: its counts are sent,
+    /// and each bucket read back holds every gateway's counts.
+    pub fn synced(&mut self, name: &str, read: &[(bool, u64, u64, u64)]) {
+        self.outbox.remove(name);
+        let Some(h) = self.histories.get_mut(name) else {
+            return;
+        };
+        for &(hour, at, total, bad) in read {
+            if hour {
+                set_in(&mut h.hours, at, total, bad);
+            } else {
+                set_in(&mut h.minutes, at, total, bad);
+            }
+        }
+    }
+
+    /// Every target was read back in full just now.
+    pub fn read_in_full(&mut self, now_ms: u64) {
+        self.full_read_ms = now_ms;
+    }
+
+    /// Checks every target. Returns the warnings that started or ended.
+    pub fn check_all(&mut self, now_ms: u64, targets: &[SloTarget]) -> Vec<SloEvent> {
+        let mut events = Vec::new();
+        let mut statuses = Vec::new();
+        for t in targets {
+            if !self.histories.contains_key(&t.name) {
+                continue;
+            }
             let (st, mut evs) = self.check(t, now_ms);
             statuses.push(st);
             events.append(&mut evs);
@@ -505,6 +660,7 @@ impl Evaluator {
                 exhausts_in_hours: exhausts,
                 since_ms,
                 email: t.email,
+                fleet_id: fleet_id(t),
                 delivery: String::new(),
             }
         };
@@ -580,6 +736,17 @@ impl Evaluator {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
+            unsent: self
+                .outbox
+                .iter()
+                .filter(|(_, o)| !o.is_empty())
+                .map(|(k, o)| {
+                    (
+                        k.clone(),
+                        o.iter().map(|(m, (t, b))| (*m, *t, *b)).collect(),
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -591,6 +758,14 @@ impl Evaluator {
                 self.histories.insert(name, h);
             }
         }
+        for (name, list) in saved.unsent {
+            let out = self.outbox.entry(name).or_default();
+            for (m, t, b) in list {
+                let slot = out.entry(m).or_default();
+                slot.0 += t;
+                slot.1 += b;
+            }
+        }
     }
 }
 
@@ -599,6 +774,10 @@ impl Evaluator {
 struct Saved {
     version: u32,
     targets: BTreeMap<String, History>,
+    /// With `[cluster]`: counts not yet sent to the site's store, as
+    /// (minute, total, bad).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unsent: BTreeMap<String, Vec<(u64, u64, u64)>>,
 }
 
 fn load(path: &str) -> Result<Option<Saved>, String> {
@@ -767,6 +946,14 @@ struct StoreInfo {
     error: Option<String>,
 }
 
+/// With `[cluster]`: how sharing counts with the site's store is going.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+struct FleetInfo {
+    #[serde(serialize_with = "ser_opt_ts")]
+    last_sync: Option<u64>,
+    error: Option<String>,
+}
+
 /// What the dashboard reads: each target's state and recent warnings.
 #[derive(Default)]
 pub struct Board {
@@ -779,6 +966,8 @@ struct BoardInner {
     history: VecDeque<SloEvent>,
     last_check_ms: Option<u64>,
     store: StoreInfo,
+    /// Set when counts are shared with the site's store.
+    fleet: Option<FleetInfo>,
 }
 
 impl Board {
@@ -831,6 +1020,7 @@ impl Board {
             "email": cfg.alerts.as_ref().is_some_and(|a| a.email.is_some()),
             "state_file": slo.is_some_and(|s| !s.state_file.is_empty()),
             "store": b.store,
+            "shared": b.fleet,
             "last_check": b.last_check_ms.map(|ms| crate::access_log::format_unix_millis(ms as i64)),
             "checks": CHECKS.iter().map(|c| serde_json::json!({
                 "warning": c.warning,
@@ -861,8 +1051,34 @@ fn log_event(e: &SloEvent) {
     let _ = writeln!(std::io::stdout().lock(), "{v}");
 }
 
-async fn send_queued(shared: Arc<Shared>, mut queue: tokio::sync::mpsc::Receiver<SloEvent>) {
+/// With `[cluster]`: whether this gateway is the one to email `e`. The
+/// first gateway of the site to record the warning's change sends it; when
+/// the store can't be reached every gateway does, as a warning sent twice
+/// beats one not sent.
+async fn first_to_tell(store: &crate::cluster::Store, e: &SloEvent) -> bool {
+    let key = format!("{}:note:{}", e.fleet_id, e.warning.as_str());
+    let change = match e.change {
+        Change::Firing => "firing",
+        Change::Resolved => "resolved",
+    };
+    store
+        .slo_note(&key, change, (e.window_days + 1) * 86400)
+        .await
+        .unwrap_or(true)
+}
+
+async fn send_queued(
+    shared: Arc<Shared>,
+    store: Option<crate::cluster::Store>,
+    mut queue: tokio::sync::mpsc::Receiver<SloEvent>,
+) {
     while let Some(e) = queue.recv().await {
+        if let Some(store) = &store
+            && !first_to_tell(store, &e).await
+        {
+            shared.slo.set_delivery(&e, "sent by another gateway");
+            continue;
+        }
         let outcome = crate::alerts::send_with_retries(
             &shared,
             &format!("reliability warning for {}", e.target),
@@ -883,6 +1099,53 @@ fn latencies(s: &SloConfig) -> Vec<u64> {
 /// runtime is current and sends the warnings.
 pub struct SloService {
     pub shared: Arc<Shared>,
+}
+
+/// Sends each target's new counts to the site's store and reads back the
+/// site's. A target whose call fails keeps its counts to send next time.
+async fn sync_fleet(
+    store: &crate::cluster::Store,
+    eval: &mut Evaluator,
+    targets: &[SloTarget],
+    now_ms: u64,
+) -> Result<(), String> {
+    let jobs = eval.sync_jobs(now_ms, targets);
+    let full = jobs
+        .iter()
+        .all(|j| j.from.0 <= (now_ms / 60_000).saturating_sub(MINUTES_KEPT - 1));
+    let keep = (MINUTES_KEPT * 60 + 120, (HOURS_KEPT + 24) * 3600);
+    let now = (now_ms / 60_000, now_ms / 3_600_000);
+    let mut error = None;
+    for j in jobs {
+        let mut chunks: Vec<&[(u64, u64, u64)]> = j.adds.chunks(SEND_CHUNK).collect();
+        let last = chunks.pop().unwrap_or(&[]);
+        let mut result = Ok(Vec::new());
+        // Earlier chunks read nothing back: only the current minute.
+        for c in chunks {
+            result = store.slo_sync(&j.id, c, keep, now, now).await;
+            if result.is_err() {
+                break;
+            }
+        }
+        if result.is_ok() {
+            result = store.slo_sync(&j.id, last, keep, j.from, now).await;
+        }
+        match result {
+            Ok(read) => eval.synced(&j.name, &read),
+            Err(e) => error = Some(e.to_string()),
+        }
+    }
+    match error {
+        None => {
+            if full {
+                eval.read_in_full(now_ms);
+            }
+            Ok(())
+        }
+        Some(e) => Err(format!(
+            "can't share counts with the site's store ({e}); this gateway counts its own traffic on top of what it last read, and sends it when the store is back"
+        )),
+    }
 }
 
 impl SloService {
@@ -909,8 +1172,15 @@ impl SloService {
 impl BackgroundService for SloService {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         let mut eval = Evaluator::default();
+        // With [cluster], the site's gateways count together.
+        let fleet = self.shared.cluster().map(|c| c.store_for("slo:"));
+        if fleet.is_some() {
+            eval.share();
+            self.shared.slo.lock().fleet = Some(FleetInfo::default());
+        }
+        let notes = self.shared.cluster().map(|c| c.store_for("slo:"));
         let (tx, rx) = tokio::sync::mpsc::channel(HISTORY_LIMIT);
-        let sender = tokio::spawn(send_queued(Arc::clone(&self.shared), rx));
+        let sender = tokio::spawn(send_queued(Arc::clone(&self.shared), notes, rx));
         // The state file read last, and when the counts were last written.
         let mut loaded = String::new();
         let mut saved_ms = 0u64;
@@ -945,7 +1215,30 @@ impl BackgroundService for SloService {
                     self.shared.stats.set_slo_latencies(&latencies(cfg));
                     let now_ms = crate::access_log::now_ms();
                     let snap = self.shared.stats.snapshot();
-                    let events = eval.observe(now_ms, &snap, &rt.cfg, &cfg.targets);
+                    eval.count(now_ms, &snap, &rt.cfg, &cfg.targets);
+                    if let Some(store) = &fleet {
+                        let r = sync_fleet(store, &mut eval, &cfg.targets, now_ms).await;
+                        let mut b = self.shared.slo.lock();
+                        let info = b.fleet.get_or_insert_with(FleetInfo::default);
+                        match r {
+                            Ok(()) => {
+                                if info.error.is_some() {
+                                    log::warn!(
+                                        "reliability targets: sharing counts with the site's store again"
+                                    );
+                                }
+                                info.last_sync = Some(now_ms);
+                                info.error = None;
+                            }
+                            Err(m) => {
+                                if info.error.is_none() {
+                                    log::warn!("reliability targets: {m}");
+                                }
+                                info.error = Some(m);
+                            }
+                        }
+                    }
+                    let events = eval.check_all(now_ms, &cfg.targets);
                     {
                         let mut b = self.shared.slo.lock();
                         b.targets = eval.status().to_vec();
@@ -1041,6 +1334,113 @@ mod tests {
 
     const MIN: u64 = 60_000;
     const T0: u64 = 1_800_000_000_000;
+
+    /// One gateway of a site: its own counters and its own evaluator,
+    /// sharing counts through the store.
+    struct Gw {
+        stats: Stats,
+        eval: Evaluator,
+    }
+
+    impl Gw {
+        fn new() -> Gw {
+            let mut eval = Evaluator::default();
+            eval.share();
+            Gw {
+                stats: Stats::new(),
+                eval,
+            }
+        }
+
+        async fn tick(
+            &mut self,
+            store: &crate::cluster::Store,
+            now: u64,
+            ts: &[SloTarget],
+        ) -> (Result<(), String>, Vec<SloEvent>) {
+            self.eval.count(now, &self.stats.snapshot(), &cfg(), ts);
+            let r = sync_fleet(store, &mut self.eval, ts, now).await;
+            let ev = self.eval.check_all(now, ts);
+            (r, ev)
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_gateways_count_together_and_catch_up() {
+        let Some((addr, _guard)) = crate::cluster::tests::redis_server() else {
+            return;
+        };
+        let store = |_| crate::cluster::Store::new(&addr, None, "slo:");
+        let (s1, s2) = (store(1), store(2));
+        let ts = [target("t")];
+        let (mut g1, mut g2) = (Gw::new(), Gw::new());
+        g1.tick(&s1, T0, &ts).await.0.unwrap();
+        g2.tick(&s2, T0, &ts).await.0.unwrap();
+        for _ in 0..30 {
+            hit(&g1.stats, "a", 200, 1.0);
+        }
+        for _ in 0..10 {
+            hit(&g2.stats, "a", 500, 1.0);
+        }
+        g1.tick(&s1, T0 + 30_000, &ts).await.0.unwrap();
+        let (r, events2) = g2.tick(&s2, T0 + 31_000, &ts).await;
+        r.unwrap();
+        // g2 read after g1 sent: it sees both; g1 sees both on its next check.
+        assert_eq!(
+            (g2.eval.status()[0].requests, g2.eval.status()[0].bad),
+            (40, 10)
+        );
+        let (_, events) = g1.tick(&s1, T0 + 60_000, &ts).await;
+        assert_eq!(
+            (g1.eval.status()[0].requests, g1.eval.status()[0].bad),
+            (40, 10)
+        );
+        // 25% bad against a 1% budget: fast burn, on both gateways.
+        assert!(events.iter().any(|e| e.warning == Warning::FastBurn));
+        let fast = |ev: &[SloEvent]| ev.iter().find(|e| e.warning == Warning::FastBurn).cloned();
+        let (e1, e2) = (fast(&events).unwrap(), fast(&events2).unwrap());
+        // Only the first gateway to record the warning emails it.
+        assert!(first_to_tell(&s1, &e1).await);
+        assert!(!first_to_tell(&s2, &e2).await);
+
+        // The store goes away: g1 keeps counting and keeps what to send.
+        let down = crate::cluster::Store::new("127.0.0.1:1", None, "slo:");
+        for _ in 0..5 {
+            hit(&g1.stats, "a", 200, 1.0);
+        }
+        let (r, _) = g1.tick(&down, T0 + 90_000, &ts).await;
+        assert!(r.unwrap_err().contains("can't share counts"));
+        assert_eq!(g1.eval.status()[0].requests, 45);
+        assert_eq!(g1.eval.outbox["t"].values().map(|c| c.0).sum::<u64>(), 5);
+        // Back: the late counts reach the store, and g2 reads them.
+        g1.tick(&s1, T0 + 120_000, &ts).await.0.unwrap();
+        assert!(!g1.eval.outbox.contains_key("t"));
+        g2.tick(&s2, T0 + 121_000, &ts).await.0.unwrap();
+        assert_eq!(g2.eval.status()[0].requests, 45);
+    }
+
+    #[test]
+    fn unsent_counts_survive_a_restart() {
+        let mut e = Evaluator::default();
+        e.share();
+        let s = Stats::new();
+        let ts = [target("t")];
+        e.count(T0, &s.snapshot(), &cfg(), &ts);
+        hit(&s, "a", 200, 1.0);
+        e.count(T0 + MIN, &s.snapshot(), &cfg(), &ts);
+        let saved: Saved =
+            serde_json::from_slice(&serde_json::to_vec(&e.saved()).unwrap()).unwrap();
+        let mut back = Evaluator::default();
+        back.share();
+        back.restore(saved);
+        let jobs = back.sync_jobs(T0 + 2 * MIN, &ts);
+        assert_eq!(jobs[0].adds, vec![((T0 + MIN) / MIN, 1, 0)]);
+        // The first sync reads everything; later ones the recent minutes.
+        assert!(jobs[0].from.0 <= (T0 + 2 * MIN) / MIN - 360);
+        back.read_in_full(T0 + 2 * MIN);
+        let jobs = back.sync_jobs(T0 + 3 * MIN, &ts);
+        assert_eq!(jobs[0].from.0, (T0 + 3 * MIN) / MIN - RECENT_MINUTES);
+    }
 
     #[test]
     fn budget_counts_5xx_and_slow_requests() {
@@ -1311,6 +1711,7 @@ mod tests {
             exhausts_in_hours: Some(38.9),
             since_ms: T0,
             email: true,
+            fleet_id: String::new(),
             delivery: String::new(),
         };
         let m = email_for(&cfg, &e, "gw");

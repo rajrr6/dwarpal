@@ -8,6 +8,8 @@
 #   site dr:   one gateway and a store, the standby
 #
 # 1. A change made on one main gateway reaches the other and the dr site.
+# 1b. An answer one main gateway caches is a hit on the other, and a
+#     purge on one empties both.
 # 2. The dr site refuses changes of its own.
 # 3. Site main is lost (store and gateways stopped); dr is promoted with
 #    `dwarpal cluster promote` and takes changes.
@@ -135,6 +137,25 @@ assert names == ["dr1", "main1", "main2"], names
 assert v["role"] == "standby" and v["in_sync"], v
 PY
 echo "ok: all three gateways run version $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$work/out")"
+
+say "1b. the response cache is shared by main1 and main2"
+code=$(admin 19101 PUT routes/cached '{"name":"cached","path_prefix":"/cached","upstream":"app","cache":{"ttl_secs":60}}')
+[ "$code" = 200 ] || fail "PUT cached route answered $code: $(cat "$work/out")"
+until_ok "curl -sf http://127.0.0.1:18102/cached/warm" "main2 did not pick up the cached route"
+xcache() { curl -s -o /dev/null -D - -H 'host: shop.example' "http://127.0.0.1:$1$2" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-cache"{print $2}'; }
+[ "$(xcache 18101 /cached/page)" = MISS ] || fail "main1's first request was not a miss"
+# Wait for the copy before asking main2, or main2 would fetch it itself.
+# The same Host on both, as behind a load balancer: it is part of the key.
+copied() {
+  admin 19102 GET cache >/dev/null
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["shared"]; assert any(r["route"]=="cached" and r["from_fleet"]>=1 for r in d["routes"])' "$work/out"
+}
+until_ok copied "main2 did not get main1's cached answer: $(cat "$work/out")"
+[ "$(xcache 18102 /cached/page)" = HIT ] || fail "main2 did not answer from main1's copy"
+code=$(admin 19102 POST cache/purge '{"route":"cached"}')
+[ "$code" = 200 ] || fail "purge on main2 answered $code"
+until_ok "[ \"\$(xcache 18101 /cached/page)\" = MISS ]" "the purge on main2 did not reach main1"
+echo "ok: a page fetched through main1 was a hit on main2, and main2's purge emptied main1"
 
 say "2. the standby refuses changes"
 code=$(admin 19201 PUT routes/nope "$(route nope /nope)")

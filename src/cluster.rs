@@ -73,6 +73,57 @@ redis.call('ZADD', KEYS[2], now + ttl, ARGV[5]) \
 redis.call('PEXPIRE', KEYS[2], ttl) \
 return 'OK'";
 
+/// Adds one gateway's new counts to a reliability target's minute and
+/// hour counts, then reads back every gateway's counts from the given
+/// minute and hour on. KEYS[1] is the target's key start. ARGV: minutes
+/// kept, hours kept (in seconds of TTL), the first minute and hour to
+/// read, the current minute and hour, then (minute, total, bad) triples.
+/// Answers `unit, at, total, bad` flat, unit 0 for a minute, 1 for an hour.
+const SLO_SYNC: &str = "local k = KEYS[1] \
+local mttl = tonumber(ARGV[1]) local httl = tonumber(ARGV[2]) \
+local mfrom = tonumber(ARGV[3]) local hfrom = tonumber(ARGV[4]) \
+local mnow = tonumber(ARGV[5]) local hnow = tonumber(ARGV[6]) \
+for i = 7, #ARGV, 3 do \
+  local m = tonumber(ARGV[i]) local t = tonumber(ARGV[i+1]) local b = tonumber(ARGV[i+2]) \
+  local h = math.floor(m / 60) \
+  if (mnow - m) * 60 < mttl then \
+    local mk = k .. 'm:' .. m \
+    redis.call('HINCRBY', mk, 't', t) redis.call('HINCRBY', mk, 'b', b) \
+    redis.call('EXPIRE', mk, mttl) \
+  end \
+  local hk = k .. 'h:' .. h \
+  redis.call('HINCRBY', hk, 't', t) redis.call('HINCRBY', hk, 'b', b) \
+  redis.call('EXPIRE', hk, httl) \
+end \
+local out = {} \
+for m = mfrom, mnow do \
+  local v = redis.call('HMGET', k .. 'm:' .. m, 't', 'b') \
+  if v[1] then table.insert(out, 0) table.insert(out, m) \
+    table.insert(out, tonumber(v[1])) table.insert(out, tonumber(v[2] or 0)) end \
+end \
+for h = hfrom, hnow do \
+  local v = redis.call('HMGET', k .. 'h:' .. h, 't', 'b') \
+  if v[1] then table.insert(out, 1) table.insert(out, h) \
+    table.insert(out, tonumber(v[1])) table.insert(out, tonumber(v[2] or 0)) end \
+end \
+return out";
+
+/// Records that a reliability warning started (ARGV[1] `firing`) or ended
+/// (`resolved`), and answers 1 when that is news: the first gateway to
+/// see it is the one that sends the email.
+const SLO_NOTE: &str = "local v = redis.call('GET', KEYS[1]) or 'resolved' \
+if v == ARGV[1] then return 0 end \
+redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2])) \
+return 1";
+
+/// Keeps a cached answer for other gateways and tells them of it:
+/// KEYS[1] the answer's key, KEYS[2] the notice list. ARGV: the answer,
+/// its TTL in ms, the notice list's length, then the notice's fields.
+const CACHE_PUT: &str = "redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2])) \
+local f = {} \
+for i = 4, #ARGV do table.insert(f, ARGV[i]) end \
+return redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[3], '*', unpack(f))";
+
 /// What [`Store::claim`] found.
 pub(crate) enum Claim {
     Claimed,
@@ -186,7 +237,8 @@ impl Conn {
                     if n < 0 {
                         return Ok(Value::Nil);
                     }
-                    if depth > 2 || n > 100_000 {
+                    // XREAD nests five deep: streams, entries, fields.
+                    if depth > 4 || n > 100_000 {
                         return Err(bad());
                     }
                     let mut items = Vec::with_capacity(n as usize);
@@ -419,6 +471,219 @@ impl Store {
             .map(|_| ())
     }
 
+    /// Sends one gateway's new counts for a reliability target and reads
+    /// back every gateway's; see [`SLO_SYNC`]. `adds` are (minute, total,
+    /// bad). Answers (is hour, at, total, bad).
+    pub(crate) async fn slo_sync(
+        &self,
+        id: &str,
+        adds: &[(u64, u64, u64)],
+        keep: (u64, u64),
+        from: (u64, u64),
+        now: (u64, u64),
+    ) -> io::Result<Vec<(bool, u64, u64, u64)>> {
+        let mut args: Vec<Vec<u8>> = vec![
+            b"EVAL".to_vec(),
+            SLO_SYNC.as_bytes().to_vec(),
+            b"1".to_vec(),
+            self.key(&format!("{id}:")),
+        ];
+        for n in [keep.0, keep.1, from.0, from.1, now.0, now.1] {
+            args.push(n.to_string().into_bytes());
+        }
+        for (m, t, b) in adds {
+            for n in [m, t, b] {
+                args.push(n.to_string().into_bytes());
+            }
+        }
+        let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
+        let Value::Array(items) = self.call(&refs).await? else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected reply",
+            ));
+        };
+        let num = |v: &Value| match v {
+            Value::Int(n) if *n >= 0 => Some(*n as u64),
+            _ => None,
+        };
+        let mut out = Vec::with_capacity(items.len() / 4);
+        for c in items.chunks(4) {
+            match c {
+                [u, a, t, b] => match (num(u), num(a), num(t), num(b)) {
+                    (Some(u), Some(a), Some(t), Some(b)) => out.push((u == 1, a, t, b)),
+                    _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad count")),
+                },
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad count")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records a warning's change for the whole site; true when no other
+    /// gateway recorded it first. See [`SLO_NOTE`].
+    pub(crate) async fn slo_note(
+        &self,
+        key: &str,
+        change: &str,
+        ttl_secs: u64,
+    ) -> io::Result<bool> {
+        let ttl = ttl_secs.max(1).to_string();
+        let r = self
+            .call(&[
+                b"EVAL",
+                SLO_NOTE.as_bytes(),
+                b"1",
+                &self.key(key),
+                change.as_bytes(),
+                ttl.as_bytes(),
+            ])
+            .await?;
+        Ok(r == Value::Int(1))
+    }
+
+    /// Keeps `value` under `key` for `ttl_ms` and adds a notice of it, made
+    /// of `fields`, to the list `log` (trimmed to about `log_len`).
+    pub(crate) async fn put_and_tell(
+        &self,
+        key: &str,
+        value: &[u8],
+        ttl_ms: u64,
+        log: &str,
+        log_len: usize,
+        fields: &[(&str, &[u8])],
+    ) -> io::Result<()> {
+        let ttl = ttl_ms.max(1).to_string();
+        let len = log_len.to_string();
+        let (k, l) = (self.key(key), self.key(log));
+        let mut args: Vec<&[u8]> = vec![
+            b"EVAL",
+            CACHE_PUT.as_bytes(),
+            b"2",
+            &k,
+            &l,
+            value,
+            ttl.as_bytes(),
+            len.as_bytes(),
+        ];
+        for (n, v) in fields {
+            args.push(n.as_bytes());
+            args.push(v);
+        }
+        self.call(&args).await.map(|_| ())
+    }
+
+    /// Adds a notice with no value to the list `log`.
+    pub(crate) async fn tell(
+        &self,
+        log: &str,
+        log_len: usize,
+        fields: &[(&str, &[u8])],
+    ) -> io::Result<()> {
+        let len = log_len.to_string();
+        let l = self.key(log);
+        let mut args: Vec<&[u8]> = vec![b"XADD", &l, b"MAXLEN", b"~", len.as_bytes(), b"*"];
+        for (n, v) in fields {
+            args.push(n.as_bytes());
+            args.push(v);
+        }
+        self.call(&args).await.map(|_| ())
+    }
+
+    /// The id of the newest notice in `log`, or `0-0` when it is empty.
+    pub(crate) async fn newest(&self, log: &str) -> io::Result<String> {
+        let l = self.key(log);
+        match self
+            .call(&[b"XREVRANGE", &l, b"+", b"-", b"COUNT", b"1"])
+            .await?
+        {
+            Value::Array(items) => match items.first() {
+                Some(Value::Array(e)) => match e.first() {
+                    Some(Value::Bytes(id)) => Ok(String::from_utf8_lossy(id).into_owned()),
+                    _ => Ok("0-0".into()),
+                },
+                _ => Ok("0-0".into()),
+            },
+            _ => Ok("0-0".into()),
+        }
+    }
+
+    /// Notices in `log` after `after`, waiting up to `block_ms` for one.
+    /// Each is its id and its fields.
+    pub(crate) async fn notices(
+        &self,
+        log: &str,
+        after: &str,
+        block_ms: u64,
+        count: usize,
+    ) -> io::Result<Vec<(String, Vec<(String, Vec<u8>)>)>> {
+        let l = self.key(log);
+        let block = block_ms.to_string();
+        let count = count.to_string();
+        let r = self
+            .call(&[
+                b"XREAD",
+                b"COUNT",
+                count.as_bytes(),
+                b"BLOCK",
+                block.as_bytes(),
+                b"STREAMS",
+                &l,
+                after.as_bytes(),
+            ])
+            .await?;
+        let mut out = Vec::new();
+        let Value::Array(streams) = r else {
+            return Ok(out);
+        };
+        for s in streams {
+            let Value::Array(s) = s else { continue };
+            let Some(Value::Array(entries)) = s.get(1) else {
+                continue;
+            };
+            for e in entries {
+                let Value::Array(e) = e else { continue };
+                let (Some(Value::Bytes(id)), Some(Value::Array(f))) = (e.first(), e.get(1)) else {
+                    continue;
+                };
+                let fields = f
+                    .chunks(2)
+                    .filter_map(|p| match p {
+                        [Value::Bytes(n), Value::Bytes(v)] => {
+                            Some((String::from_utf8_lossy(n).into_owned(), v.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                out.push((String::from_utf8_lossy(id).into_owned(), fields));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The values of `keys`, `None` for each that is gone.
+    pub(crate) async fn get_many(&self, keys: &[String]) -> io::Result<Vec<Option<Vec<u8>>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let full: Vec<Vec<u8>> = keys.iter().map(|k| self.key(k)).collect();
+        let mut args: Vec<&[u8]> = vec![b"MGET"];
+        args.extend(full.iter().map(|k| k.as_slice()));
+        match self.call(&args).await? {
+            Value::Array(items) => Ok(items
+                .into_iter()
+                .map(|v| match v {
+                    Value::Bytes(b) => Some(b),
+                    _ => None,
+                })
+                .collect()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected reply",
+            )),
+        }
+    }
+
     async fn tag(&self) -> io::Result<Option<String>> {
         match self.call(&[b"GET", &self.key("tag")]).await? {
             Value::Bytes(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
@@ -602,6 +867,19 @@ impl Cluster {
         })
     }
 
+    /// HMAC-SHA256 of `data` with the fleet's secret, for what gateways
+    /// pass each other through the store.
+    pub(crate) fn seal(&self, data: &[u8]) -> Vec<u8> {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.secret);
+        ring::hmac::sign(&key, data).as_ref().to_vec()
+    }
+
+    /// Whether `tag` is [`Cluster::seal`] of `data`.
+    pub(crate) fn sealed(&self, data: &[u8], tag: &[u8]) -> bool {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.secret);
+        ring::hmac::verify(&key, data, tag).is_ok()
+    }
+
     pub fn node(&self) -> &str {
         &self.node
     }
@@ -609,15 +887,17 @@ impl Cluster {
     /// Connections to this site's store for idempotency keys, apart from
     /// the config sync's own.
     pub(crate) fn key_stores(&self, n: usize) -> Vec<Store> {
-        (0..n)
-            .map(|_| {
-                Store::new(
-                    &self.cfg.store,
-                    self.own.password.clone(),
-                    &format!("{}idem:", self.cfg.key_prefix),
-                )
-            })
-            .collect()
+        (0..n).map(|_| self.store_for("idem:")).collect()
+    }
+
+    /// A new connection to this site's store, for keys that start with
+    /// `part` after the fleet's prefix.
+    pub(crate) fn store_for(&self, part: &str) -> Store {
+        Store::new(
+            &self.cfg.store,
+            self.own.password.clone(),
+            &format!("{}{part}", self.cfg.key_prefix),
+        )
     }
 
     pub fn view(&self) -> View {
@@ -1189,6 +1469,78 @@ pub mod tests {
     use super::*;
     use crate::runtime::Runtime;
     use std::collections::HashMap;
+
+    /// A real Redis server on a free port, for tests of the Lua scripts
+    /// and streams, or `None` (the test then passes without running) when
+    /// `redis-server` isn't installed. CI's fleet job installs it. The
+    /// server stops when the returned guard is dropped.
+    pub fn redis_server() -> Option<(String, RedisGuard)> {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .ok()?
+            .local_addr()
+            .ok()?
+            .port();
+        let child = std::process::Command::new("redis-server")
+            .args([
+                "--port",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+                "--save",
+                "",
+            ])
+            .args(["--appendonly", "no"])
+            .stdout(std::process::Stdio::null())
+            .spawn();
+        let Ok(child) = child else {
+            eprintln!("redis-server is not installed; skipping");
+            return None;
+        };
+        let addr = format!("127.0.0.1:{port}");
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(&addr).is_ok() {
+                return Some((addr, RedisGuard(child)));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("redis-server did not start");
+    }
+
+    pub struct RedisGuard(std::process::Child);
+
+    impl Drop for RedisGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_notices_and_values_round_trip() {
+        let Some((addr, _guard)) = redis_server() else {
+            return;
+        };
+        let s = Store::new(&addr, None, "t:");
+        assert_eq!(s.newest("log").await.unwrap(), "0-0");
+        s.put_and_tell("e:1", b"one", 60_000, "log", 100, &[("k", b"1")])
+            .await
+            .unwrap();
+        let first = s.newest("log").await.unwrap();
+        s.tell("log", 100, &[("p", b"r")]).await.unwrap();
+        let all = s.notices("log", "0-0", 10, 10).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].0, first);
+        assert_eq!(all[0].1, vec![("k".to_string(), b"1".to_vec())]);
+        let after = s.notices("log", &first, 10, 10).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            s.get_many(&["e:1".into(), "e:2".into()]).await.unwrap(),
+            vec![Some(b"one".to_vec()), None]
+        );
+        // Nothing new: the read waits its block time and finds none.
+        let last = &all[1].0;
+        assert!(s.notices("log", last, 50, 10).await.unwrap().is_empty());
+    }
 
     /// An in-memory store that speaks enough of the protocol for this
     /// module: GET, SET, HSET, HGETALL, HDEL, AUTH and the CAS script.
