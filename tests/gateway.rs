@@ -4918,6 +4918,215 @@ openapi = {{ spec = "pets", mode = "report" }}
     );
 }
 
+#[test]
+fn openapi_checks_responses_core() {
+    openapi_checks_responses("core");
+}
+
+#[test]
+fn openapi_checks_responses_pingora() {
+    openapi_checks_responses("pingora");
+}
+
+/// A keep-alive backend whose answer depends on the pet asked for:
+/// `/pets/1` fits the spec below, the others each break it one way.
+fn start_pets_backend() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    buf.drain(..end + 4);
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let id = path.rsplit('/').next().unwrap_or("");
+                    let (status, ct, trace, body) = match id {
+                        "1" => (
+                            "200 OK",
+                            "application/json",
+                            true,
+                            r#"{"id":1,"name":"Rex"}"#,
+                        ),
+                        "2" => ("200 OK", "application/json", true, r#"{"id":"two"}"#),
+                        "3" => ("302 Found", "application/json", true, "{}"),
+                        "4" => ("200 OK", "text/plain", true, "Rex"),
+                        "5" => (
+                            "200 OK",
+                            "application/json",
+                            false,
+                            r#"{"id":5,"name":"Tom"}"#,
+                        ),
+                        "6" => (
+                            "404 Not Found",
+                            "application/json",
+                            true,
+                            r#"{"code":"gone"}"#,
+                        ),
+                        _ => (
+                            "500 Internal Server Error",
+                            "application/json",
+                            true,
+                            r#"{"oops":1}"#,
+                        ),
+                    };
+                    let resp = if id == "7" {
+                        // Chunked, and wrong.
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Trace: 7\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"id\"\r\n6\r\n:true}\r\n0\r\n\r\n".to_string()
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\n{}Content-Length: {}\r\n\r\n{body}",
+                            if trace { "X-Trace: abc\r\n" } else { "" },
+                            body.len()
+                        )
+                    };
+                    if s.write_all(resp.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Answers checked against a spec: in enforce mode, a status, header or
+/// content type the spec lacks becomes a 502; a body that does not fit is
+/// let through and reported, as in report mode.
+fn openapi_checks_responses(engine: &str) {
+    const SPEC: &str = r##"{"openapi":"3.0.3","info":{"title":"Pets","version":"1"},
+      "components":{"schemas":{"Pet":{"type":"object","required":["id","name"],
+        "properties":{"id":{"type":"integer"},"name":{"type":"string"},
+        "secret":{"type":"string","writeOnly":true}}}}},
+      "paths":{"/pets/{id}":{"get":{"responses":{
+        "200":{"headers":{"X-Trace":{"required":true,"schema":{"type":"string"}}},
+          "content":{"application/json":{"schema":{"$ref":"#/components/schemas/Pet"}}}},
+        "4XX":{"content":{"application/json":{"schema":{"type":"object","required":["code"]}}}}}}}}}"##;
+    let backend = start_pets_backend();
+    let inline = SPEC.replace('\n', " ").replace('\'', "");
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "pets"
+targets = ["127.0.0.1:{backend}"]
+health_check_interval_secs = 0
+
+[[openapi]]
+name = "pets"
+inline = '{inline}'
+
+[[route]]
+name = "pets"
+path_prefix = "/pets"
+upstream = "pets"
+openapi = {{ spec = "pets", responses = "enforce" }}
+
+[[openapi]]
+name = "pets-r"
+inline = '{inline}'
+base_path = "/report"
+
+[[route]]
+name = "pets-report"
+path_prefix = "/report"
+upstream = "pets"
+openapi = {{ spec = "pets-r", mode = "report", responses = "report" }}
+"#
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+
+    for (path, status, note) in [
+        ("/pets/1", 200, "fits"),
+        ("/pets/2", 200, "body misfit is let through"),
+        ("/pets/3", 502, "302 is not listed"),
+        ("/pets/4", 502, "text/plain is not listed"),
+        ("/pets/5", 502, "x-trace missing"),
+        ("/pets/6", 404, "4XX fits"),
+        ("/pets/9", 502, "500 is not listed"),
+        ("/pets/7", 200, "chunked body misfit is let through"),
+    ] {
+        let r = request(gw.port, "GET", path, &[]).unwrap();
+        assert_eq!(r.status, status, "{path} ({note}): {}", r.body);
+        if status == 502 {
+            assert!(
+                r.body.contains("response_not_in_spec"),
+                "{path}: {}",
+                r.body
+            );
+            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+            let msg = v["message"].as_str().unwrap();
+            assert!(
+                !msg.contains("x-trace") && !msg.contains("302"),
+                "details stay out: {msg}"
+            );
+        }
+    }
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    let v: serde_json::Value =
+        serde_json::from_str(&request(gw.admin, "GET", "/api/openapi", &h).unwrap().body).unwrap();
+    let spec = |v: &serde_json::Value, n: &str| {
+        v["specs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == n)
+            .cloned()
+            .unwrap()
+    };
+    let pets = spec(&v, "pets");
+    let st = &pets["stats"];
+    assert_eq!(st["responses"]["refused"], 4, "{st}");
+    assert_eq!(st["responses"]["reported"], 2, "{st}");
+    assert_eq!(st["responses"]["passed"], 2, "{st}");
+    let recent = st["recent"].as_array().unwrap();
+    assert!(
+        recent.iter().any(|r| r["kind"] == "response"
+            && r["path"] == "/pets/2"
+            && r["message"]
+                .as_str()
+                .unwrap()
+                .contains("body.id: must be an integer")),
+        "{st}"
+    );
+    assert!(
+        recent
+            .iter()
+            .any(|r| r["kind"] == "response" && r["path"] == "/pets/7"),
+        "{st}"
+    );
+    assert!(
+        recent.iter().any(|r| r["path"] == "/pets/5"
+            && r["refused"] == true
+            && r["message"]
+                .as_str()
+                .unwrap()
+                .contains("'x-trace' is required")),
+        "{st}"
+    );
+
+    // Report mode lets every answer through.
+    for id in ["3", "4", "5"] {
+        let r = request(gw.port, "GET", &format!("/report/pets/{id}"), &[]).unwrap();
+        assert_ne!(r.status, 502, "report /{id}: {}", r.body);
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&request(gw.admin, "GET", "/api/openapi", &h).unwrap().body).unwrap();
+    let r = spec(&v, "pets-r");
+    assert_eq!(r["stats"]["responses"]["reported"], 3, "{r}");
+    assert_eq!(r["stats"]["responses"]["refused"], 0, "{r}");
+    assert_eq!(pets["routes"][0]["responses"], "enforce");
+}
+
 /// A keep-alive backend for the response cache: answers each GET with a
 /// count, `max-age=1` under `/short`, `no-store` under `/nostore`, and
 /// with 500 while `failing` is set.

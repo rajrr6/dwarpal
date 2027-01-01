@@ -48,6 +48,10 @@ struct ImportBody {
     /// `report`, `enforce`, or missing for routes only.
     #[serde(default)]
     validate: Option<Mode>,
+    /// Check answers too: `report`, `enforce`, or missing for requests
+    /// only.
+    #[serde(default)]
+    responses: Option<Mode>,
     #[serde(default)]
     auth: Option<crate::config::AuthMode>,
 }
@@ -112,6 +116,7 @@ fn routes_from(name: &str, spec: &Spec, b: &SpecBody) -> Result<Vec<RouteConfig>
             layout: i.layout,
             project: i.project.clone(),
             validate: i.validate,
+            responses: i.responses,
             base_path: None,
             auth: i.auth,
         },
