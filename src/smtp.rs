@@ -447,8 +447,7 @@ mod tests {
         let der = ck.cert.der().clone();
         let key =
             rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::certs::crypto_provider());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der.clone()).unwrap();
         let client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))

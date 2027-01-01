@@ -21,7 +21,8 @@
 # STEP (10s per capacity step), NO_BASELINE (set: skip the capacity steps
 # straight to the upstream), P99_MS (50, the latency a step must stay
 # under), SPIKE_CONNECTIONS (2048), SOAK (10m), SOAK_PIECE (10m), SOAK_RATE (20000),
-# ACCESS_LOG (where the access log goes, default /dev/null), OUT.
+# ACCESS_LOG (where the access log goes, default /dev/null), ENGINE (core,
+# the default, or pingora: run every test on the Pingora engine), OUT.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -39,6 +40,7 @@ SOAK=${SOAK:-10m}
 SOAK_RATE=${SOAK_RATE:-20000}
 SOAK_PIECE=${SOAK_PIECE:-10m}
 ACCESS_LOG=${ACCESS_LOG:-/dev/null}
+ENGINE=${ENGINE:-core}
 OUT=${OUT:-results/$(date -u +%Y%m%dT%H%M%SZ)}
 UPSTREAM_IMAGE=nginx:1.29.8-alpine
 
@@ -56,6 +58,8 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 WORK=$(mktemp -d)
 GW_PID=""
+# The same config, on the engine asked for.
+sed "s/^threads = 2$/threads = 2\nengine = \"$ENGINE\"/" gateway.toml > "$WORK/gateway.toml"
 
 # Background subshells (the reloader, the failover timer) can run the EXIT
 # trap when they are stopped; only the script itself may clean up.
@@ -91,7 +95,7 @@ wait_for() {
 
 # --- the gateway: a host process, pinned, so /proc shows its memory -----
 start_gateway() {
-    taskset -c "$GATEWAY_CPUS" "$DWARPAL_BIN" run --config gateway.toml > "$ACCESS_LOG" 2> "$OUT/gateway.stderr" &
+    taskset -c "$GATEWAY_CPUS" "$DWARPAL_BIN" run --config "$WORK/gateway.toml" > "$ACCESS_LOG" 2> "$OUT/gateway.stderr" &
     GW_PID=$!
     wait_for "$GW/api/" "${KEY[@]}"
     wait_for "$GW/bare/"
@@ -148,6 +152,7 @@ warm() { taskset -c "$LOADGEN_CPUS" oha --no-tui --output-format quiet -z 3s -c 
     echo "p99_ms: $P99_MS"
     echo "spike_connections: $SPIKE_CONNECTIONS"
     echo "access_log: $ACCESS_LOG"
+    echo "engine: $ENGINE"
 } > "$OUT/env.txt"
 
 start_upstream 1 9100

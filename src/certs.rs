@@ -9,7 +9,7 @@
 //! ask [`CertResolver`] for the certificate on every handshake, so a new
 //! one is used from the next connection on, with no restart.
 
-use crate::config::{AcmeChallenge, AcmeConfig, ServerTls};
+use crate::config::{AcmeChallenge, AcmeConfig, KeyExchange, ServerTls};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use rustls::pki_types::pem::PemObject;
@@ -100,6 +100,63 @@ fn invalid(what: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
+/// The crypto provider for TLS connections Dwarpal makes: ring, with its
+/// key exchanges fastest first (X25519, P-256, P-384). A rustls client
+/// sends a key share only for its first group, and rustls 0.23.49 lists
+/// P-384 first in ring's defaults.
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::ring::kx_group;
+    #[allow(deprecated)]
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    provider
+}
+
+/// The crypto provider for TLS connections Dwarpal takes: ring, with only
+/// the key exchanges in `groups` (`[server.tls] key_exchange`).
+///
+/// A rustls 0.23.49 server ranks P-384 above X25519 and P-256 whatever the
+/// provider's order, so with P-384 on offer it picks P-384 for every client
+/// that lists it, as browsers, curl and OpenSSL do: about a millisecond of
+/// CPU per handshake in ring's generic big-number code, against tens of
+/// microseconds for X25519, and a second round trip when the client sent
+/// no P-384 key share. New HTTPS connections ran at half NGINX's rate on
+/// twice its CPU. Leaving P-384 out by default fixes that.
+pub fn server_crypto_provider(groups: &[KeyExchange]) -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::ring::kx_group;
+    let mut provider = crypto_provider();
+    provider.kx_groups = groups
+        .iter()
+        .map(|g| match g {
+            KeyExchange::X25519 => kx_group::X25519,
+            KeyExchange::P256 => kx_group::SECP256R1,
+            KeyExchange::P384 => kx_group::SECP384R1,
+        })
+        .collect();
+    provider
+}
+
+/// The process-wide default provider, for the TLS listeners Pingora builds
+/// (the main one on the Pingora engine; admin, portal and metrics over TLS
+/// on both engines): the `[server.tls] key_exchange` groups, or X25519 and
+/// P-256 without `[server.tls]`.
+///
+/// Pingora's upstream connector takes the same default, so on the Pingora
+/// engine TLS to upstreams offers only these groups too; the core engine's
+/// upstream TLS uses [`crypto_provider`] with all three.
+pub fn process_crypto_provider(tls: Option<&ServerTls>) -> rustls::crypto::CryptoProvider {
+    match tls {
+        Some(t) => server_crypto_provider(&t.key_exchange),
+        None => server_crypto_provider(&[KeyExchange::X25519, KeyExchange::P256]),
+    }
+}
+
+/// Makes `provider` the process default, which Pingora's TLS listener and
+/// connector use. Call before any TLS setup; only the first call counts.
+pub fn install_crypto_provider(provider: rustls::crypto::CryptoProvider) {
+    let _ = rustls::crypto::CryptoProvider::install_default(provider);
+}
+
 /// Builds a signing certificate from PEM text: the chain, server first,
 /// and its private key.
 pub fn certified_key(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<CertifiedKey> {
@@ -110,8 +167,7 @@ pub fn certified_key(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<CertifiedKey
         return Err(invalid("no certificate found"));
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| invalid(format!("key: {e}")))?;
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crypto_provider();
     let signer = provider
         .key_provider
         .load_private_key(key)
@@ -539,8 +595,7 @@ pub fn client_verifier(
     if roots.is_empty() {
         return Err(invalid(format!("no certificate in {}", cfg.ca_file)));
     }
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::certs::crypto_provider());
     let builder =
         rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
     let builder = if cfg.required {
@@ -653,6 +708,109 @@ mod tests {
         assert_eq!((mine.not_before, mine.not_after), (from, to));
         assert!(certified_key(CERT, b"not a key").is_err());
         assert!(certified_key(b"", KEY).is_err());
+    }
+
+    /// Handshakes in memory and returns the key exchange the server chose.
+    fn negotiated(
+        server: Arc<rustls::ServerConfig>,
+        client_groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    ) -> rustls::NamedGroup {
+        #[allow(deprecated)]
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = client_groups.to_vec();
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(include_bytes!("../tests/data/ca.pem")) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut c =
+            rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut s = rustls::ServerConnection::new(server).unwrap();
+        let mut buf = Vec::new();
+        for _ in 0..10 {
+            buf.clear();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            s.read_tls(&mut &buf[..]).unwrap();
+            s.process_new_packets().unwrap();
+            buf.clear();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            c.read_tls(&mut &buf[..]).unwrap();
+            c.process_new_packets().unwrap();
+            if !c.is_handshaking() && !s.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!s.is_handshaking(), "handshake did not finish");
+        s.negotiated_key_exchange_group().unwrap().name()
+    }
+
+    #[test]
+    fn https_picks_x25519_not_p384() {
+        use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+        let server = |groups: &[KeyExchange]| {
+            let key = certified_key(CERT, KEY).unwrap();
+            crate::fastcore::server_tls_config(CertResolver::new(key), true, None, groups).unwrap()
+        };
+        let default = crate::config::Config::from_toml(
+            "[server]\nlisten = \"127.0.0.1:1\"\n[server.tls]\nlisten = \"127.0.0.1:2\"\ncert_file = \"c\"\nkey_file = \"k\"\n",
+        )
+        .unwrap()
+        .server
+        .tls
+        .unwrap()
+        .key_exchange;
+        // A browser or curl lists P-384 too. rustls ranks P-384 above
+        // X25519, so with it on offer every handshake paid for it.
+        for client in [
+            &[X25519, SECP256R1, SECP384R1][..],
+            &[SECP384R1, X25519, SECP256R1][..],
+        ] {
+            assert_eq!(
+                negotiated(server(&default), client),
+                rustls::NamedGroup::X25519
+            );
+        }
+        // The listeners Pingora builds take the process default, with or
+        // without [server.tls].
+        let tls = crate::config::Config::from_toml(
+            "[server]\nlisten = \"127.0.0.1:1\"\n[server.tls]\nlisten = \"127.0.0.1:2\"\ncert_file = \"c\"\nkey_file = \"k\"\n",
+        )
+        .unwrap()
+        .server
+        .tls;
+        for t in [tls.as_ref(), None] {
+            let provider = Arc::new(process_crypto_provider(t));
+            let key = certified_key(CERT, KEY).unwrap();
+            let pingora_like = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(CertResolver::new(key));
+            assert_eq!(
+                negotiated(Arc::new(pingora_like), &[X25519, SECP256R1, SECP384R1]),
+                rustls::NamedGroup::X25519
+            );
+        }
+        // A client that only speaks P-384 gets it where it is turned on.
+        let p384 = [KeyExchange::X25519, KeyExchange::P256, KeyExchange::P384];
+        assert_eq!(
+            negotiated(server(&p384), &[SECP384R1]),
+            rustls::NamedGroup::secp384r1
+        );
+        // Dwarpal as a client offers X25519 first, so it sends that share.
+        assert_eq!(
+            crate::certs::crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519
+        );
     }
 
     #[test]

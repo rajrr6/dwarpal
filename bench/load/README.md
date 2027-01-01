@@ -55,6 +55,8 @@ test. The script exits non-zero if any test fails.
 On GitHub: Actions tab, **Load test**, **Run workflow**. The results show
 on the run's page and are attached to it.
 
+`ENGINE=pingora bench/load/run.sh` runs every test on the Pingora engine.
+
 On a machine with more CPUs, give each part more with `GATEWAY_CPUS`,
 `UPSTREAM_CPUS` and `LOADGEN_CPUS`, and set `threads` in
 [gateway.toml](gateway.toml) to the number of gateway CPUs. `oha` on one
@@ -112,9 +114,12 @@ What the numbers mean, and don't:
 - **Reloads can stall a little.** No request failed, but p99 during
   reloads was 77 ms in this run and 1.9 ms in an earlier one; worth a look
   with more runs.
-- Not covered yet: the Pingora engine and TLS to clients. Many keys and
-  routes, hostile clients, HTTP/2 and gRPC, and several gateways are in
-  [More tests](#more-tests-scale-hostile-clients-features-several-gateways).
+- Many keys and routes, hostile clients, HTTP/2 and gRPC, and several
+  gateways are in
+  [More tests](#more-tests-scale-hostile-clients-features-several-gateways);
+  HTTPS, HTTP/2 and HTTP/3 from clients in
+  [Encrypted traffic](#encrypted-traffic-https-http2-and-http3); the same
+  tests on the Pingora engine in [The Pingora engine](#the-pingora-engine).
 
 ## Each module on its own, against other gateways
 
@@ -331,3 +336,125 @@ with its own Redis, the standby. All on the same 2 CPUs, one thread each.
   gateways and its Redis) was stopped and dr1 promoted with `dwarpal
   cluster promote`. dr1 took a config change 0.4 s after the loss, and
   none of its requests failed (p99 2.9 ms).
+
+## Encrypted traffic: HTTPS, HTTP/2 and HTTP/3
+
+[protocols.py](protocols.py) starts the core engine, the Pingora engine
+and NGINX (as a TLS proxy, 2 workers) side by side, each with an HTTPS
+listener and its own ports, and loads one at a time:
+
+```sh
+bench/load/protocols.py                 # every part
+bench/load/protocols.py speed           # requests/s per protocol
+bench/load/protocols.py handshakes      # new TLS connections a second, CPU per handshake
+bench/load/protocols.py download        # 1 MiB answers per protocol
+bench/load/protocols.py spike hostile   # a rush of TLS clients; clients that never finish a handshake
+SOAK=30m bench/load/protocols.py soak   # HTTPS, HTTP/2 and HTTP/3 at once
+ENGINES=core NO_NGINX=1 bench/load/protocols.py speed
+```
+
+It needs what modules.py needs, `openssl` (for a throwaway P-256
+certificate), and `oha` built with HTTP/3: `cargo install oha --locked
+--version 1.17.0 --features http3`.
+
+| Test | Passes when |
+|---|---|
+| `speed` | no request fails through Dwarpal over HTTP/1.1, HTTPS, h2c, HTTP/2 over TLS and HTTP/3, on many connections and on one |
+| `handshakes` | no new connection fails, and the CPU each costs the gateway is at most 1.5 times NGINX's |
+| `download` | no 1 MiB answer fails, on any protocol |
+| `spike` | 2,048 new TLS clients at once, beside 5,000 requests/s over HTTPS: nothing fails |
+| `hostile` | 2,000 connections that never send a TLS hello are all closed once the handshake limit is up (core 10 s, Pingora 60 s), and 5,000 requests/s beside them don't fail |
+| `soak` | 5,000 requests/s each over HTTPS, HTTP/2 and HTTP/3 (core only) plus 50 new TLS connections a second: nothing fails; memory over the second half grows at most 5% (or 2 MiB) and open files at most 64 |
+
+### Results: 2027-01-01, cloud container, 4 vCPU
+
+Every part passed after the fix below. Single runs of 10 s; raw tables in
+[protocols.md](results/2027-01-01-cloud-4vcpu-protocols/protocols.md)
+(its one failure is Pingora's stalled handshakes, held for 20 s against
+Pingora's fixed 60 s limit; the rerun past the limit passed:
+[hostile-pingora-60s.md](results/2027-01-01-cloud-4vcpu-protocols/hostile-pingora-60s.md)),
+and the soak in [soak.md](results/2027-01-01-cloud-4vcpu-protocols/soak.md).
+
+| Requests a second, small answers | Core | Pingora | NGINX 1.29.8 |
+|---|---:|---:|---:|
+| HTTP/1.1, cleartext | 105,161/s | 39,278/s | n/a |
+| HTTP/1.1 over TLS | 109,137/s | 37,076/s | 99,828/s |
+| HTTP/2 cleartext (h2c), 16 connections x 8 streams | 114,714/s | 46,529/s | n/a |
+| HTTP/2 over TLS, 16 connections x 8 streams | 114,730/s | 41,765/s | 127,354/s |
+| HTTP/2 over TLS, 1 connection x 128 streams | 64,582/s | 46,864/s | 46,051/s |
+| HTTP/3, 16 connections x 8 streams | 82,849/s | n/a | n/a |
+| HTTP/3, 1 connection x 128 streams | 45,716/s | n/a | n/a |
+| **New TLS connection per request** | 5,357/s, 189 us CPU each | 4,663/s, 276 us | 3,893/s, 469 us |
+| 1 MiB answers, HTTPS | 2,107 MiB/s | 2,230 MiB/s | 2,310 MiB/s |
+| 1 MiB answers, HTTP/2 over TLS | 1,389 MiB/s | 1,531 MiB/s | 1,249 MiB/s |
+| 1 MiB answers, HTTP/3 | 910 MiB/s | n/a | n/a |
+
+No request failed through either engine. The load generator is at its
+one-CPU ceiling around 110,000 to 130,000/s, so core and NGINX are within
+noise of each other on small answers; on one HTTP/2 connection with many
+streams the core engine is 40% ahead.
+
+- **New HTTPS connections cost twice NGINX's CPU, fixed here.** Before,
+  the core engine managed 1,905 new connections a second on 2 CPUs
+  (about 1 ms of CPU each) against NGINX's 3,999 on one. A profile showed
+  three quarters of the time in P-384 key exchange. rustls 0.23.49 ranks
+  P-384 above X25519 whatever order the server lists them in, so every
+  client that lists P-384 (browsers, curl, OpenSSL, oha all do) got it,
+  and ring's P-384 is slow. The HTTPS listener now offers X25519 and P-256
+  only, by default; `[server.tls] key_exchange` adds `"p384"` back for
+  clients that need it. New connections went to 5,357/s at 189 us each,
+  2.5 times less CPU than NGINX. `https_picks_x25519_not_p384` in
+  [src/certs.rs](../../src/certs.rs) fails without the fix. Dwarpal's own
+  TLS to upstreams now offers X25519 first as well (a rustls client sends
+  a key share only for its first group).
+- **Rush of TLS clients**: 2,048 new TLS clients at once, beside 5,000
+  requests/s over HTTPS: nothing failed on either engine. The steady
+  clients' p99 rose to 0.4 s on the core engine while the handshakes were
+  done, and to 8 s on Pingora, which was past its capacity (the rush alone
+  ran at 24,000/s).
+- **Stalled handshakes**: 2,000 connections that send nothing were all
+  closed after 10 s on the core engine and after 60 s on Pingora, whose
+  handshake limit is fixed in Pingora itself (NGINX's
+  `client_header_timeout` is 60 s by default too). Requests beside them
+  kept p99 under 1.5 ms. On Pingora this is a documented exposure, not
+  fixed: a slow-handshake flood holds each socket for a minute.
+- **Soak**, 5 minutes per engine, 15,000 requests/s across HTTPS, HTTP/2
+  and HTTP/3 plus 50 new TLS connections a second: 4.5 million requests
+  on the core engine and 3 million on Pingora, none failed, p99 2.6 ms or
+  less, memory flat (core 56 to 58 MiB, Pingora 53 to 52 MiB).
+
+## The Pingora engine
+
+`ENGINE=pingora bench/load/run.sh`, same machine, with the fix above.
+Report: [results.md](results/2027-01-01-cloud-4vcpu-pingora/results.md).
+
+| Test | Pingora | Core (above) |
+|---|---|---|
+| features | No failures. Bare 33,975/s, full route 28,402/s, cache hit 104,943/s | bare 131,796/s, full 117,090/s |
+| capacity | 10,000/s held (p99 3.8 ms); 20,000/s reached with p99 121 ms; flat out about 25,000/s on 512 connections | 60,000/s held |
+| spike | 2,048 new connections at once: 18,726/s, no failures; p99 back to 4 ms after | 72,840/s |
+| limit | 40,204 let through against 40,206 expected | the same |
+| reload | 39 reloads at 20,000/s, no failures, p99 32 ms | no failures |
+| failover | none of 199,989 failed | none failed |
+| soak | 20 minutes at 20,000/s, 24 million requests: none failed; memory flat (72 to 75 MiB); but p99 231 ms (fails the 50 ms bar) | p99 1.1 ms |
+
+What this says about Pingora:
+
+- **It holds up: nothing failed in any test.** Limits, reloads, failover
+  and the upstream pool all work as on the core engine.
+- **It can't keep latency low at 20,000/s** with the features on, on 2
+  CPUs: that is 70% of its capacity, and p99 was 79 ms over 10 minutes and
+  231 ms over 20 ([soak-20m.md](results/2027-01-01-cloud-4vcpu-pingora/soak-20m.md)).
+  An earlier 10-minute soak grew 50 MiB between minutes 5 and 8, during
+  such a slow patch, then stayed flat; the 20-minute one stayed within
+  3 MiB, so it is a pool growing under queueing, not a leak.
+- **It is about 2.5 to 3.5 times slower than the core engine** on the
+  same 2 CPUs, on cleartext and TLS alike. A profile shows no single hot
+  spot: the time is spread over Pingora's per-request framework and
+  wake-ups between its threads. Turning `work_stealing` off gave 26% more
+  (37,566 to 47,342/s) but leaves load uneven on the threads. The core
+  engine stays the default; Pingora is for those who want its code base.
+- Its gzip uses level 6 (15,556/s on the 8 KiB answer), and it doesn't
+  compress with brotli (Pingora 0.9 ends a brotli stream without its last
+  block), which is why its brotli row is faster than gzip.
+
