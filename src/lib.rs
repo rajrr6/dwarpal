@@ -14,6 +14,7 @@ pub mod access_log;
 pub mod admin;
 pub mod alerts;
 pub mod attacks;
+pub mod audit;
 pub mod auth;
 pub mod balance;
 pub mod cache;

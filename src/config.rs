@@ -1970,9 +1970,19 @@ pub struct AdminConfig {
     pub sso: Option<SsoConfig>,
     /// A file the change history (who changed what, sign-ins, refusals) is
     /// appended to, one JSON line each, so it outlives a restart; the
-    /// History tab reads its last 2,000 lines at start. Read at start.
+    /// History tab reads its last 2,000 lines at start. Each entry is hash-chained to
+    /// the one before, so an edited, deleted or reordered line is found
+    /// (History tab, `GET /api/audit/verify`, `dwarpal audit verify`).
+    /// Read at start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_file: Option<String>,
+    /// Environment variable holding a secret of 32 bytes or more: the
+    /// history's hashes become HMACs with it, so someone who can write the
+    /// file can't recompute a valid chain after changing it. Keep the
+    /// secret away from the machine's disk, the same on every restart.
+    /// Read at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_key_env: Option<String>,
     /// How long a dashboard sign-in lasts, in hours.
     #[serde(
         default = "default_session_hours",
@@ -2837,6 +2847,11 @@ impl Config {
             }
             if a.session_hours == 0 || a.session_hours > 24 * 30 {
                 return err("admin.session_hours must be from 1 to 720");
+            }
+            if let Some(v) = &a.audit_key_env
+                && (v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            {
+                return err("admin.audit_key_env must be an environment variable name");
             }
         }
         if let Some(t) = &self.tracing {

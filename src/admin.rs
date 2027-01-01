@@ -27,9 +27,8 @@ use pingora::apps::http_app::ServeHttp;
 use pingora::protocols::http::ServerSession;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
 const INDEX_HTML: &str = include_str!("dashboard/index.html");
@@ -58,9 +57,6 @@ const LOGIN_LIMIT: crate::config::RateLimitConfig = crate::config::RateLimitConf
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
                    img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/// Changes kept for the audit history on the dashboard.
-const AUDIT_KEEP: usize = 2000;
-
 pub struct AdminApp {
     shared: Arc<Shared>,
     sso: crate::sso::Sso,
@@ -68,15 +64,13 @@ pub struct AdminApp {
 
 impl AdminApp {
     pub fn new(shared: Arc<Shared>) -> AdminApp {
-        if let Some(path) = shared
-            .current()
-            .cfg
-            .admin
-            .as_ref()
-            .and_then(|a| a.audit_file.clone())
-        {
-            open_audit_file(&path);
-        }
+        let admin = shared.current().cfg.admin.clone();
+        let admin = admin.as_ref();
+        crate::audit::init(
+            admin.and_then(|a| a.audit_file.as_deref()),
+            admin.and_then(|a| a.audit_key_env.as_deref()),
+        );
+        audit_as(None, "", "start", env!("CARGO_PKG_VERSION"), true, "");
         AdminApp {
             shared,
             sso: crate::sso::Sso::default(),
@@ -98,49 +92,6 @@ struct Actor {
 
 tokio::task_local! {
     static ACTOR: Actor;
-}
-
-/// The file history is appended to, when `admin.audit_file` is set.
-fn audit_file() -> &'static Mutex<Option<std::fs::File>> {
-    static FILE: std::sync::OnceLock<Mutex<Option<std::fs::File>>> = std::sync::OnceLock::new();
-    FILE.get_or_init(|| Mutex::new(None))
-}
-
-/// Opens the history file for appending (owner-only when new) and loads
-/// its last entries into the History tab. A file that can't be opened is
-/// reported on stderr; history then stays in memory.
-fn open_audit_file(path: &str) {
-    use std::io::BufRead;
-    if let Ok(f) = std::fs::File::open(path) {
-        let mut kept = VecDeque::new();
-        for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if kept.len() >= AUDIT_KEEP {
-                    kept.pop_front();
-                }
-                kept.push_back(v);
-            }
-        }
-        *audit_log().lock().unwrap() = kept;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    match opts.open(path) {
-        Ok(f) => *audit_file().lock().unwrap() = Some(f),
-        Err(e) => {
-            eprintln!("dwarpal: cannot open admin.audit_file {path}: {e}; history stays in memory")
-        }
-    }
-}
-
-fn audit_log() -> &'static Mutex<VecDeque<Value>> {
-    static LOG: std::sync::OnceLock<Mutex<VecDeque<Value>>> = std::sync::OnceLock::new();
-    LOG.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
 /// A plain request, so routing can be unit tested without a socket.
@@ -382,33 +333,37 @@ fn audit_as(
     ok: bool,
     detail: &str,
 ) {
-    let line = json!({
+    let entry = json!({
         "ts": access_log::now_rfc3339(),
-        "kind": "admin_audit",
         "user": actor.map(|a| a.who.as_str()),
         "client_ip": client_ip,
         "action": action,
         "target": target,
         "ok": ok,
         "detail": detail,
+        "projects": actor.map(|a| a.projects.clone()).unwrap_or_default(),
     });
-    {
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}");
+    if let Value::Object(m) = entry {
+        crate::audit::record("admin_audit", m);
     }
-    let mut entry = line;
-    entry["projects"] = json!(actor.map(|a| a.projects.clone()).unwrap_or_default());
-    if let Value::Object(m) = &mut entry {
-        m.remove("kind");
-    }
-    if let Some(f) = audit_file().lock().unwrap().as_mut() {
-        let _ = writeln!(f, "{entry}");
-    }
-    let mut log = audit_log().lock().unwrap();
-    if log.len() >= AUDIT_KEEP {
-        log.pop_front();
-    }
-    log.push_back(entry);
+}
+
+/// A fresh check of the whole history, with where it ends and how it is
+/// kept, for the History tab.
+fn audit_status() -> Value {
+    let chain = crate::audit::global().lock().unwrap();
+    let report = chain.check();
+    let (seq, head) = chain.head();
+    json!({
+        "report": report,
+        "at_start": chain.at_start,
+        "seq": seq,
+        "head": head,
+        "file": chain.stored_in_file(),
+        "keyed": chain.key_id().is_some(),
+        "key_id": chain.key_id(),
+        "checked": access_log::now_rfc3339(),
+    })
 }
 
 impl AdminApp {
@@ -664,9 +619,16 @@ impl AdminApp {
                 json_response(200, json!({ "ok": true }))
             }
             ("GET", ["audit"]) => {
-                let log = audit_log().lock().unwrap();
-                json_response(200, json!(log.iter().rev().cloned().collect::<Vec<_>>()))
+                let log = crate::audit::global().lock().unwrap().recent();
+                json_response(200, json!(log))
             }
+            ("GET", ["audit", "verify"]) => json_response(200, audit_status()),
+            ("GET", ["audit", "export"]) => AdminResponse {
+                status: 200,
+                content_type: "application/x-ndjson",
+                body: crate::audit::global().lock().unwrap().export(),
+                location: None,
+            },
             ("GET", ["users"]) => json_response(200, users_view(&rt.cfg)),
             ("PUT", ["users", email]) => {
                 let email = crate::sso::dec(email);
