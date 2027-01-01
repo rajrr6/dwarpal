@@ -1,6 +1,6 @@
 [package]
 name = "dwarpal"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 description = "A config-driven API gateway with its own proxy core, Pingora as a second engine"
 license = "Apache-2.0"
