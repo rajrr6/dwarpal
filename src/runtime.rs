@@ -411,6 +411,8 @@ pub struct Shared {
     pub stats: Stats,
     /// Alert rules' state and recent alerts, for the dashboard.
     pub alerts: crate::alerts::Board,
+    /// Reliability targets' budgets and recent warnings, for the dashboard.
+    pub slo: crate::slo::Board,
     /// Attacks seen in the traffic, for email and the dashboard.
     pub attacks: crate::attacks::Detector,
     /// Idempotency keys and their answers, kept across reloads.
@@ -439,6 +441,7 @@ impl Shared {
             limiter: RateLimiter::new(MAX_BUCKETS),
             stats: Stats::new(),
             alerts: crate::alerts::Board::default(),
+            slo: crate::slo::Board::default(),
             attacks: crate::attacks::Detector::default(),
             idempotency: Arc::new(crate::idempotency::Store::new()),
             config_path,

@@ -144,6 +144,18 @@ rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route'
 # above = 5
 # window_secs = 300
 #
+# Reliability targets (SLOs): error budgets, and fast/slow burn warnings
+# emailed through [alerts.email]. Also on the dashboard's Reliability tab.
+# [slo]
+# state_file = "/var/lib/dwarpal/slo.json"   # keeps budgets across restarts
+#
+# [[slo.target]]
+# name = "checkout"
+# route = "orders"                      # or project = "shop"; neither: every route
+# objective = 99.9                      # percent of requests that must be good
+# latency_ms = 300                      # slower than this is bad too
+# window_days = 30
+#
 # How often attacks are emailed through [alerts.email].
 # [alerts.attacks]
 # email_every_secs = 300

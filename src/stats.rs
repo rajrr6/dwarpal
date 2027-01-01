@@ -35,6 +35,9 @@ pub const LATENCY_BOUNDS: [f64; 14] = [
     0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
+/// Most latency thresholds counted per request for reliability targets.
+pub const SLO_SLOTS: usize = crate::config::MAX_SLO_LATENCIES;
+
 #[derive(Default)]
 struct Counters {
     requests: AtomicU64,
@@ -49,6 +52,9 @@ struct Counters {
     total_micros: AtomicU64,
     /// Requests per latency bucket (not cumulative); the last one is +Inf.
     latency: [AtomicU64; LATENCY_BOUNDS.len() + 1],
+    /// Requests not answered 5xx but slower than each of the `slo_bounds`,
+    /// by slot.
+    slow: [AtomicU64; SLO_SLOTS],
 }
 
 /// One finished request, borrowed from the proxy. Counting it allocates
@@ -120,6 +126,11 @@ pub struct RouteSnapshot {
     /// last entry is for requests slower than every bound. The dashboard's
     /// Observability tab reads latency percentiles from it.
     pub latency: Vec<u64>,
+    /// For each latency threshold of the reliability targets, in
+    /// milliseconds: how many requests not answered 5xx took longer. See
+    /// [`Stats::set_slo_latencies`].
+    #[serde(skip)]
+    pub slower_than: Vec<(u64, u64)>,
 }
 
 /// One API user's traffic since the gateway started, for the portal.
@@ -176,6 +187,10 @@ pub struct Stats {
     errors: Mutex<VecDeque<ErrorEntry>>,
     error_sec: AtomicU64,
     error_used: AtomicU64,
+    /// Latency thresholds in microseconds, one per slot; 0 is a free slot.
+    slo_bounds: [AtomicU64; SLO_SLOTS],
+    /// Slots at or past this index are all free, so requests skip them.
+    slo_used: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for Stats {
@@ -197,7 +212,46 @@ impl Stats {
             errors: Mutex::new(VecDeque::new()),
             error_sec: AtomicU64::new(0),
             error_used: AtomicU64::new(0),
+            slo_bounds: Default::default(),
+            slo_used: Default::default(),
         }
+    }
+
+    /// Sets the latency thresholds, in milliseconds, whose slower requests
+    /// are counted (at most [`SLO_SLOTS`]; more are ignored). A threshold
+    /// kept from before keeps its slot and its count; a new one takes a
+    /// free slot, whose count goes on from where it was, so readers look
+    /// at how much counts grow, never at what they hold.
+    pub fn set_slo_latencies(&self, ms: &[u64]) {
+        let want: Vec<u64> = {
+            let mut v: Vec<u64> = ms.iter().filter(|&&m| m > 0).map(|m| m * 1000).collect();
+            v.sort_unstable();
+            v.dedup();
+            v.truncate(SLO_SLOTS);
+            v
+        };
+        let mut have: Vec<u64> = self
+            .slo_bounds
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .collect();
+        for h in have.iter_mut() {
+            if !want.contains(h) {
+                *h = 0;
+            }
+        }
+        for w in &want {
+            if !have.contains(w)
+                && let Some(free) = have.iter_mut().find(|h| **h == 0)
+            {
+                *free = *w;
+            }
+        }
+        for (slot, v) in self.slo_bounds.iter().zip(&have) {
+            slot.store(*v, Ordering::Relaxed);
+        }
+        let used = have.iter().rposition(|&h| h != 0).map_or(0, |i| i + 1);
+        self.slo_used.store(used, Ordering::Relaxed);
     }
 
     pub fn record(&self, r: Event<'_>) {
@@ -228,6 +282,17 @@ impl Stats {
                 .position(|&b| secs <= b)
                 .unwrap_or(LATENCY_BOUNDS.len());
             c.latency[bucket].fetch_add(1, Ordering::Relaxed);
+            let used = self.slo_used.load(Ordering::Relaxed);
+            // A 5xx is already bad, so it is not counted as slow too.
+            if used > 0 && r.status < 500 {
+                let micros = (r.duration_ms * 1000.0) as u64;
+                for (bound, n) in self.slo_bounds[..used].iter().zip(&c.slow) {
+                    let b = bound.load(Ordering::Relaxed);
+                    if b != 0 && micros > b {
+                        n.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
         };
         // The route's counters almost always exist: look up by &str first,
         // so the common case allocates nothing.
@@ -365,6 +430,15 @@ impl Stats {
                         .latency
                         .iter()
                         .map(|b| b.load(Ordering::Relaxed))
+                        .collect(),
+                    slower_than: self
+                        .slo_bounds
+                        .iter()
+                        .zip(&c.slow)
+                        .filter_map(|(b, n)| {
+                            let b = b.load(Ordering::Relaxed);
+                            (b != 0).then(|| (b / 1000, n.load(Ordering::Relaxed)))
+                        })
                         .collect(),
                 }
             })
@@ -565,6 +639,39 @@ mod tests {
         assert_eq!(mine.len(), 3);
         assert_eq!(mine[0].status, 503, "newest first");
         assert!(s.recent_for("bob", 10).is_empty());
+    }
+
+    #[test]
+    fn counts_requests_slower_than_slo_latencies() {
+        let s = Stats::new();
+        let at = |ms| Event {
+            duration_ms: ms,
+            ..req(Some("a"), 200, "proxied")
+        };
+        s.record(at(500.0));
+        s.set_slo_latencies(&[300, 100, 300]);
+        for ms in [50.0, 150.0, 300.0, 301.0, 900.0] {
+            s.record(at(ms));
+        }
+        // Bad already: not counted as slow.
+        s.record(Event {
+            duration_ms: 900.0,
+            ..req(Some("a"), 502, "upstream_error")
+        });
+        let slow = |s: &Stats| {
+            let mut v = s.snapshot().routes[0].slower_than.clone();
+            v.sort();
+            v
+        };
+        assert_eq!(slow(&s), [(100, 4), (300, 2)]);
+        // 300 keeps its slot and count; 100's slot goes to 50, whose count
+        // starts from 100's.
+        s.set_slo_latencies(&[300, 50]);
+        s.record(at(60.0));
+        assert_eq!(slow(&s), [(50, 5), (300, 2)]);
+        s.set_slo_latencies(&[]);
+        s.record(at(900.0));
+        assert!(slow(&s).is_empty());
     }
 
     #[test]

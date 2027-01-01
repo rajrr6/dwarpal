@@ -77,6 +77,78 @@ fn render_alerts(out: &mut String, rules: &[(String, bool)]) {
     }
 }
 
+/// Adds each reliability target's objective, budget left, burn rates and
+/// warnings. Nothing without targets.
+pub fn render_slo(out: &mut String, targets: &[crate::slo::TargetStatus]) {
+    if targets.is_empty() {
+        return;
+    }
+    header(
+        out,
+        "dwarpal_slo_objective_ratio",
+        "gauge",
+        "Share of requests a reliability target wants good, such as 0.999.",
+    );
+    for t in targets {
+        let _ = writeln!(
+            out,
+            "dwarpal_slo_objective_ratio{{target=\"{}\"}} {}",
+            label(&t.target.name),
+            t.target.objective / 100.0
+        );
+    }
+    header(
+        out,
+        "dwarpal_slo_error_budget_remaining_ratio",
+        "gauge",
+        "Share of the error budget left over the target's window; below 0 once overspent.",
+    );
+    for t in targets {
+        if let Some(r) = t.budget_remaining {
+            let _ = writeln!(
+                out,
+                "dwarpal_slo_error_budget_remaining_ratio{{target=\"{}\"}} {}",
+                label(&t.target.name),
+                r / 100.0
+            );
+        }
+    }
+    header(
+        out,
+        "dwarpal_slo_burn_rate",
+        "gauge",
+        "How fast the error budget is used over a window; 1 uses it exactly over the target's window.",
+    );
+    for t in targets {
+        for (w, b) in &t.burn {
+            if let Some(b) = b {
+                let _ = writeln!(
+                    out,
+                    "dwarpal_slo_burn_rate{{target=\"{}\",window=\"{w}\"}} {b}",
+                    label(&t.target.name)
+                );
+            }
+        }
+    }
+    header(
+        out,
+        "dwarpal_slo_warning",
+        "gauge",
+        "1 while a reliability warning (fast_burn, slow_burn, budget_exhausted) is firing, else 0.",
+    );
+    for t in targets {
+        for w in crate::slo::Warning::ALL {
+            let _ = writeln!(
+                out,
+                "dwarpal_slo_warning{{target=\"{}\",warning=\"{}\"}} {}",
+                label(&t.target.name),
+                w.as_str(),
+                u8::from(t.firing.contains_key(&w))
+            );
+        }
+    }
+}
+
 /// Renders every metric. `engine` names the proxy engine; `in_flight` is
 /// the number of requests being served, where the engine counts them.
 pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64>) -> String {
@@ -249,6 +321,7 @@ impl ServeHttp for MetricsApp {
                 let snap = self.shared.stats.snapshot();
                 let mut text = render(&rt, &snap, self.engine, self.in_flight.map(|f| f()));
                 render_alerts(&mut text, &self.shared.alerts.firing());
+                render_slo(&mut text, &self.shared.slo.targets());
                 if rt.attacks_anywhere() {
                     render_attacks(&mut text, &self.shared.attacks.totals());
                     header(

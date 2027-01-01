@@ -441,6 +441,13 @@ fn run(cfg: Config, path: PathBuf) -> ExitCode {
             shared: Arc::clone(&shared),
         },
     ));
+    // Always runs, like alerts, so targets added later are checked too.
+    server.add_service(background_service(
+        "reliability targets",
+        dwarpal::slo::SloService {
+            shared: Arc::clone(&shared),
+        },
+    ));
     server.add_service(background_service(
         "attack reports",
         dwarpal::attacks::AttackService {

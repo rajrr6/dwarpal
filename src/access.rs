@@ -358,6 +358,38 @@ pub fn need(cfg: &Config, method: &str, segments: &[&str], body: &[u8]) -> Need 
             Projects(Perm::Routes, vec![route_project(cfg, &route).to_string()])
         }
         ("POST", ["alerts", "test"]) => Anywhere(Perm::Routes),
+        ("PUT", ["slos", "targets", name]) | ("DELETE", ["slos", "targets", name]) => {
+            // The target's project, before and after: a route's project,
+            // the project named, or gateway-wide for every route.
+            let of = |route: &str, project: &str| {
+                if route.is_empty() {
+                    project.to_string()
+                } else {
+                    route_project(cfg, route).to_string()
+                }
+            };
+            let mut ps = Vec::new();
+            if method == "PUT" {
+                let b = body_json(body);
+                ps.push(of(
+                    b["route"].as_str().unwrap_or(""),
+                    b["project"].as_str().unwrap_or(""),
+                ));
+            }
+            if let Some(old) = cfg
+                .slo
+                .as_ref()
+                .and_then(|s| s.targets.iter().find(|t| t.name == *name))
+            {
+                ps.push(of(&old.route, &old.project));
+            }
+            if ps.is_empty() {
+                ps.push(String::new());
+            }
+            ps.sort();
+            ps.dedup();
+            Projects(Perm::Routes, ps)
+        }
 
         ("PUT", ["attacks"]) | ("DELETE", ["attacks"]) => Global(Perm::Security),
         ("POST", ["attacks", "blocks"]) | ("DELETE", ["attacks", "blocks", _]) => {
@@ -836,6 +868,41 @@ key_env = "PATH"
             &["routes", "home"],
             ok.as_bytes()
         )));
+        // Reliability targets follow the route or project they cover.
+        for (body, ok) in [
+            (r#"{"route":"home"}"#, true),
+            (r#"{"project":"web"}"#, true),
+            (r#"{"route":"charge"}"#, false),
+            (r#"{"project":"pay"}"#, false),
+            ("{}", false),
+        ] {
+            let n = need(&cfg, "PUT", &["slos", "targets", "t"], body.as_bytes());
+            assert_eq!(allowed(&n), ok, "{body}: {n:?}");
+        }
+        let mut with_target = cfg.clone();
+        with_target.slo = Some(crate::config::SloConfig {
+            state_file: String::new(),
+            targets: vec![crate::config::SloTarget {
+                name: "pay-slo".into(),
+                route: String::new(),
+                project: "pay".into(),
+                objective: 99.9,
+                latency_ms: None,
+                window_days: 30,
+                min_requests: 20,
+                email: true,
+            }],
+        });
+        // Moving another project's target into theirs is not theirs to do.
+        let n = need(
+            &with_target,
+            "PUT",
+            &["slos", "targets", "pay-slo"],
+            br#"{"project":"web"}"#,
+        );
+        assert!(!allowed(&n), "{n:?}");
+        let n = need(&with_target, "DELETE", &["slos", "targets", "pay-slo"], b"");
+        assert!(!allowed(&n), "{n:?}");
         // An upstream shared before stays editable on the route using it.
         let mut shared = cfg.clone();
         shared.routes[1].upstream = "pay-api".into();
