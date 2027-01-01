@@ -398,7 +398,7 @@ so any language can check it.
 | `PUT /api/slos/targets/{name}` / `DELETE` | create or replace / remove a reliability target, with the fields of `[[slo.target]]` |
 | `GET /api/openapi` / `GET /api/openapi/{name}` | every OpenAPI spec with the routes that check against it, what it let through, refused and reported, and its last 50 misfits / one spec with its operations |
 | `POST /api/openapi/preview` | what saving a spec would do: `{"name", "spec", "base_path"?, "import"?}`; changes nothing |
-| `PUT /api/openapi/{name}` / `DELETE` | save a spec in the config (`{"spec"?, "base_path"?, "max_body_bytes"?, "reject_unknown_query"?, "import"?: {"upstream", "layout"?, "project"?, "validate"?, "auth"?}}`), with `import` making its routes and replacing an earlier import's / remove one no route checks against |
+| `PUT /api/openapi/{name}` / `DELETE` | save a spec in the config (`{"spec"?, "base_path"?, "max_body_bytes"?, "reject_unknown_query"?, "import"?: {"upstream", "layout"?, "project"?, "validate"?, "responses"?, "auth"?}}`), with `import` making its routes and replacing an earlier import's / remove one no route checks against |
 | `POST /api/reload` | re-read the config file |
 | `GET /api/secrets` / `POST /api/secrets/refresh` | where each `[secrets.env]` entry comes from, its version, last fetch and error (never values) / fetch them all now and apply any change (Owner) |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
@@ -521,8 +521,15 @@ on a target only shows and logs it).
   and a restart starts every budget over; with it they are written every 5
   minutes and at shutdown. Until a whole window has been counted, the
   budget is the share of what has been seen so far.
-- Each gateway counts its own traffic, like alerts. With several gateways,
-  add up the Prometheus series, or look at each one.
+- With `[cluster]`, the gateways of a site count together: after each
+  check a gateway sends the site's store what it counted and reads back
+  everyone's (one short Lua script per target, in the background, never on
+  a request), so every gateway shows the same budget for the whole site
+  and only the first gateway to see a warning emails it. When the store
+  can't be reached each gateway goes on with what it last read plus its own
+  traffic, keeps its counts (in `state_file` too) and sends them when the
+  store is back; the Reliability tab says so. Without `[cluster]` each
+  gateway counts its own traffic.
 - A gRPC error an upstream sends as HTTP 200 with a `grpc-status` trailer
   counts as good. A gateway refusal counts by the HTTP status it stands
   for, as in the access log (an upstream failure is a 502 or 503: bad).
@@ -971,6 +978,7 @@ name = "petstore"
 path_prefix = "/v1/pets"
 upstream = "pets"
 openapi = { spec = "petstore", mode = "enforce" }   # or "report"
+# openapi = { spec = "petstore", mode = "enforce", responses = "report" }  # check answers too
 ```
 
 - **Import.** `dwarpal openapi import petstore.yaml --upstream pets`
@@ -992,6 +1000,22 @@ openapi = { spec = "petstore", mode = "enforce" }   # or "report"
   did not fit, so a spec can be tried on real traffic before it is
   enforced. The APIs tab shows, per spec, what passed, was refused and was
   reported, with the latest requests that did not fit.
+- **Answers.** With `responses = "report"` or `"enforce"` on the route's
+  `openapi`, the upstream's answers are checked too: the status must be
+  one the operation lists (exactly, as a range like `4XX`, or through
+  `default`), required response headers must be there and fit their
+  schemas, the content type must be one the spec lists, and a JSON body
+  must fit its schema (a `writeOnly` property need not come back). In
+  `enforce` mode an answer whose status, headers or content type do not
+  fit is replaced by a 502 `response_not_in_spec` before anything reaches
+  the client, and no other target is tried; the details go to the log and
+  the APIs tab, not to the client. A body that does not fit is always
+  only reported, because it streams to the client as it arrives. Bodies
+  past `max_body_bytes` and compressed bodies are not read; an operation
+  that lists no responses takes any. `dwarpal openapi import
+  --responses report|enforce` and the import form's **Upstream answers**
+  choice set it on imported routes. This catches a service drifting from
+  its contract, such as a renamed field or an undocumented error status.
 - The check runs after sign-in and rate limits, before plugins and
   shaping rewrites: it describes the API as clients call it. A body is
   read whole only when the operation has a JSON schema for it (at most
@@ -1004,7 +1028,7 @@ openapi = { spec = "petstore", mode = "enforce" }   # or "report"
   `anyOf`, `oneOf`, `not` and `$ref`s inside the spec. A spec whose
   `$ref`s point at other files must be bundled into one first (for
   example with `redocly bundle`); Swagger 2.0 must be converted to
-  OpenAPI 3. Responses are not checked.
+  OpenAPI 3.
 
 ## gRPC
 
@@ -1258,7 +1282,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
 | | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory, and with `[cluster]` also in the site's store, so every gateway of the site sees them and the per-caller quota counts across all of them. Not on LLM routes |
-| | `cache` | `{ ttl_secs = 60, statuses = [200, 203, 204, 300, 301, 308, 404, 410], key_headers = [], ignore_query = false, shared = false, respect_cache_control = true, max_body_bytes = 1048576, stale_if_error_secs = 0 }` (these are the defaults): `GET` answers with a listed status are kept in the gateway's memory and sent again with `x-cache: HIT` and `age`; the upstream's answer goes out with `x-cache: MISS`. The key is route, host, path and query (path alone with `ignore_query`), the `key_headers` values, and the signed-in consumer (unless `shared`). An answer is kept for its `s-maxage` or `max-age` less `Age`, or `ttl_secs` when it gives neither; one with `no-store`, `private`, `no-cache`, `Set-Cookie` or `Vary: *` is not kept (`respect_cache_control = false` keeps any listed status for `ttl_secs`, still never one with `Set-Cookie`). `Vary` keeps one answer per set of values; an answer the upstream compressed always varies by `accept-encoding`. A request with a cookie or an `Authorization` header the gateway didn't check goes upstream, unless that header is in `key_headers`. A client's own `Cache-Control: no-cache` is not obeyed, so no client can send every request through; empty the cache with `POST /api/cache/purge`. With `stale_if_error_secs`, an expired answer is kept that much longer and sent with `x-cache: STALE` when the upstream can't be reached, has no healthy target or answers 5xx. Answers larger than `max_body_bytes` are passed on, not kept. On a route that compresses, kept answers are compressed for each client. Each gateway keeps its own cache, `[cache] max_bytes` in all (default 256 MiB), least recently used dropped first. Not on LLM or redirect routes |
+| | `cache` | `{ ttl_secs = 60, statuses = [200, 203, 204, 300, 301, 308, 404, 410], key_headers = [], ignore_query = false, shared = false, respect_cache_control = true, max_body_bytes = 1048576, stale_if_error_secs = 0 }` (these are the defaults): `GET` answers with a listed status are kept in the gateway's memory and sent again with `x-cache: HIT` and `age`; the upstream's answer goes out with `x-cache: MISS`. The key is route, host, path and query (path alone with `ignore_query`), the `key_headers` values, and the signed-in consumer (unless `shared`). An answer is kept for its `s-maxage` or `max-age` less `Age`, or `ttl_secs` when it gives neither; one with `no-store`, `private`, `no-cache`, `Set-Cookie` or `Vary: *` is not kept (`respect_cache_control = false` keeps any listed status for `ttl_secs`, still never one with `Set-Cookie`). `Vary` keeps one answer per set of values; an answer the upstream compressed always varies by `accept-encoding`. A request with a cookie or an `Authorization` header the gateway didn't check goes upstream, unless that header is in `key_headers`. A client's own `Cache-Control: no-cache` is not obeyed, so no client can send every request through; empty the cache with `POST /api/cache/purge`. With `stale_if_error_secs`, an expired answer is kept that much longer and sent with `x-cache: STALE` when the upstream can't be reached, has no healthy target or answers 5xx. Answers larger than `max_body_bytes` are passed on, not kept. On a route that compresses, kept answers are compressed for each client. Each gateway keeps its cache in its own memory, `[cache] max_bytes` in all (default 256 MiB), least recently used dropped first. With `[cluster]` the gateways of a site share it: an answer one gateway keeps (body up to 1 MiB) is copied, in the background and signed with the fleet's secret, through the site's store to the others, so it is a hit on every gateway within about a second, and a purge on one empties all. A request never waits for the store; when it is down each gateway caches on its own. `[cache] fleet = false` turns sharing off. Not on LLM or redirect routes |
 | | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. Only GET, HEAD and OPTIONS without a body are copied, so a write is never carried out twice; the copy has no `x-dwarpal-signature`, and a TLS mirror gets its own name as `host`. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |

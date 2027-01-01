@@ -13,6 +13,15 @@
 //! more); in `report` mode it goes on, and the problem is counted and kept
 //! for the dashboard.
 //!
+//! With `responses` set, the upstream's answers are checked too: the
+//! status must be one the operation lists (exactly, as `2XX`, or through
+//! `default`), required response headers must be there and fit, the
+//! content type must be one the spec lists, and a JSON body must fit its
+//! schema. In `enforce` mode an answer whose status, headers or content
+//! type do not fit is replaced by a 502 before anything reaches the
+//! client; a body that does not fit is always only reported, because it
+//! streams to the client as it arrives.
+//!
 //! ```toml
 //! [[openapi]]
 //! name = "petstore"
@@ -23,7 +32,7 @@
 //! name = "pets"
 //! path_prefix = "/v1/pets"
 //! upstream = "pets"
-//! openapi = { spec = "petstore", mode = "enforce" }
+//! openapi = { spec = "petstore", mode = "enforce", responses = "report" }
 //! ```
 //!
 //! `dwarpal openapi import <spec> --upstream <name>` prints routes for a
@@ -110,6 +119,9 @@ pub struct RouteOpenApi {
     /// body is read before going upstream).
     #[serde(default, skip_serializing_if = "is_false")]
     pub skip_body: bool,
+    /// Check the upstream's answers too, and how. `None`: requests only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses: Option<Mode>,
 }
 
 /// Checks the `[[openapi]]` entries and the routes' references to them.
@@ -280,11 +292,41 @@ struct Op {
     segs: Vec<Seg>,
     params: Vec<Param>,
     body: Option<Body>,
+    /// Responses by status key (`200`, `2XX`, `DEFAULT`), in spec order.
+    responses: Vec<(String, Resp)>,
     operation_id: String,
     summary: String,
 }
 
+/// One response an operation lists.
+#[derive(Debug, Clone)]
+struct Resp {
+    /// Media types listed (lowercase), each with its schema or `Null`.
+    content: Vec<(String, Value)>,
+    /// Headers listed (lowercase names), but never `content-type`.
+    headers: Vec<RespHeader>,
+}
+
+#[derive(Debug, Clone)]
+struct RespHeader {
+    name: String,
+    required: bool,
+    schema: Value,
+}
+
 impl Op {
+    /// The response a status answers with: exact, then `NXX`, then
+    /// `default`.
+    fn response(&self, status: u16) -> Option<usize> {
+        let exact = status.to_string();
+        let range = format!("{}XX", status / 100);
+        self.responses
+            .iter()
+            .position(|(k, _)| *k == exact)
+            .or_else(|| self.responses.iter().position(|(k, _)| *k == range))
+            .or_else(|| self.responses.iter().position(|(k, _)| k == "DEFAULT"))
+    }
+
     fn literals(&self) -> usize {
         self.segs
             .iter()
@@ -327,6 +369,9 @@ pub struct OpView {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub summary: String,
     pub body: bool,
+    /// The statuses the operation lists (`200`, `4XX`, `default`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub responses: Vec<String>,
 }
 
 /// What was wrong with a request.
@@ -340,6 +385,17 @@ pub struct Violation {
 }
 
 impl Violation {
+    /// An upstream answer that does not fit: what the client gets, if it is
+    /// refused, is a 502.
+    fn bad_response(message: String) -> Violation {
+        Violation {
+            status: 502,
+            error: "response_not_in_spec",
+            message,
+            allow: None,
+        }
+    }
+
     fn bad(message: String) -> Violation {
         Violation {
             status: 400,
@@ -453,12 +509,60 @@ impl Spec {
                             .unwrap_or_default(),
                     }
                 });
+                let mut responses = Vec::new();
+                for (k, r) in op["responses"].as_object().into_iter().flatten() {
+                    let r = deref(&doc, r);
+                    let key = k.to_ascii_uppercase();
+                    let valid = key == "DEFAULT"
+                        || (key.len() == 3
+                            && matches!(key.as_bytes()[0], b'1'..=b'5')
+                            && (key[1..].bytes().all(|b| b.is_ascii_digit()) || &key[1..] == "XX"));
+                    if !valid {
+                        // Not a status, a range like 2XX, or default
+                        // (an `x-` extension, say): not an answer.
+                        continue;
+                    }
+                    let content = r["content"]
+                        .as_object()
+                        .map(|c| {
+                            c.iter()
+                                .map(|(t, v)| {
+                                    (
+                                        t.to_ascii_lowercase(),
+                                        deref(&doc, v)
+                                            .get("schema")
+                                            .cloned()
+                                            .unwrap_or(Value::Null),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let headers = r["headers"]
+                        .as_object()
+                        .map(|h| {
+                            h.iter()
+                                .filter(|(n, _)| !n.eq_ignore_ascii_case("content-type"))
+                                .map(|(n, v)| {
+                                    let v = deref(&doc, v);
+                                    RespHeader {
+                                        name: n.to_ascii_lowercase(),
+                                        required: v["required"].as_bool().unwrap_or(false),
+                                        schema: v.get("schema").cloned().unwrap_or(Value::Null),
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    responses.push((key, Resp { content, headers }));
+                }
                 ops.push(Op {
                     method: m.to_ascii_uppercase(),
                     template: template.clone(),
                     segs: segs.clone(),
                     params,
                     body,
+                    responses,
                     operation_id: op["operationId"].as_str().unwrap_or("").to_string(),
                     summary: op["summary"].as_str().unwrap_or("").to_string(),
                 });
@@ -514,6 +618,17 @@ impl Spec {
                 operation_id: o.operation_id.clone(),
                 summary: o.summary.clone(),
                 body: o.body.is_some(),
+                responses: o
+                    .responses
+                    .iter()
+                    .map(|(k, _)| {
+                        if k == "DEFAULT" {
+                            "default".to_string()
+                        } else {
+                            k.clone()
+                        }
+                    })
+                    .collect(),
             })
             .collect();
         v.sort_by(|a, b| {
@@ -612,7 +727,7 @@ impl Spec {
                 }
                 Some(v) if !p.schema.is_null() => {
                     let mut found = Vec::new();
-                    self.validate(&p.schema, &v, "", &mut found, 0, false);
+                    self.validate(&p.schema, &v, "", &mut found, 0, true);
                     for e in found {
                         errs.push(format!("{} '{}'{e}", p.at.label(), p.name));
                     }
@@ -718,6 +833,128 @@ impl Spec {
             Ok(())
         } else {
             Err(Violation::bad(summarize(
+                errs.into_iter().map(|e| format!("body{e}")).collect(),
+            )))
+        }
+    }
+
+    /// Checks an answer's status, headers and content type against the
+    /// operation the request matched. On success, says whether its body is
+    /// to be checked too: the response has a JSON schema for the answer's
+    /// content type.
+    pub fn check_response_head<'h>(
+        &self,
+        op: usize,
+        status: u16,
+        headers: &dyn Fn(&str) -> Option<&'h str>,
+        has_body: bool,
+    ) -> Result<Option<RespBodyCheck>, Violation> {
+        let o = &self.ops[op];
+        if o.responses.is_empty() {
+            return Ok(None);
+        }
+        let Some(ri) = o.response(status) else {
+            let listed: Vec<String> = o
+                .responses
+                .iter()
+                .map(|(k, _)| k.replace("DEFAULT", "default"))
+                .collect();
+            return Err(Violation::bad_response(format!(
+                "status {status} is not an answer of {} {} (the spec lists {})",
+                o.method,
+                o.template,
+                listed.join(", ")
+            )));
+        };
+        let r = &o.responses[ri].1;
+        let mut errs = Vec::new();
+        for h in &r.headers {
+            match headers(&h.name) {
+                None if h.required => errs.push(format!("header '{}' is required", h.name)),
+                Some(v) if !h.schema.is_null() => {
+                    let v = self.coerce(&h.schema, &[v.trim()], false);
+                    let mut found = Vec::new();
+                    self.validate(&h.schema, &v, "", &mut found, 0, false);
+                    for e in found {
+                        errs.push(format!("header '{}'{e}", h.name));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !errs.is_empty() {
+            return Err(Violation::bad_response(summarize(errs)));
+        }
+        // A spec that lists no content says nothing about the body.
+        if !has_body || r.content.is_empty() {
+            return Ok(None);
+        }
+        let ct = headers("content-type")
+            .map(|c| {
+                c.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        let Some((_, schema)) = media_match(&r.content, &ct) else {
+            let listed: Vec<&str> = r.content.iter().map(|(t, _)| t.as_str()).collect();
+            return Err(Violation::bad_response(if ct.is_empty() {
+                format!(
+                    "the answer has no content-type; the spec lists {}",
+                    listed.join(", ")
+                )
+            } else {
+                format!(
+                    "content-type {ct} is not one the spec lists for {status} ({})",
+                    listed.join(", ")
+                )
+            }));
+        };
+        // A compressed body can't be read as it streams past.
+        let encoded = headers("content-encoding")
+            .is_some_and(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity"));
+        if schema.is_null() || !is_json(&ct) || encoded {
+            return Ok(None);
+        }
+        Ok(Some(RespBodyCheck { op, response: ri }))
+    }
+
+    /// Checks an answer's body, read whole, against its response schema.
+    pub fn check_response_body(
+        &self,
+        check: &RespBodyCheck,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<(), Violation> {
+        let r = &self.ops[check.op].responses[check.response].1;
+        let ct = content_type
+            .map(|c| {
+                c.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        let Some((_, schema)) = media_match(&r.content, &ct) else {
+            return Ok(());
+        };
+        if body.is_empty() {
+            return Err(Violation::bad_response(
+                "the answer's body is empty; the spec describes one".into(),
+            ));
+        }
+        let v: Value = serde_json::from_slice(body).map_err(|e| {
+            Violation::bad_response(format!("the answer's body is not valid JSON: {e}"))
+        })?;
+        let mut errs = Vec::new();
+        self.validate(schema, &v, "", &mut errs, 0, false);
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(Violation::bad_response(summarize(
                 errs.into_iter().map(|e| format!("body{e}")).collect(),
             )))
         }
@@ -1047,15 +1284,22 @@ impl Spec {
                             continue;
                         }
                         // A read-only property is the server's to fill in:
-                        // a request need not send it.
-                        let read_only = request
-                            && props
+                        // a request need not send it. A write-only one
+                        // (a password) never comes back in an answer.
+                        let flag = |k: &str| {
+                            props
                                 .and_then(|p| p.get(r))
                                 .map(|p| self.resolve(p))
-                                .and_then(|p| p.get("readOnly"))
+                                .and_then(|p| p.get(k))
                                 .and_then(Value::as_bool)
-                                == Some(true);
-                        if !read_only {
+                                == Some(true)
+                        };
+                        let exempt = if request {
+                            flag("readOnly")
+                        } else {
+                            flag("writeOnly")
+                        };
+                        if !exempt {
                             errs.push(format!(
                                 "{}: '{r}' is required",
                                 if at.is_empty() { "" } else { at }
@@ -1168,12 +1412,191 @@ pub struct BodyCheck {
     op: usize,
 }
 
+/// An answer's body still to check once it has gone by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RespBodyCheck {
+    op: usize,
+    response: usize,
+}
+
+/// A request whose answer a route checks: made when the request starts,
+/// used when the answer's head arrives.
+#[derive(Debug)]
+pub struct ResponseCheck {
+    spec: std::sync::Arc<Spec>,
+    route: String,
+    mode: Mode,
+    op: usize,
+    method: String,
+    path: String,
+}
+
+/// What an engine does with an answer's head after
+/// `ResponseCheck::head`.
+#[derive(Debug)]
+pub enum RespVerdict {
+    /// Send it on; nothing more to check.
+    Pass,
+    /// Send it on, feeding the body to the tap as it goes by.
+    Body(Box<ResponseTap>),
+    /// Answer 502 in its place. The violation says what was wrong, for
+    /// logs; the client gets only that the answer did not fit.
+    Refuse(Violation),
+}
+
+/// The message a client gets with a refused answer: what was wrong stays
+/// in the dashboard and the log.
+pub const RESPONSE_REFUSED: &str = "the upstream's answer does not fit the API spec";
+
+impl ResponseCheck {
+    /// Checks an answer's head; counts it unless its body is still to be
+    /// checked. `content_length` is the body's length when known.
+    pub fn head<'h>(
+        self: Box<Self>,
+        status: u16,
+        headers: &dyn Fn(&str) -> Option<&'h str>,
+        has_body: bool,
+        content_length: Option<u64>,
+    ) -> RespVerdict {
+        let st = stats(&self.spec.name);
+        let has_body = has_body && self.method != "HEAD";
+        match self
+            .spec
+            .check_response_head(self.op, status, headers, has_body)
+        {
+            Ok(Some(check)) => {
+                let max = self.spec.max_body_bytes;
+                // Too large to keep a copy of: the head fit, which is all
+                // that is checked.
+                if content_length.is_some_and(|n| n > max) {
+                    st.resp_passed.fetch_add(1, Ordering::Relaxed);
+                    return RespVerdict::Pass;
+                }
+                let content_type = headers("content-type").map(str::to_string);
+                RespVerdict::Body(Box::new(ResponseTap {
+                    check: self,
+                    body_check: check,
+                    status,
+                    content_type,
+                    buf: Vec::new(),
+                    max: usize::try_from(max).unwrap_or(usize::MAX),
+                    over: false,
+                }))
+            }
+            Ok(None) => {
+                st.resp_passed.fetch_add(1, Ordering::Relaxed);
+                RespVerdict::Pass
+            }
+            Err(v) => {
+                let refused = self.mode == Mode::Enforce;
+                self.record(status, &v, refused);
+                if refused {
+                    RespVerdict::Refuse(v)
+                } else {
+                    RespVerdict::Pass
+                }
+            }
+        }
+    }
+
+    fn record(&self, status: u16, v: &Violation, refused: bool) {
+        let st = stats(&self.spec.name);
+        if refused {
+            st.resp_refused.fetch_add(1, Ordering::Relaxed);
+            log::warn!(
+                "openapi {}: {} {} on route {}: refused the upstream's {status}: {}",
+                self.spec.name,
+                self.method,
+                self.path,
+                self.route,
+                v.message
+            );
+        } else {
+            st.resp_reported.fetch_add(1, Ordering::Relaxed);
+            log::info!(
+                "openapi {}: {} {} on route {}: the upstream's {status} does not fit the spec: {}",
+                self.spec.name,
+                self.method,
+                self.path,
+                self.route,
+                v.message
+            );
+        }
+        keep_recent(
+            st,
+            json!({
+                "at": crate::access_log::now_ms(),
+                "kind": "response",
+                "route": self.route,
+                "method": self.method,
+                "path": self.path,
+                "status": status,
+                "error": v.error,
+                "message": v.message,
+                "refused": refused,
+            }),
+        );
+    }
+}
+
+/// A copy of an answer's body, kept as it streams to the client (up to
+/// the spec's `max_body_bytes`) and checked when it ends.
+#[derive(Debug)]
+pub struct ResponseTap {
+    check: Box<ResponseCheck>,
+    body_check: RespBodyCheck,
+    status: u16,
+    content_type: Option<String>,
+    buf: Vec<u8>,
+    max: usize,
+    over: bool,
+}
+
+impl ResponseTap {
+    pub fn feed(&mut self, d: &[u8]) {
+        if self.over {
+            return;
+        }
+        if self.buf.len() + d.len() > self.max {
+            // Past the limit: only the head is checked.
+            self.over = true;
+            self.buf = Vec::new();
+            return;
+        }
+        self.buf.extend_from_slice(d);
+    }
+
+    /// Checks the body once it has all gone by. A body cut off (`complete`
+    /// false) is not judged.
+    pub fn finish(self, complete: bool) {
+        let st = stats(&self.check.spec.name);
+        if self.over || !complete {
+            st.resp_passed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        match self.check.spec.check_response_body(
+            &self.body_check,
+            self.content_type.as_deref(),
+            &self.buf,
+        ) {
+            Ok(()) => {
+                st.resp_passed.fetch_add(1, Ordering::Relaxed);
+            }
+            // Already on its way to the client: reported, whatever the
+            // mode.
+            Err(v) => self.check.record(self.status, &v, false),
+        }
+    }
+}
+
 /// A route's spec and mode, as the runtime keeps them.
 #[derive(Debug, Clone)]
 pub struct Validator {
     pub spec: std::sync::Arc<Spec>,
     pub mode: Mode,
     pub skip_body: bool,
+    /// Check the upstream's answers too, and how.
+    pub responses: Option<Mode>,
     pub route: String,
 }
 
@@ -1190,6 +1613,22 @@ pub enum Verdict {
 }
 
 impl Validator {
+    /// For a route that checks answers: the operation the request matched,
+    /// to check its answer against. `None` when answers go unchecked or
+    /// the request is not in the spec.
+    pub fn response_check(&self, method: &str, path: &str) -> Option<Box<ResponseCheck>> {
+        let mode = self.responses?;
+        let (op, _) = self.spec.find(method, path).ok()?;
+        Some(Box::new(ResponseCheck {
+            spec: std::sync::Arc::clone(&self.spec),
+            route: self.route.clone(),
+            mode,
+            op,
+            method: method.to_string(),
+            path: path.to_string(),
+        }))
+    }
+
     /// Checks a request head; counts the outcome.
     pub fn head(&self, req: &Head<'_>, content_length: Option<u64>) -> Verdict {
         let st = stats(&self.spec.name);
@@ -1263,12 +1702,11 @@ impl Validator {
                 v.message
             );
         }
-        if let Ok(mut recent) = st.recent.lock() {
-            if recent.len() >= RECENT {
-                recent.pop_front();
-            }
-            recent.push_back(json!({
+        keep_recent(
+            st,
+            json!({
                 "at": crate::access_log::now_ms(),
+                "kind": "request",
                 "route": self.route,
                 "method": method,
                 "path": path,
@@ -1276,8 +1714,8 @@ impl Validator {
                 "error": v.error,
                 "message": v.message,
                 "refused": refused,
-            }));
-        }
+            }),
+        );
         if refused {
             Verdict::Refuse(v)
         } else {
@@ -1315,6 +1753,7 @@ pub fn build(specs: &[SpecConfig], routes: &[RouteConfig]) -> Result<Built, Stri
                 spec: std::sync::Arc::clone(loaded.iter().find(|s| s.name == o.spec)?),
                 mode: o.mode,
                 skip_body: o.skip_body,
+                responses: o.responses,
                 route: r.name.clone(),
             })
         })
@@ -1340,6 +1779,7 @@ pub fn view(spec: &Spec, cfg: &crate::config::Config, operations: bool) -> Value
                 "path_prefix": r.path_prefix,
                 "mode": o.mode,
                 "skip_body": o.skip_body,
+                "responses": o.responses,
             }))
         })
         .collect();
@@ -1378,7 +1818,21 @@ pub struct SpecStats {
     pub passed: AtomicU64,
     pub refused: AtomicU64,
     pub reported: AtomicU64,
+    /// The same for upstream answers, on routes that check them.
+    pub resp_passed: AtomicU64,
+    pub resp_refused: AtomicU64,
+    pub resp_reported: AtomicU64,
+    /// Requests and answers that did not fit, newest last.
     pub recent: Mutex<VecDeque<Value>>,
+}
+
+fn keep_recent(st: &SpecStats, entry: Value) {
+    if let Ok(mut recent) = st.recent.lock() {
+        if recent.len() >= RECENT {
+            recent.pop_front();
+        }
+        recent.push_back(entry);
+    }
 }
 
 static STATS: Mutex<Option<HashMap<String, &'static SpecStats>>> = Mutex::new(None);
@@ -1407,6 +1861,11 @@ pub fn stats_view(name: &str) -> Value {
         "passed": s.passed.load(Ordering::Relaxed),
         "refused": s.refused.load(Ordering::Relaxed),
         "reported": s.reported.load(Ordering::Relaxed),
+        "responses": {
+            "passed": s.resp_passed.load(Ordering::Relaxed),
+            "refused": s.resp_refused.load(Ordering::Relaxed),
+            "reported": s.resp_reported.load(Ordering::Relaxed),
+        },
         "recent": recent,
     })
 }
@@ -1442,6 +1901,9 @@ pub struct ImportOptions {
     /// Check requests against the spec, and how. `None`: routes only.
     #[serde(default)]
     pub validate: Option<Mode>,
+    /// Check the upstream's answers too (only with `validate`).
+    #[serde(default)]
+    pub responses: Option<Mode>,
     /// Overrides the spec's base path.
     #[serde(default)]
     pub base_path: Option<String>,
@@ -1602,6 +2064,9 @@ pub fn import(spec: &Spec, opts: &ImportOptions) -> Result<Vec<RouteConfig>, Str
         }
         if let Some(m) = opts.validate {
             r["openapi"] = json!({ "spec": opts.spec, "mode": m });
+            if let Some(rm) = opts.responses {
+                r["openapi"]["responses"] = json!(rm);
+            }
         }
         routes.push(serde_json::from_value(r).map_err(|e| e.to_string())?);
     }
@@ -2266,6 +2731,7 @@ components:
             spec: spec.clone(),
             mode: Mode::Report,
             skip_body: false,
+            responses: None,
             route: "r".into(),
         };
         assert!(matches!(
@@ -2422,5 +2888,199 @@ components:
         assert_eq!(p("https://x.com"), "");
         assert_eq!(p("https://x.com/{v}"), "");
         assert_eq!(p("http://localhost:8080/a/b?x"), "/a/b");
+    }
+
+    const ANSWERS: &str = r##"
+openapi: 3.1.0
+info: { title: Users, version: "1" }
+paths:
+  /users/{id}:
+    get:
+      responses:
+        "200":
+          headers:
+            X-Rate: { required: true, schema: { type: integer } }
+            Content-Type: { required: true }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, password]
+                properties:
+                  id: { type: integer }
+                  password: { type: string, writeOnly: true }
+        4xx:
+          content:
+            application/problem+json: { schema: { type: object, required: [title] } }
+        x-internal: {}
+  /health:
+    get: {}
+"##;
+
+    fn answers() -> Spec {
+        let c = SpecConfig {
+            name: "users".into(),
+            file: String::new(),
+            inline: ANSWERS.into(),
+            base_path: None,
+            max_body_bytes: default_max_body(),
+            reject_unknown_query: false,
+        };
+        Spec::load(&c).unwrap()
+    }
+
+    fn answer(
+        s: &Spec,
+        path: &str,
+        status: u16,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<(), Violation> {
+        let (op, _) = s.find("GET", path).unwrap();
+        let h = |n: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(n))
+                .map(|(_, v)| *v)
+        };
+        match s.check_response_head(op, status, &h, body.is_some())? {
+            Some(c) => s.check_response_body(&c, h("content-type"), body.unwrap().as_bytes()),
+            None => Ok(()),
+        }
+    }
+
+    #[test]
+    fn answers_are_checked() {
+        let s = answers();
+        let ok = [("content-type", "application/json"), ("x-rate", "5")];
+        // A write-only property is never sent back, required or not.
+        assert_eq!(
+            answer(&s, "/users/1", 200, &ok, Some(r#"{"id":1}"#)),
+            Ok(())
+        );
+        let e = answer(&s, "/users/1", 200, &ok, Some(r#"{"id":"x"}"#)).unwrap_err();
+        assert_eq!((e.status, e.error), (502, "response_not_in_spec"));
+        assert!(
+            e.message.contains("body.id: must be an integer"),
+            "{}",
+            e.message
+        );
+        let e = answer(&s, "/users/1", 200, &ok, Some("nope")).unwrap_err();
+        assert!(e.message.contains("not valid JSON"), "{}", e.message);
+        let e = answer(&s, "/users/1", 200, &ok[..1], Some("{}")).unwrap_err();
+        assert!(
+            e.message.contains("header 'x-rate' is required"),
+            "{}",
+            e.message
+        );
+        let bad_rate = [("content-type", "application/json"), ("x-rate", "lots")];
+        let e = answer(&s, "/users/1", 200, &bad_rate, Some("{}")).unwrap_err();
+        assert!(e.message.contains("header 'x-rate'"), "{}", e.message);
+        let e = answer(
+            &s,
+            "/users/1",
+            200,
+            &[("x-rate", "1"), ("content-type", "text/html")],
+            Some("<p>"),
+        )
+        .unwrap_err();
+        assert!(
+            e.message.contains("text/html is not one the spec lists"),
+            "{}",
+            e.message
+        );
+        // 4xx is a range; x-internal is not an answer at all.
+        let problem = [("content-type", "application/problem+json")];
+        assert_eq!(
+            answer(&s, "/users/1", 404, &problem, Some(r#"{"title":"no"}"#)),
+            Ok(())
+        );
+        assert!(answer(&s, "/users/1", 409, &problem, Some("{}")).is_err());
+        let e = answer(&s, "/users/1", 500, &problem, Some("{}")).unwrap_err();
+        assert!(
+            e.message.contains(
+                "status 500 is not an answer of GET /users/{id} (the spec lists 200, 4XX)"
+            ),
+            "{}",
+            e.message
+        );
+        // No body to check; a compressed body is not read.
+        assert_eq!(answer(&s, "/users/1", 200, &ok, None), Ok(()));
+        let gz = [
+            ("content-type", "application/json"),
+            ("x-rate", "5"),
+            ("content-encoding", "gzip"),
+        ];
+        assert_eq!(
+            answer(&s, "/users/1", 200, &gz, Some("\u{1f}\u{8b}")),
+            Ok(())
+        );
+        // An operation that lists no answers takes any.
+        assert_eq!(answer(&s, "/health", 503, &[], Some("down")), Ok(()));
+        let ops = s.operations();
+        assert_eq!(
+            ops.iter()
+                .find(|o| o.path == "/users/{id}")
+                .unwrap()
+                .responses,
+            ["200", "4XX"]
+        );
+    }
+
+    #[test]
+    fn answer_taps_count_and_keep_misfits() {
+        let spec = std::sync::Arc::new(answers());
+        let v = Validator {
+            spec: std::sync::Arc::clone(&spec),
+            mode: Mode::Report,
+            skip_body: false,
+            responses: Some(Mode::Enforce),
+            route: "users".into(),
+        };
+        let st = stats("users");
+        let before = st.resp_reported.load(Ordering::Relaxed);
+        assert!(v.response_check("GET", "/nowhere").is_none());
+        let off = Validator {
+            responses: None,
+            ..v.clone()
+        };
+        assert!(off.response_check("GET", "/users/1").is_none());
+        let h = |n: &str| match n {
+            "content-type" => Some("application/json"),
+            "x-rate" => Some("1"),
+            _ => None,
+        };
+        let RespVerdict::Body(mut t) = v
+            .response_check("GET", "/users/1")
+            .unwrap()
+            .head(200, &h, true, None)
+        else {
+            panic!("the body is to be checked");
+        };
+        t.feed(br#"{"id":"#);
+        t.feed(br#""one"}"#);
+        t.finish(true);
+        assert_eq!(st.resp_reported.load(Ordering::Relaxed), before + 1);
+        // A status the spec lacks is refused in enforce mode.
+        let RespVerdict::Refuse(x) =
+            v.response_check("GET", "/users/1")
+                .unwrap()
+                .head(302, &h, false, Some(0))
+        else {
+            panic!("302 is not listed");
+        };
+        assert!(x.message.contains("302"));
+        assert!(st.resp_refused.load(Ordering::Relaxed) >= 1);
+        let recent = stats_view("users")["recent"].clone();
+        assert_eq!(recent[0]["kind"], "response");
+        assert_eq!(recent[0]["refused"], true);
+        // A body past max_body_bytes is not kept: only its head is checked.
+        let RespVerdict::Pass =
+            v.response_check("GET", "/users/1")
+                .unwrap()
+                .head(200, &h, true, Some(u64::MAX))
+        else {
+            panic!("too large to check");
+        };
     }
 }

@@ -147,13 +147,13 @@
     const rows = (d.routes || []).filter((r) => (!picked || picked.has(r.route)) && (cached.has(r.route) || r.entries));
     for (const name of cached) {
       if ((!picked || picked.has(name)) && !rows.some((r) => r.route === name)) {
-        rows.push({ route: name, entries: 0, expired: 0, bytes: 0, hits: 0, misses: 0, bypassed: 0, stale: 0, stored: 0 });
+        rows.push({ route: name, entries: 0, expired: 0, bytes: 0, hits: 0, misses: 0, bypassed: 0, stale: 0, stored: 0, from_fleet: 0 });
       }
     }
     rows.sort((a, b) => a.route.localeCompare(b.route));
     const kept = rows.reduce((n, r) => n + r.entries, 0);
     const bytes = rows.reduce((n, r) => n + r.bytes, 0);
-    totals.textContent = kept + " answers, " + size(bytes) + " of " + size(d.max_bytes) + " · kept in this gateway's memory";
+    totals.textContent = kept + " answers, " + size(bytes) + " of " + size(d.max_bytes) + (d.shared ? " · in this gateway's memory, shared with the site's other gateways" : " · kept in this gateway's memory");
     clearAll.hidden = !kept || !!picked;
     if (!rows.length) {
       body.replaceChildren(make("p", "No route caches its answers. Turn it on under Response cache when you edit a route.", "muted"));
@@ -180,7 +180,8 @@
       cell(row, r.misses.toLocaleString("en-US"), "num");
       cell(row, r.bypassed.toLocaleString("en-US"), "num");
       cell(row, r.stale.toLocaleString("en-US"), r.stale ? "num warn" : "num");
-      cell(row, r.entries + (r.expired ? " (" + r.expired + " expired)" : ""), "num");
+      const copied = d.shared && r.from_fleet ? ", " + r.from_fleet.toLocaleString("en-US") + " from other gateways" : "";
+      cell(row, r.entries + (r.expired ? " (" + r.expired + " expired)" : "") + copied, "num");
       cell(row, size(r.bytes), "num");
       const act = cell(row, "");
       if (r.entries) button(act, "Clear", "secondary", () => clear(r.route));

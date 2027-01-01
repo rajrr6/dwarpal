@@ -1785,7 +1785,9 @@ async fn prepare<'r>(
     // The route's OpenAPI spec, after sign-in and rate limits and before
     // plugins: it describes the API as clients call it.
     let mut openapi = None;
+    let mut openapi_resp = None;
     if let Some(v) = rt.openapi[route_idx].as_ref() {
+        openapi_resp = v.response_check(method_str, path);
         let content_length = match framing {
             Framing::None => Some(0),
             Framing::Length(n) => Some(n),
@@ -2261,6 +2263,7 @@ async fn prepare<'r>(
         idem_key,
         idem_client,
         openapi,
+        openapi_resp,
         cache,
         web,
         grpc_json,
@@ -2543,6 +2546,9 @@ fn plugin_failed() -> Answer {
 }
 
 /// What `prepare` decided for one request.
+// Made once per request and taken apart at once: boxing `Forward` would
+// only add an allocation.
+#[allow(clippy::large_enum_variant)]
 enum Plan<'r> {
     Answer(Answer),
     Forward(Forward<'r>),
@@ -2660,6 +2666,8 @@ struct Forward<'r> {
     idem_client: String,
     /// A body to check against the route's OpenAPI spec once read.
     openapi: Option<Box<OpenApiBody<'r>>>,
+    /// The answer to check against the route's OpenAPI spec.
+    openapi_resp: Option<Box<crate::openapi::ResponseCheck>>,
     /// A request the response cache looked up and missed: its answer may
     /// be kept.
     cache: Option<Box<crate::cache::Fill>>,
@@ -2799,6 +2807,50 @@ fn cache_record(
     a.set_headers
         .push((crate::cache::HEADER.to_string(), "MISS".to_string()));
     (*fill).record(status, owned_headers(buf, hdrs))
+}
+
+/// Checks an upstream answer's head against the route's OpenAPI spec:
+/// `Ok` with the tap its body goes through, if that is checked too, or
+/// `Err` when the answer is to be replaced by a 502.
+fn openapi_answer(
+    check: Option<Box<crate::openapi::ResponseCheck>>,
+    status: u16,
+    buf: &[u8],
+    hdrs: &[Hdr],
+    framing: Framing,
+    log: &mut ReqLog,
+) -> Result<Option<Box<crate::openapi::ResponseTap>>, ()> {
+    let Some(check) = check else {
+        return Ok(None);
+    };
+    let find = |n: &str| {
+        hdrs.iter()
+            .find(|h| eq_ic(slice(buf, h.name), n))
+            .and_then(|h| std::str::from_utf8(slice(buf, h.value)).ok())
+    };
+    let length = match framing {
+        Framing::None => Some(0),
+        Framing::Length(n) => Some(n),
+        _ => None,
+    };
+    match check.head(status, &find, length != Some(0), length) {
+        crate::openapi::RespVerdict::Pass => Ok(None),
+        crate::openapi::RespVerdict::Body(t) => Ok(Some(t)),
+        crate::openapi::RespVerdict::Refuse(v) => {
+            log.error = Some(format!("upstream answered {status}: {}", v.message));
+            Err(())
+        }
+    }
+}
+
+fn openapi_refused() -> Answer {
+    Answer::Error {
+        status: 502,
+        error: "response_not_in_spec",
+        message: crate::openapi::RESPONSE_REFUSED,
+        extra: Vec::new(),
+        reuse: false,
+    }
 }
 
 fn cache_max(rt: &Runtime) -> usize {
@@ -3758,6 +3810,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         accept_encoding,
         mut cache,
         web,
+        openapi_resp,
         ..
     } = f;
     // A request body already read in full goes out with the head.
@@ -3885,6 +3938,17 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         answer_h1(client, log, &a).await?;
         return Ok(Next::Close);
     }
+    let mut oa_tap = if resp.status == 101 {
+        None
+    } else {
+        match openapi_answer(openapi_resp, resp.status, ub, &resp.hdrs, rframing, log) {
+            Ok(t) => t,
+            Err(()) => {
+                answer_h1(client, log, &openapi_refused()).await?;
+                return Ok(Next::Close);
+            }
+        }
+    };
     log.status = resp.status;
     if let Some(g) = &mut llm_guard {
         g.observe(resp.status, ub, &resp.hdrs);
@@ -4014,7 +4078,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     c.ubuf.advance(resp.len);
     if let Some(enc) = compress {
         client.write_all(&c.out).await?;
-        let tap = f_llm || idem.is_some() || cache_rec.is_some();
+        let tap = f_llm || idem.is_some() || cache_rec.is_some() || oa_tap.is_some();
         let mut feed = |d: &[u8]| {
             if let Some(g) = &mut llm_guard {
                 g.feed(d);
@@ -4024,6 +4088,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             }
             if let Some(r) = &mut cache_rec {
                 r.feed(d);
+            }
+            if let Some(t) = &mut oa_tap {
+                t.feed(d);
             }
         };
         compressed_h1(
@@ -4041,6 +4108,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         }
         if let Some(r) = cache_rec {
             r.finish(&shared.cache, cache_max(rt));
+        }
+        if let Some(t) = oa_tap {
+            t.finish(true);
         }
         if up_keepalive && c.ubuf.is_empty() {
             worker.give_back(target_addr, sni, upstream);
@@ -4063,6 +4133,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             if let Some(r) = &mut cache_rec {
                 r.feed(&c.ubuf[..n as usize]);
             }
+            if let Some(t) = &mut oa_tap {
+                t.feed(&c.ubuf[..n as usize]);
+            }
             c.out.extend_from_slice(&c.ubuf[..n as usize]);
             c.ubuf.advance(n as usize);
             Framing::None
@@ -4070,7 +4143,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         f => f,
     };
     client.write_all(&c.out).await?;
-    let tap = f_llm || idem.is_some() || cache_rec.is_some();
+    let tap = f_llm || idem.is_some() || cache_rec.is_some() || oa_tap.is_some();
     let mut feed = |d: &[u8]| {
         if let Some(g) = &mut llm_guard {
             g.feed(d);
@@ -4080,6 +4153,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         }
         if let Some(r) = &mut cache_rec {
             r.feed(d);
+        }
+        if let Some(t) = &mut oa_tap {
+            t.feed(d);
         }
     };
     copy_body(
@@ -4098,6 +4174,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     }
     if let Some(r) = cache_rec {
         r.finish(&shared.cache, cache_max(rt));
+    }
+    if let Some(t) = oa_tap {
+        t.finish(true);
     }
 
     // Return the upstream connection only when it is clean.
@@ -4967,6 +5046,17 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
         log.error = Some(format!("upstream answered {}", resp.status));
         return answer_mux(&mut respond, log, &a).await;
     }
+    let mut oa_tap = match openapi_answer(
+        f.openapi_resp.take(),
+        resp.status,
+        ub,
+        &resp.hdrs,
+        rframing,
+        log,
+    ) {
+        Ok(t) => t,
+        Err(()) => return answer_mux(&mut respond, log, &openapi_refused()).await,
+    };
     log.status = resp.status;
     if let Some(h) = resp
         .hdrs
@@ -5051,7 +5141,7 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
     let end = matches!(rframing, Framing::None | Framing::Length(0));
     respond.head(out, end).await?;
     c.ubuf.advance(resp.len);
-    let tap = llm_guard.is_some() || idem.is_some() || cache_rec.is_some();
+    let tap = llm_guard.is_some() || idem.is_some() || cache_rec.is_some() || oa_tap.is_some();
     let mut feed = |d: &[u8]| {
         if let Some(g) = &mut llm_guard {
             g.feed(d);
@@ -5061,6 +5151,9 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
         }
         if let Some(r) = &mut cache_rec {
             r.feed(d);
+        }
+        if let Some(t) = &mut oa_tap {
+            t.feed(d);
         }
     };
     if let Some(enc) = compress.filter(|_| !end) {
@@ -5098,6 +5191,9 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
     }
     if let Some(r) = cache_rec {
         r.finish(&shared.cache, cache_max(rt));
+    }
+    if let Some(t) = oa_tap {
+        t.finish(true);
     }
     if up_keepalive && c.ubuf.is_empty() {
         worker.give_back(target, f.sni, upstream);

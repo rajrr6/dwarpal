@@ -29,8 +29,14 @@
 //! longer, and sent (with `x-cache: STALE`) when the upstream can't be
 //! reached, has no healthy target, or answers with a 5xx.
 //!
-//! Each gateway keeps its own cache, at most `[cache] max_bytes` in all,
-//! dropping the least recently used answers first.
+//! Each gateway keeps its cache in its own memory, at most `[cache]
+//! max_bytes` in all, dropping the least recently used answers first. With
+//! `[cluster]` the gateways of a site also copy each other's answers (see
+//! [`crate::cacheshare`]): an answer one gateway keeps is sent, in the
+//! background, through the site's store to the others, which keep it too,
+//! so a page fetched once is a hit on every gateway within about a second.
+//! A request never waits for the store; when it is down each gateway goes
+//! on with its own cache. A purge on one gateway empties every gateway's.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -61,15 +67,24 @@ pub struct CacheConfig {
     /// Most bytes of answers kept, over every route.
     #[serde(default = "default_max_bytes")]
     pub max_bytes: usize,
+    /// With `[cluster]`: copy answers to and from the site's other
+    /// gateways. Off: each gateway caches alone.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub fleet: bool,
 }
 
 impl Default for CacheConfig {
     fn default() -> CacheConfig {
         CacheConfig {
             max_bytes: DEFAULT_MAX_BYTES,
+            fleet: true,
         }
     }
 }
+
+/// Largest answer body copied to the site's other gateways; larger ones
+/// stay on the gateway that fetched them, so the store stays small.
+pub const FLEET_MAX_BODY: usize = 1024 * 1024;
 
 fn default_max_bytes() -> usize {
     DEFAULT_MAX_BYTES
@@ -195,11 +210,98 @@ pub struct Entry {
     /// The answer's age when it arrived.
     age_then: u64,
     stored: Instant,
+    /// When it was kept, in Unix milliseconds, for other gateways.
+    stored_ms: u64,
     fresh_until: Instant,
     keep_until: Instant,
 }
 
+/// An answer as it goes to the site's other gateways: its parts, with
+/// times in Unix milliseconds, then the body.
+#[derive(Debug, Serialize, Deserialize)]
+struct Wire {
+    status: u16,
+    headers: Vec<(String, String)>,
+    vary: Vec<(String, Option<String>)>,
+    route: String,
+    path: String,
+    age_then: u64,
+    stored_ms: u64,
+    fresh_ms: u64,
+    keep_ms: u64,
+}
+
+/// What to tell the site's other gateways.
+#[derive(Debug)]
+pub enum Share {
+    /// An answer kept here: its key, its place in the store (key and
+    /// variant), how long to keep it there, and its bytes.
+    Keep {
+        id: String,
+        ttl_ms: u64,
+        bytes: Vec<u8>,
+    },
+    /// A purge made here.
+    Purge {
+        route: Option<String>,
+        path_prefix: Option<String>,
+        at_ms: u64,
+    },
+}
+
 impl Entry {
+    /// The entry's bytes for the site's other gateways, and until when (in
+    /// Unix milliseconds) they may keep it.
+    fn to_wire(&self, now: Instant, now_ms: u64) -> (Vec<u8>, u64) {
+        let left = |t: Instant| now_ms + t.saturating_duration_since(now).as_millis() as u64;
+        let w = Wire {
+            status: self.status,
+            headers: self.headers.clone(),
+            vary: self.vary.clone(),
+            route: self.route.clone(),
+            path: self.path.clone(),
+            age_then: self.age_then,
+            stored_ms: self.stored_ms,
+            fresh_ms: left(self.fresh_until),
+            keep_ms: left(self.keep_until),
+        };
+        let meta = serde_json::to_vec(&w).unwrap_or_default();
+        let mut out = Vec::with_capacity(4 + meta.len() + self.body.len());
+        out.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        out.extend_from_slice(&meta);
+        out.extend_from_slice(&self.body);
+        (out, w.keep_ms)
+    }
+
+    /// An entry another gateway sent, or `None` when it is malformed or
+    /// past its keep time.
+    fn from_wire(b: &[u8], now: Instant, now_ms: u64) -> Option<Entry> {
+        let n = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        let meta = b.get(4..4 + n)?;
+        let body = b.get(4 + n..)?.to_vec();
+        let w: Wire = serde_json::from_slice(meta).ok()?;
+        if w.keep_ms <= now_ms {
+            return None;
+        }
+        let at = |ms: u64| now + Duration::from_millis(ms.saturating_sub(now_ms));
+        let stored = now
+            .checked_sub(Duration::from_millis(now_ms.saturating_sub(w.stored_ms)))
+            .unwrap_or(now);
+        Some(Entry {
+            status: w.status,
+            headers: w.headers,
+            body,
+            vary: w.vary,
+            route: w.route,
+            path: w.path,
+            age_then: w.age_then,
+            stored,
+            stored_ms: w.stored_ms,
+            fresh_until: at(w.fresh_ms),
+            keep_until: at(w.keep_ms),
+        })
+    }
+
     fn size(&self) -> usize {
         self.body.len()
             + self
@@ -259,6 +361,8 @@ pub struct Counts {
     pub stale: u64,
     /// Answers kept.
     pub stored: u64,
+    /// Answers copied here from the site's other gateways.
+    pub from_fleet: u64,
 }
 
 impl Counts {
@@ -268,6 +372,7 @@ impl Counts {
         self.bypassed += o.bypassed;
         self.stale += o.stale;
         self.stored += o.stored;
+        self.from_fleet += o.from_fleet;
     }
 }
 
@@ -335,7 +440,21 @@ impl Shard {
 /// Every route's kept answers.
 pub struct Store {
     shards: Vec<Mutex<Shard>>,
+    /// With `[cluster]`: where answers and purges go to be told to the
+    /// site's other gateways.
+    share: std::sync::OnceLock<tokio::sync::mpsc::Sender<Share>>,
+    /// Whether `[cache] fleet` is on; set from the live config.
+    sharing: std::sync::atomic::AtomicBool,
+    /// Recent purges (route, prefix, Unix ms): a copy of an answer kept
+    /// before one arriving late is not taken.
+    purged: Mutex<std::collections::VecDeque<Purged>>,
 }
+
+/// A purge remembered: route, path prefix, and when, in Unix ms.
+type Purged = (Option<String>, Option<String>, u64);
+
+/// How long a purge is remembered, to turn away copies kept before it.
+const PURGE_MEMORY_MS: u64 = 60_000;
 
 impl Default for Store {
     fn default() -> Store {
@@ -365,7 +484,85 @@ impl Store {
     pub fn new() -> Store {
         Store {
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            share: std::sync::OnceLock::new(),
+            sharing: std::sync::atomic::AtomicBool::new(false),
+            purged: Mutex::default(),
         }
+    }
+
+    /// Tells the site's other gateways of answers and purges through
+    /// `tx`. Only the first call counts.
+    pub fn share_through(&self, tx: tokio::sync::mpsc::Sender<Share>) {
+        let _ = self.share.set(tx);
+    }
+
+    /// Turns sharing with the site's other gateways on or off.
+    pub fn set_sharing(&self, on: bool) {
+        self.sharing.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn sharing(&self) -> Option<&tokio::sync::mpsc::Sender<Share>> {
+        self.share
+            .get()
+            .filter(|_| self.sharing.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Takes an answer another gateway of the site kept. `id` is its place
+    /// in the store, as [`Share::Keep`] gave it. Returns whether it was
+    /// kept here.
+    pub fn take_shared(&self, id: &str, bytes: &[u8], max_bytes: usize) -> bool {
+        let Some(key) = id
+            .split(':')
+            .next()
+            .and_then(|k| hex::decode(k).ok())
+            .and_then(|k| <[u8; 32]>::try_from(k).ok())
+        else {
+            return false;
+        };
+        let now_ms = crate::access_log::now_ms();
+        let Some(e) = Entry::from_wire(bytes, Instant::now(), now_ms) else {
+            return false;
+        };
+        let purged = self.purged.lock().unwrap_or_else(|p| p.into_inner());
+        if purged.iter().any(|(r, p, at)| {
+            e.stored_ms <= *at
+                && r.as_deref().is_none_or(|r| e.route == r)
+                && p.as_deref().is_none_or(|p| e.path.starts_with(p))
+        }) {
+            return false;
+        }
+        drop(purged);
+        self.insert(key, e, max_bytes, true);
+        true
+    }
+
+    fn remember_purge(&self, route: Option<&str>, path_prefix: Option<&str>, at_ms: u64) {
+        let mut p = self.purged.lock().unwrap_or_else(|p| p.into_inner());
+        let now = crate::access_log::now_ms();
+        while p
+            .front()
+            .is_some_and(|(_, _, at)| at + PURGE_MEMORY_MS < now)
+        {
+            p.pop_front();
+        }
+        if p.len() < 10_000 {
+            p.push_back((
+                route.map(str::to_string),
+                path_prefix.map(str::to_string),
+                at_ms,
+            ));
+        }
+    }
+
+    /// Applies a purge made on another gateway of the site at `at_ms`.
+    pub fn purge_shared(
+        &self,
+        route: Option<&str>,
+        path_prefix: Option<&str>,
+        at_ms: u64,
+    ) -> usize {
+        self.remember_purge(route, path_prefix, at_ms);
+        self.purge_here(route, path_prefix)
     }
 
     fn shard(&self, i: usize) -> std::sync::MutexGuard<'_, Shard> {
@@ -406,15 +603,31 @@ impl Store {
 
     /// Keeps an answer, making room under `max_bytes` by dropping the least
     /// recently used ones.
-    fn insert(&self, key: [u8; 32], e: Entry, max_bytes: usize) {
+    fn insert(&self, key: [u8; 32], e: Entry, max_bytes: usize, copied: bool) {
         let room = max_bytes / SHARDS;
         let size = e.size();
         if size > room {
             return;
         }
         let now = Instant::now();
+        if !copied
+            && e.body.len() <= FLEET_MAX_BODY
+            && let Some(tx) = self.sharing()
+        {
+            let (bytes, keep_ms) = e.to_wire(now, crate::access_log::now_ms());
+            let variant = Sha256::digest(serde_json::to_vec(&e.vary).unwrap_or_default());
+            let _ = tx.try_send(Share::Keep {
+                id: format!("{}:{}", hex::encode(key), hex::encode(&variant[..8])),
+                ttl_ms: keep_ms.saturating_sub(crate::access_log::now_ms()),
+                bytes,
+            });
+        }
         let mut s = self.shard(shard_of(&key));
-        s.count(&e.route).stored += 1;
+        if copied {
+            s.count(&e.route).from_fleet += 1;
+        } else {
+            s.count(&e.route).stored += 1;
+        }
         s.prune(&key, now);
         s.seq += 1;
         let seq = s.seq;
@@ -461,7 +674,21 @@ impl Store {
 
     /// Drops kept answers: every route's, one route's, or one route's under
     /// a path prefix. Returns how many.
+    /// With `[cluster]` every gateway of the site drops them too.
     pub fn purge(&self, route: Option<&str>, path_prefix: Option<&str>) -> usize {
+        let at_ms = crate::access_log::now_ms();
+        self.remember_purge(route, path_prefix, at_ms);
+        if let Some(tx) = self.sharing() {
+            let _ = tx.try_send(Share::Purge {
+                route: route.map(str::to_string),
+                path_prefix: path_prefix.map(str::to_string),
+                at_ms,
+            });
+        }
+        self.purge_here(route, path_prefix)
+    }
+
+    fn purge_here(&self, route: Option<&str>, path_prefix: Option<&str>) -> usize {
         let mut n = 0;
         for i in 0..SHARDS {
             let mut s = self.shard(i);
@@ -806,10 +1033,11 @@ impl Recorder {
             path: self.fill.path,
             age_then: self.age,
             stored: now,
+            stored_ms: crate::access_log::now_ms(),
             fresh_until: now + fresh,
             keep_until: now + fresh + Duration::from_secs(self.fill.rule.stale_if_error_secs),
         };
-        store.insert(self.fill.key, e, max_bytes);
+        store.insert(self.fill.key, e, max_bytes, false);
     }
 }
 
@@ -908,6 +1136,73 @@ mod tests {
             Lookup::Hit(e) => Some(e),
             Lookup::Miss(_) => None,
         }
+    }
+
+    #[test]
+    fn answers_are_copied_to_the_sites_other_gateways() {
+        let (a, b) = (Store::new(), Store::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        a.share_through(tx);
+        let rule = RouteCache::default();
+        // Sharing off: nothing is told.
+        keep(&a, get(&rule, "/x", &[]), 200, &[], b"one");
+        assert!(rx.try_recv().is_err());
+        a.set_sharing(true);
+        keep(
+            &a,
+            get(&rule, "/y", &[]),
+            200,
+            &[("content-type", "text/plain")],
+            b"two",
+        );
+        let Ok(Share::Keep { id, ttl_ms, bytes }) = rx.try_recv() else {
+            panic!("no copy was told")
+        };
+        assert!(ttl_ms > 55_000 && ttl_ms <= 60_000, "{ttl_ms}");
+        assert!(b.take_shared(&id, &bytes, MAX));
+        let e = hit(&b, &get(&rule, "/y", &[])).expect("a hit on the other gateway");
+        assert_eq!(e.body, b"two");
+        assert!(
+            e.headers
+                .contains(&("content-type".into(), "text/plain".into()))
+        );
+        assert_eq!(b.view()[0].counts.from_fleet, 1);
+        assert_eq!(b.view()[0].counts.stored, 0);
+        // A copy is never told again from where it landed.
+        b.share_through(tokio::sync::mpsc::channel(8).0);
+        b.set_sharing(true);
+        assert!(b.take_shared(&id, &bytes, MAX));
+
+        // Garbage and bad ids are turned away.
+        assert!(!b.take_shared(&id, b"xx", MAX));
+        assert!(!b.take_shared("zz", &bytes, MAX));
+    }
+
+    #[test]
+    fn purges_reach_the_fleet_and_turn_away_older_copies() {
+        let (a, b) = (Store::new(), Store::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        a.share_through(tx);
+        a.set_sharing(true);
+        let rule = RouteCache::default();
+        keep(&a, get(&rule, "/y", &[]), 200, &[], b"old");
+        let Ok(Share::Keep { id, bytes, .. }) = rx.try_recv() else {
+            panic!()
+        };
+        assert_eq!(a.purge(Some("r"), None), 1);
+        let Ok(Share::Purge {
+            route,
+            path_prefix,
+            at_ms,
+        }) = rx.try_recv()
+        else {
+            panic!("the purge was not told")
+        };
+        assert_eq!((route.as_deref(), path_prefix), (Some("r"), None));
+        // The copy arrives after the purge: it is older, so not taken.
+        b.purge_shared(Some("r"), None, at_ms);
+        assert!(!b.take_shared(&id, &bytes, MAX));
+        assert!(hit(&b, &get(&rule, "/y", &[])).is_none());
     }
 
     #[test]
@@ -1167,6 +1462,12 @@ mod tests {
             })
             .contains("stale")
         );
-        assert!(check_global(&CacheConfig { max_bytes: 10 }).is_err());
+        assert!(
+            check_global(&CacheConfig {
+                max_bytes: 10,
+                fleet: true
+            })
+            .is_err()
+        );
     }
 }

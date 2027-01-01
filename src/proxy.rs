@@ -97,6 +97,10 @@ pub struct Ctx {
     /// The body, already read whole for the route's OpenAPI check; what
     /// reads it whole again starts from here.
     read_body: Option<Vec<u8>>,
+    /// The answer to check against the route's OpenAPI spec, and the copy
+    /// of its body being kept for the check.
+    openapi_resp: Option<Box<crate::openapi::ResponseCheck>>,
+    openapi_tap: Option<Box<crate::openapi::ResponseTap>>,
     /// A request the response cache looked up and missed, and the upstream
     /// answer being kept for it.
     cache: Option<crate::cache::Fill>,
@@ -522,6 +526,7 @@ impl Gateway {
         let chunked = req.headers.contains_key("transfer-encoding");
         let method = req.method.as_str().to_string();
         let path = req.uri.path().to_string();
+        ctx.openapi_resp = v.response_check(&method, &path);
         let llm = ctx
             .rt
             .llm
@@ -922,6 +927,8 @@ impl ProxyHttp for Gateway {
             mirrored: false,
             idem: None,
             read_body: None,
+            openapi_resp: None,
+            openapi_tap: None,
             cache: None,
             cache_rec: None,
             grpc: false,
@@ -1578,6 +1585,12 @@ impl ProxyHttp for Gateway {
         client_reused: bool,
     ) -> Box<Error> {
         let mut e = e.more_context(format!("Peer: {peer}"));
+        // The target answered, and its answer did not fit the spec: no
+        // other target is asked.
+        if ctx.outcome == "response_not_in_spec" {
+            e.set_retry(false);
+            return e;
+        }
         if !session.req_header().method.is_idempotent() || session.as_ref().retry_buffer_truncated()
         {
             e.set_retry(false);
@@ -1903,6 +1916,25 @@ impl ProxyHttp for Gateway {
                 }),
             );
         }
+        if let Some(check) = ctx.openapi_resp.take() {
+            let h = &upstream_response.headers;
+            let find = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
+            let length = find("content-length").and_then(|v| v.trim().parse::<u64>().ok());
+            let status = upstream_response.status.as_u16();
+            let has_body = !matches!(status, 204 | 304 | 100..=199) && length != Some(0);
+            match check.head(status, &find, has_body, length) {
+                crate::openapi::RespVerdict::Pass => {}
+                crate::openapi::RespVerdict::Body(t) => ctx.openapi_tap = Some(t),
+                crate::openapi::RespVerdict::Refuse(v) => {
+                    // `fail_to_proxy` answers 502 for it.
+                    ctx.outcome = "response_not_in_spec";
+                    return Err(Error::explain(
+                        HTTPStatus(502),
+                        format!("upstream answered {status}: {}", v.message),
+                    ));
+                }
+            }
+        }
         // A 5xx with an expired kept answer to stand in: fail, and
         // `fail_to_proxy` sends that answer instead.
         if upstream_response.status.as_u16() >= 500
@@ -1963,6 +1995,9 @@ impl ProxyHttp for Gateway {
         }
         if let (Some(r), Some(b)) = (&mut ctx.cache_rec, body.as_ref()) {
             r.feed(b);
+        }
+        if let (Some(t), Some(b)) = (&mut ctx.openapi_tap, body.as_ref()) {
+            t.feed(b);
         }
         Ok(None)
     }
@@ -2165,6 +2200,9 @@ impl ProxyHttp for Gateway {
                 500 if ctx.outcome == "plugin_failed" => {
                     ("plugin_failed", "a gateway plugin failed")
                 }
+                502 if ctx.outcome == "response_not_in_spec" => {
+                    ("response_not_in_spec", crate::openapi::RESPONSE_REFUSED)
+                }
                 504 => (
                     "upstream_error",
                     "the upstream service did not answer in time",
@@ -2187,6 +2225,9 @@ impl ProxyHttp for Gateway {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
+        if let Some(t) = ctx.openapi_tap.take() {
+            t.finish(e.is_none());
+        }
         if let Some(r) = ctx.cache_rec.take()
             && e.is_none()
         {
