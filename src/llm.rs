@@ -2227,6 +2227,19 @@ calls_per_minute = 2
     }
 
     #[test]
+    fn mcp_routes_take_no_idempotency_keys_or_grpc_json() {
+        // Either would let a request past the tool rules on one engine.
+        let with = |extra: &str| {
+            Config::from_toml(&format!(
+                "[server]\nlisten = \"127.0.0.1:8080\"\n[[upstream]]\nname = \"u\"\ntargets = [\"127.0.0.1:1\"]\n[[route]]\nname = \"tools\"\npath_prefix = \"/mcp\"\nupstream = \"u\"\n{extra}\n[mcp]\n[[mcp.route]]\nroute = \"tools\"\nallow_tools = [\"search\"]\n"
+            ))
+        };
+        assert!(with("").is_ok());
+        let e = with("idempotency = {}").unwrap_err();
+        assert!(e.to_string().contains("MCP route"), "{e}");
+    }
+
+    #[test]
     fn config_is_checked() {
         let base = |llm: &str| {
             Config::from_toml(&format!(

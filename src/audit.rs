@@ -150,6 +150,7 @@ where
     let mut last: Option<(u64, String)> = None;
     let mut n = 0u64;
     let mut missing_key: Option<String> = None;
+    let mut keyed_seen = false;
     for line in lines {
         n += 1;
         let line = line.as_ref().trim();
@@ -205,6 +206,16 @@ where
         if r.key_id.is_none() {
             r.key_id = kid.map(str::to_string);
         }
+        if kid.is_some() {
+            keyed_seen = true;
+        } else if keyed_seen && key.is_some() {
+            // The key can't be dropped part way: an unkeyed hash is one
+            // anyone can recompute, so a rewrite would check out.
+            return r.fail(
+                n,
+                format!("entry {seq} is not signed, but entries before it are"),
+            );
+        }
         let use_key = match (kid, key) {
             (None, _) => Some(None),
             (Some(id), Some(k)) if k.id == id => Some(Some(k)),
@@ -238,7 +249,18 @@ where
         r.status = "broken";
         r.problem = Some("the file has no chained entries, but the gateway wrote some".into());
     }
-    if let (true, Some(id)) = (r.intact(), missing_key) {
+    if let (true, Some(k), false) = (r.intact(), key, keyed_seen)
+        && r.entries > 0
+    {
+        // Checked with a key, but nothing was signed with one: the whole
+        // file may have been rewritten without it.
+        r.status = "unverified";
+        r.problem = Some(format!(
+            "none of the entries is signed with key {}: they link up, but anyone could have \
+             written them",
+            k.id
+        ));
+    } else if let (true, Some(id)) = (r.intact(), missing_key) {
         r.status = "unverified";
         r.problem = Some(format!(
             "the entries are signed with key {id}, which this check doesn't have: \
@@ -543,6 +565,47 @@ mod tests {
         assert_eq!(verify(lines(&c), None, None).status, "unverified");
         let other = ChainKey::new(&[8u8; 32]);
         assert_eq!(verify(lines(&c), Some(&other), None).status, "unverified");
+    }
+
+    #[test]
+    fn a_chain_rewritten_without_the_key_is_not_intact() {
+        let key = ChainKey::new(&[7u8; 32]);
+        let mut c = Chain {
+            key: Some(key.clone()),
+            ..Chain::default()
+        };
+        for a in ["a", "b", "c"] {
+            c.record(entry(a));
+        }
+        // Drops the key from entries `from..` and chains them again with
+        // plain SHA-256, as anyone who can write the file could.
+        let rewrite = |from: usize| {
+            let mut prev = GENESIS.to_string();
+            let mut out = Vec::new();
+            for (i, l) in lines(&c).iter().enumerate() {
+                let mut e: Map<String, Value> = serde_json::from_str(l).unwrap();
+                if i >= from {
+                    e.remove("key");
+                    e.insert("prev".into(), json!(prev));
+                    if i == 1 {
+                        e.insert("action".into(), json!("nothing to see"));
+                    }
+                    e.remove("hash");
+                    let h = entry_hash(&e, None);
+                    e.insert("hash".into(), json!(h));
+                }
+                prev = e["hash"].as_str().unwrap().to_string();
+                out.push(Value::Object(e).to_string());
+            }
+            out
+        };
+        let all = verify(rewrite(0), Some(&key), None);
+        assert_eq!(all.status, "unverified", "{all:?}");
+        let tail = verify(rewrite(1), Some(&key), None);
+        assert_eq!(tail.status, "broken", "{tail:?}");
+        assert!(tail.problem.unwrap().contains("not signed"));
+        // Without a key there is nothing to hold them to.
+        assert_eq!(verify(rewrite(0), None, None).status, "intact");
     }
 
     #[test]

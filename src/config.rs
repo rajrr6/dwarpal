@@ -3334,6 +3334,20 @@ impl Config {
                 .llm
                 .as_ref()
                 .is_some_and(|l| l.routes.iter().any(|lr| lr.route == r.name));
+            // The Pingora engine transcodes a grpc_json request before the
+            // LLM and MCP rules read its body, so it would skip them.
+            if r.grpc_json.is_some()
+                && (llm_route
+                    || self
+                        .mcp
+                        .as_ref()
+                        .is_some_and(|m| m.routes.iter().any(|mr| mr.route == r.name)))
+            {
+                return err(format!(
+                    "route '{}' is an LLM or MCP route; it can't have grpc_json",
+                    r.name
+                ));
+            }
             if let Some(c) = &r.canary {
                 if self.upstream(&c.upstream).is_none() {
                     return err(format!(
@@ -3414,6 +3428,18 @@ impl Config {
                 if llm_route {
                     return err(format!(
                         "route '{}' is an LLM route; idempotency keys are not supported there",
+                        r.name
+                    ));
+                }
+                // The Pingora engine answers a request with a key before the
+                // MCP tool rules read its body, so a key would skip them.
+                if self
+                    .mcp
+                    .as_ref()
+                    .is_some_and(|m| m.routes.iter().any(|mr| mr.route == r.name))
+                {
+                    return err(format!(
+                        "route '{}' is an MCP route; idempotency keys are not supported there",
                         r.name
                     ));
                 }
