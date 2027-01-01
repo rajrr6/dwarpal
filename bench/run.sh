@@ -2,8 +2,8 @@
 # Copyright 2026 The Dwarpal Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Repeatable gateway benchmark: Dwarpal, NGINX and Kong in front of the same
-# upstream, one at a time, on the same machine.
+# Repeatable gateway benchmark: Dwarpal, NGINX, Kong, Envoy, Traefik and
+# APISIX in front of the same upstream, one at a time, on the same machine.
 #
 #   bench/run.sh                    # all gateways
 #   bench/run.sh dwarpal nginx      # some of them
@@ -26,7 +26,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-GATEWAYS=${*:-dwarpal nginx kong}
+GATEWAYS=${*:-dwarpal nginx kong envoy traefik apisix}
 CONCURRENCY=${CONCURRENCY:-16 64 256}
 DURATION=${DURATION:-20s}
 WARMUP=${WARMUP:-5s}
@@ -41,7 +41,7 @@ if [ "$SCHEME" = h3 ] && [ ! -x "$H3LOAD" ]; then
     (cd h3load && cargo build --release --quiet)
 fi
 declare -A TLS_PORT=([dwarpal]=8443 [nginx]=8444 [dwarpal-base]=8443)
-declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084 [dwarpal-pingora]=8085 [dwarpal-base]=8081 [dwarpal-tracing]=8086 [dwarpal-keyed]=8087 [dwarpal-base-keyed]=8087)
+declare -A PORT=([baseline]=9000 [dwarpal]=8081 [nginx]=8082 [kong]=8083 [dwarpal-nows]=8084 [dwarpal-pingora]=8085 [dwarpal-base]=8081 [dwarpal-tracing]=8086 [dwarpal-keyed]=8087 [dwarpal-base-keyed]=8087 [envoy]=8088 [traefik]=8089 [apisix]=8090)
 
 for tool in docker oha python3 taskset curl; do
     command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 1; }

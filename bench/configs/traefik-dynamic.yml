@@ -1,0 +1,12 @@
+# Traefik dynamic config: one router and one service, no middlewares.
+http:
+  routers:
+    api:
+      rule: "PathPrefix(`/api`)"
+      entryPoints: [web]
+      service: backend
+  services:
+    backend:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:9000"

@@ -34,12 +34,15 @@ def main(base):
         "dwarpal-keyed": 5,
         "nginx": 6,
         "kong": 7,
+        "envoy": 8,
+        "traefik": 9,
+        "apisix": 10,
     }
     print(f"{len(runs)} runs. Requests per second as median (lowest to highest); latency medians.")
     print()
     print("| Connections | Target | Requests/s median | Lowest | Highest | p50 ms | p99 ms | Non-200 |")
     print("|---:|---|---:|---:|---:|---:|---:|---:|")
-    for (c, name) in sorted(data, key=lambda k: (k[0], order.get(k[1], 9), k[1])):
+    for (c, name) in sorted(data, key=lambda k: (k[0], order.get(k[1], 99), k[1])):
         r = data[(c, name)]
         print(
             f"| {c} | {name} | {statistics.median(r['rps']):,.0f} | {min(r['rps']):,.0f} | "
@@ -47,17 +50,28 @@ def main(base):
             f"{statistics.median(r['p99']):.3f} | {r['bad']} |"
         )
     concs = sorted({c for c, _ in data})
-    if any((c, "dwarpal") in data and (c, "nginx") in data for c in concs):
+    others = [g for g in ("nginx", "kong", "envoy", "traefik", "apisix") if any((c, g) in data for c in concs)]
+    if (concs and any((c, "dwarpal") in data for c in concs)) and others:
         print()
-        print("| Connections | Dwarpal vs NGINX (medians) | Runs Dwarpal was ahead |")
-        print("|---:|---:|---:|")
+        print("Dwarpal's median against each other gateway's, and in how many runs Dwarpal was ahead.")
+        print()
+        print("| Connections | " + " | ".join(f"vs {g}" for g in others) + " |")
+        print("|---:|" + "---:|" * len(others))
         for c in concs:
-            if (c, "dwarpal") in data and (c, "nginx") in data:
-                d, n = data[(c, "dwarpal")]["rps"], data[(c, "nginx")]["rps"]
+            if (c, "dwarpal") not in data:
+                continue
+            d = data[(c, "dwarpal")]["rps"]
+            cells = []
+            for g in others:
+                if (c, g) not in data:
+                    cells.append("n/a")
+                    continue
+                n = data[(c, g)]["rps"]
                 pct = (statistics.median(d) / statistics.median(n) - 1) * 100
                 # Runs pair up by order: run 1 with run 1, and so on.
                 ahead = sum(1 for a, b in zip(d, n) if a > b)
-                print(f"| {c} | {pct:+.1f}% | {ahead} of {min(len(d), len(n))} |")
+                cells.append(f"{pct:+.1f}% ({ahead} of {min(len(d), len(n))})")
+            print(f"| {c} | " + " | ".join(cells) + " |")
     compare(data, concs, "dwarpal", "dwarpal-base", "This build vs the older build")
     compare(data, concs, "dwarpal-tracing", "dwarpal", "Tracing on (every request) vs off")
     compare(data, concs, "dwarpal-keyed", "dwarpal-base-keyed", "Behind an API key: this build vs the older build")

@@ -109,7 +109,7 @@ services:
     profiles: ["nginx"]
 
   kong:
-    image: kong/kong:3.9.1
+    image: ${KONG_IMAGE:-kong/kong:3.9.5}
     network_mode: host
     cpuset: "${GATEWAY_CPUS:-0,1}"
     environment:
@@ -125,3 +125,35 @@ services:
     volumes:
       - ./configs/kong.yml:/kong/kong.yml:ro
     profiles: ["kong"]
+
+  envoy:
+    image: ${ENVOY_IMAGE:-envoyproxy/envoy:v1.40.2}
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--concurrency", "2", "--log-level", "warn", "--disable-hot-restart"]
+    volumes:
+      - ./configs/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    profiles: ["envoy"]
+
+  traefik:
+    image: ${TRAEFIK_IMAGE:-traefik:v3.8.3}
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    environment:
+      GOMAXPROCS: "2"
+    command: ["traefik", "--configfile=/etc/traefik/traefik.yml"]
+    volumes:
+      - ./configs/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./configs/traefik-dynamic.yml:/etc/traefik/dynamic.yml:ro
+    profiles: ["traefik"]
+
+  apisix:
+    image: ${APISIX_IMAGE:-apache/apisix:3.21.0-debian}
+    network_mode: host
+    cpuset: "${GATEWAY_CPUS:-0,1}"
+    environment:
+      APISIX_STAND_ALONE: "true"
+    volumes:
+      - ./configs/apisix-config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ./configs/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+    profiles: ["apisix"]

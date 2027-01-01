@@ -1295,6 +1295,22 @@ is merged:
 | #41 plugins off the request threads, a nonce under the signature | this build against main, HTTP, median of 5, on a route without plugins or signing | +7% | −2% | +10% |
 | #42 dashboard for every feature; no false plugin timeouts | not run: the dashboard and admin API are off the request path, and the plugin fix only skips work on plugin routes | | | |
 
+### Main at 0e10e1e against six gateways (Jan 1)
+
+Median of 5 runs over plain HTTP on the same shared 4-vCPU machine, each
+gateway on 2 CPUs with one route, no plugins and no access log (details and
+raw data in [bench/](bench/README.md#latest-results-six-gateways-2027-01-01-cloud-container-4-vcpu)):
+
+| Connections | Dwarpal | NGINX 1.29.8 | Kong 3.9.5 | Envoy 1.40.2 | Traefik 3.8.3 | APISIX 3.21.0 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 99,991 | 93,629 | 42,612 | 33,931 | 24,782 | 61,179 |
+| 64 | 121,323 | 118,846 | 46,387 | 41,672 | 26,622 | 68,399 |
+| 256 | 122,901 | 123,943 | 41,991 | 35,572 | 24,575 | 60,869 |
+
+Dwarpal and NGINX are tied at the load generator's limit; Dwarpal served
+1.6 to 4 times as many requests per second as the other four. Main is not
+slower than v0.17.0 (+2%, 0%, +4%, within noise).
+
 ### Main at 7ff2099, every protocol (Dec 22)
 
 The whole roadmap merged, against stock NGINX (`nginx:1.29.8`) and Kong

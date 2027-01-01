@@ -1,0 +1,13 @@
+# Traefik static config (stock image, GOMAXPROCS=2): one entry point, the
+# file provider, no access log, no dashboard, no metrics, no update checks.
+entryPoints:
+  web:
+    address: ":8089"
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+log:
+  level: WARN
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
