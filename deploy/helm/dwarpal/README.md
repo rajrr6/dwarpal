@@ -1,7 +1,7 @@
 # Dwarpal Helm chart
 
 ```sh
-helm install gw oci://ghcr.io/rajrr6/charts/dwarpal --version 0.17.0 -f my-values.yaml
+helm install gw oci://ghcr.io/rajrr6/charts/dwarpal --version 0.18.0 -f my-values.yaml
 # or, from a clone of the repository:
 helm install gw deploy/helm/dwarpal -f my-values.yaml
 ```

@@ -11,8 +11,8 @@ Download the binary for your machine from the
 [releases page](https://github.com/rajrr6/dwarpal/releases) and unpack it:
 
 ```sh
-tar xzf dwarpal-v0.17.0-x86_64-unknown-linux-gnu.tar.gz
-cd dwarpal-v0.17.0-x86_64-unknown-linux-gnu
+tar xzf dwarpal-v0.18.0-x86_64-unknown-linux-gnu.tar.gz
+cd dwarpal-v0.18.0-x86_64-unknown-linux-gnu
 ./dwarpal --help
 ```
 
