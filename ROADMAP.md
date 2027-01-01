@@ -51,6 +51,10 @@ and to prove each claim with numbers anyone can reproduce.
   burn-rate warnings; a tamper-evident change history; an HTTP response
   cache; OpenAPI import and request validation; secrets from Vault, AWS,
   Google Cloud and Azure; benchmarks against Envoy, Traefik and APISIX.
+- **v0.19:** response cache and reliability counts shared across a
+  site's gateways; OpenAPI checks on upstream answers; gRPC-Web, JSON to
+  gRPC transcoding and Kubernetes GRPCRoute; load tests; faster API keys,
+  routes, brotli and cached compression; security fixes.
 
 ## Where Dwarpal can win
 

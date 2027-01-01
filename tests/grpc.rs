@@ -51,6 +51,8 @@ struct Backend {
 ///
 /// - `/test.Echo/Unary`: the request body back, with `grpc-status: 0` in
 ///   trailers, and the `te` and `:authority` it got as headers.
+/// - `/test.Echo/Sized`: one message with a `content-length`, then
+///   `grpc-status: 0` in trailers.
 /// - `/test.Echo/Bidi`: each piece of the body back as soon as it comes.
 /// - `/test.Echo/Missing`: a trailers-only `grpc-status: 5`.
 /// - Any call with `x-want-status`: a trailers-only answer with that
@@ -192,6 +194,18 @@ async fn answer(
                 false,
             )?;
             send.send_data(Bytes::from(all), false)?;
+            send.send_trailers(status("0"))?;
+        }
+        "/test.Echo/Sized" => {
+            // As NGINX serves a file: a content-length, then trailers.
+            while let Some(d) = body.data().await {
+                let d = d?;
+                let _ = body.flow_control().release_capacity(d.len());
+            }
+            let msg = frame(b"sized");
+            let mut send =
+                respond.send_response(ok(&[("content-length", msg.len().to_string())]), false)?;
+            send.send_data(msg, false)?;
             send.send_trailers(status("0"))?;
         }
         "/test.Echo/Bidi" => {
@@ -478,6 +492,12 @@ fn grpc(engine: &str) {
         let r = unary(&client, port, "/test.Echo/Unary", &[], &big).await;
         assert_eq!(r.body.len(), big.len() + 5);
         assert_eq!(r.grpc_status().as_deref(), Some("0"));
+
+        // An answer with a content-length still has its trailers. (The
+        // core engine framed it by length and dropped them.)
+        let r = unary(&client, port, "/test.Echo/Sized", &[], b"").await;
+        assert_eq!(r.body, &frame(b"sized")[..]);
+        assert_eq!(r.grpc_status().as_deref(), Some("0"), "{:?}", r.headers);
 
         // A trailers-only answer from the upstream stays one.
         let r = unary(&client, port, "/test.Echo/Missing", &[], b"").await;

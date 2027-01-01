@@ -13,7 +13,7 @@ controls and payments-grade security built in rather than bolted on.
 Documentation: <https://rajrr6.github.io/dwarpal/>, with a
 [getting-started guide](https://rajrr6.github.io/dwarpal/getting-started.html).
 
-> Status: **v0.18.0.** The core request path works and is tested. It is not
+> Status: **v0.19.0.** The core request path works and is tested. It is not
 > production-hardened yet. See the [roadmap](#roadmap).
 
 ## What works today
@@ -159,13 +159,13 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   ```sh
   docker run --rm -p 8080:8080 \
     -v "$PWD/examples/gateway.toml:/etc/dwarpal/gateway.toml:ro" \
-    ghcr.io/rajrr6/dwarpal:0.18.0
+    ghcr.io/rajrr6/dwarpal:0.19.0
   ```
 
 - **Kubernetes**, with the Helm chart in [deploy/helm/dwarpal](deploy/helm/dwarpal/README.md):
 
   ```sh
-  helm install gw oci://ghcr.io/rajrr6/charts/dwarpal --version 0.18.0 -f my-values.yaml
+  helm install gw oci://ghcr.io/rajrr6/charts/dwarpal --version 0.19.0 -f my-values.yaml
   ```
 
   Pods run as a non-root user with a read-only root filesystem. CI installs
@@ -1028,9 +1028,12 @@ timeout_ms = 1000       # longest wait for one call; past it the call has failed
 - A call that traps, runs out of fuel or memory, takes longer than
   `timeout_ms`, or returns an action that is not valid fails closed with 500
   unless `fail_open = true`.
-- Calls run on a pool of threads of their own, never on the threads that
-  serve connections, so a slow plugin holds only the request it is working
-  on.
+- A call starts on the thread serving the connection, with a small slice
+  of fuel (100,000 for all the route's plugins together, well under a
+  millisecond). Most plugins end within it. One that needs more runs again
+  from the start on a pool of threads of its own, so a slow plugin holds
+  only the request it is working on. Since a plugin sees nothing but its
+  input, the second run gives the same answer.
 - Plugins may not touch framing or connection headers (`content-length`,
   `transfer-encoding`, `host`, …), and a path they set must be a plain,
   canonical path.
@@ -1374,7 +1377,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `strip_prefix` | remove `path_prefix` before forwarding |
 | | `auth` | `"none"` (default), `"api_key"`, `"jwt"` or `"mtls"` |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
-| | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory, and with `[cluster]` also in the site's store, so every gateway of the site sees them and the per-caller quota counts across all of them. Not on LLM routes |
+| | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory, and with `[cluster]` also in the site's store, so every gateway of the site sees them and the per-caller quota counts across all of them. Not on LLM or MCP routes |
 | | `cache` | `{ ttl_secs = 60, statuses = [200, 203, 204, 300, 301, 308, 404, 410], key_headers = [], ignore_query = false, shared = false, respect_cache_control = true, max_body_bytes = 1048576, stale_if_error_secs = 0 }` (these are the defaults): `GET` answers with a listed status are kept in the gateway's memory and sent again with `x-cache: HIT` and `age`; the upstream's answer goes out with `x-cache: MISS`. The key is route, host, path and query (path alone with `ignore_query`), the `key_headers` values, and the signed-in consumer (unless `shared`). An answer is kept for its `s-maxage` or `max-age` less `Age`, or `ttl_secs` when it gives neither; one with `no-store`, `private`, `no-cache`, `Set-Cookie` or `Vary: *` is not kept (`respect_cache_control = false` keeps any listed status for `ttl_secs`, still never one with `Set-Cookie`). `Vary` keeps one answer per set of values; an answer the upstream compressed always varies by `accept-encoding`. A request with a cookie or an `Authorization` header the gateway didn't check goes upstream, unless that header is in `key_headers`. A client's own `Cache-Control: no-cache` is not obeyed, so no client can send every request through; empty the cache with `POST /api/cache/purge`. With `stale_if_error_secs`, an expired answer is kept that much longer and sent with `x-cache: STALE` when the upstream can't be reached, has no healthy target or answers 5xx. Answers larger than `max_body_bytes` are passed on, not kept. On a route that compresses, kept answers are compressed for each client. Each gateway keeps its cache in its own memory, `[cache] max_bytes` in all (default 256 MiB), least recently used dropped first. With `[cluster]` the gateways of a site share it: an answer one gateway keeps (body up to 1 MiB) is copied, in the background and signed with the fleet's secret, through the site's store to the others, so it is a hit on every gateway within about a second, and a purge on one empties all. A request never waits for the store; when it is down each gateway caches on its own. `[cache] fleet = false` turns sharing off. Not on LLM or redirect routes |
 | | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. Only GET, HEAD and OPTIONS without a body are copied, so a write is never carried out twice; the copy has no `x-dwarpal-signature`, and a TLS mirror gets its own name as `host`. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
