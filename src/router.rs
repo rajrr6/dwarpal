@@ -287,6 +287,7 @@ mod tests {
             mirror: None,
             idempotency: None,
             openapi: None,
+            cache: None,
             kubernetes: None,
         }
     }

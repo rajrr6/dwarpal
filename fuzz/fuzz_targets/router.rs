@@ -41,6 +41,7 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         mirror: None,
         idempotency: None,
         openapi: None,
+        cache: None,
         kubernetes: None,
     }
 }

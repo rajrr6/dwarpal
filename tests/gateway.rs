@@ -4917,3 +4917,198 @@ openapi = {{ spec = "pets", mode = "report" }}
         400
     );
 }
+
+/// A keep-alive backend for the response cache: answers each GET with a
+/// count, `max-age=1` under `/short`, `no-store` under `/nostore`, and
+/// with 500 while `failing` is set.
+fn start_counting_backend() -> (u16, Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (count, fail) = (Arc::clone(&seen), Arc::clone(&failing));
+    thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let (count, fail) = (Arc::clone(&count), Arc::clone(&fail));
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    buf.drain(..end + 4);
+                    let line = head.lines().next().unwrap_or("").to_string();
+                    let resp = if fail.load(Ordering::SeqCst) {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\ndown"
+                            .to_string()
+                    } else {
+                        let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                        let mut body = format!("n-{n}");
+                        if line.contains("/doc") {
+                            body.push_str(&" padding".repeat(256));
+                        }
+                        let cc = if line.contains("/short") {
+                            "cache-control: max-age=1\r\n"
+                        } else if line.contains("/nostore") {
+                            "cache-control: no-store\r\n"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{cc}Content-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    if s.write_all(resp.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, seen, failing)
+}
+
+#[test]
+fn response_cache_core() {
+    response_cache("core");
+}
+
+#[test]
+fn response_cache_pingora() {
+    response_cache("pingora");
+}
+
+fn response_cache(engine: &str) {
+    let (origin, seen, failing) = start_counting_backend();
+    let dead = free_port();
+    let gw = start_gateway(engine, origin, dead);
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let h = [("authorization", auth.as_str())];
+    let up = format!(
+        r#"{{"name":"counted","targets":["127.0.0.1:{origin}"],"health_check_interval_secs":0}}"#
+    );
+    let r = request_with_body(gw.admin, "PUT", "/api/upstreams/counted", &h, &up).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let route = r#"{"name":"cached","path_prefix":"/cached","upstream":"counted","cache":{"ttl_secs":60,"stale_if_error_secs":60}}"#;
+    let r = request_with_body(gw.admin, "PUT", "/api/routes/cached", &h, route).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let get =
+        |path: &str, headers: &[(&str, &str)]| request(gw.port, "GET", path, headers).unwrap();
+    let x_cache = |r: &Response| {
+        r.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-cache"))
+            .map(|(_, v)| v.clone())
+    };
+
+    // The first request goes upstream; the next are answered from memory.
+    let first = get("/cached/items?page=1", &[]);
+    assert_eq!(
+        (first.status, first.body.as_str()),
+        (200, "n-1"),
+        "{engine}"
+    );
+    assert_eq!(x_cache(&first).as_deref(), Some("MISS"), "{engine}");
+    for _ in 0..3 {
+        let again = get("/cached/items?page=1", &[]);
+        assert_eq!(again.body, "n-1", "{engine}");
+        assert_eq!(x_cache(&again).as_deref(), Some("HIT"), "{engine}");
+        assert!(
+            again
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("age")),
+            "{engine}"
+        );
+        assert_eq!(
+            again
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.as_str()),
+            Some("text/plain"),
+            "{engine}"
+        );
+    }
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "{engine}");
+    // Another query, a cookie, a no-store answer and a POST all go upstream.
+    assert_eq!(get("/cached/items?page=2", &[]).body, "n-2", "{engine}");
+    assert_eq!(
+        get("/cached/items?page=1", &[("cookie", "s=1")]).body,
+        "n-3",
+        "{engine}"
+    );
+    assert_eq!(get("/cached/nostore", &[]).body, "n-4", "{engine}");
+    assert_eq!(get("/cached/nostore", &[]).body, "n-5", "{engine}");
+    let post = request_with_body(gw.port, "POST", "/cached/items?page=1", &[], "{}").unwrap();
+    assert_eq!(post.body, "n-6", "{engine}");
+
+    // An expired answer stands in while the upstream fails.
+    assert_eq!(get("/cached/short", &[]).body, "n-7", "{engine}");
+    assert_eq!(
+        x_cache(&get("/cached/short", &[])).as_deref(),
+        Some("HIT"),
+        "{engine}"
+    );
+    thread::sleep(Duration::from_millis(1100));
+    failing.store(true, Ordering::SeqCst);
+    let stale = get("/cached/short", &[]);
+    assert_eq!(
+        (stale.status, stale.body.as_str()),
+        (200, "n-7"),
+        "{engine}"
+    );
+    assert_eq!(x_cache(&stale).as_deref(), Some("STALE"), "{engine}");
+    failing.store(false, Ordering::SeqCst);
+
+    // The admin API shows the counts, and empties the cache.
+    let v: serde_json::Value =
+        serde_json::from_str(&request(gw.admin, "GET", "/api/cache", &h).unwrap().body).unwrap();
+    let routes = v["routes"].as_array().unwrap();
+    let c = routes.iter().find(|r| r["route"] == "cached").unwrap();
+    assert!(c["hits"].as_u64().unwrap() >= 4, "{engine}: {v}");
+    assert_eq!(c["bypassed"], 1, "{engine}: {v}");
+    assert_eq!(c["stale"], 1, "{engine}: {v}");
+    let r = request_with_body(
+        gw.admin,
+        "POST",
+        "/api/cache/purge",
+        &h,
+        r#"{"route":"cached","path_prefix":"/cached/items"}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("\"purged\":2"), "{engine}: {}", r.body);
+    let fresh = get("/cached/items?page=1", &[]);
+    assert_eq!(x_cache(&fresh).as_deref(), Some("MISS"), "{engine}");
+    assert_eq!(fresh.body, "n-8", "{engine}");
+
+    // A route that compresses sends kept answers compressed too.
+    let route = r#"{"name":"squeezed","path_prefix":"/squeezed","upstream":"counted","compress":{"min_bytes":1},"cache":{}}"#;
+    let r = request_with_body(gw.admin, "PUT", "/api/routes/squeezed", &h, route).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let gz = [("accept-encoding", "gzip")];
+    let enc = |r: &Response| {
+        r.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.clone())
+    };
+    let miss = get("/squeezed/doc", &gz);
+    assert_eq!(x_cache(&miss).as_deref(), Some("MISS"), "{engine}");
+    assert_eq!(enc(&miss).as_deref(), Some("gzip"), "{engine}");
+    let hit = get("/squeezed/doc", &gz);
+    assert_eq!(x_cache(&hit).as_deref(), Some("HIT"), "{engine}");
+    assert_eq!(enc(&hit).as_deref(), Some("gzip"), "{engine}");
+    let plain = get("/squeezed/doc", &[]);
+    assert_eq!(x_cache(&plain).as_deref(), Some("HIT"), "{engine}");
+    assert_eq!(enc(&plain), None, "{engine}");
+    assert!(plain.body.starts_with("n-"), "{engine}: {}", plain.body);
+}

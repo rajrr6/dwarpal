@@ -1933,6 +1933,38 @@ async fn prepare<'r>(
             None => {}
         }
     }
+    // The response cache, on a route that has one: a fresh kept answer is
+    // sent now; otherwise the request goes on, and its answer may be kept.
+    let mut cache = None;
+    if let Some(rule) = &route.cache
+        && method == b"GET"
+        && upgrade_to.is_none()
+    {
+        let headers = owned_headers(b, &head.hdrs);
+        let target = std::str::from_utf8(slice(b, head.target)).unwrap_or("/");
+        let caller = crate::cache::Caller {
+            consumer: log.consumer.as_deref(),
+            auth: log.consumer_auth.as_deref(),
+        };
+        match crate::cache::fill(rule, &route.name, host_str, target, &caller, headers) {
+            None => shared.cache.bypassed(&route.name),
+            Some(mut fill) => match shared.cache.lookup(&fill, Instant::now()) {
+                crate::cache::Lookup::Hit(e) => {
+                    return Plan::Answer(cache_answer(
+                        &e,
+                        false,
+                        shape,
+                        accept_encoding.as_deref(),
+                        can_reuse,
+                    ));
+                }
+                crate::cache::Lookup::Miss(stale) => {
+                    fill.stale = stale;
+                    cache = Some(Box::new(fill));
+                }
+            },
+        }
+    }
     // What a hash upstream or a sticky canary keys this request on.
     let key_for = |on: Option<&HashOn>| -> Vec<u8> {
         match on {
@@ -1997,6 +2029,17 @@ async fn prepare<'r>(
         // An LLM route may send the request to another provider's upstream:
         // the LLM check picks the target then.
         None if llm => NO_TARGET,
+        None if cache.as_ref().is_some_and(|f| f.stale.is_some()) => {
+            let fill = cache.expect("checked");
+            shared.cache.served_stale(&fill.route);
+            return Plan::Answer(cache_answer(
+                fill.stale.as_ref().expect("checked"),
+                true,
+                shape,
+                accept_encoding.as_deref(),
+                can_reuse,
+            ));
+        }
         None => {
             return Plan::Answer(Answer::Error {
                 status: 503,
@@ -2147,6 +2190,7 @@ async fn prepare<'r>(
         idem_key,
         idem_client,
         openapi,
+        cache,
     })
 }
 
@@ -2543,6 +2587,9 @@ struct Forward<'r> {
     idem_client: String,
     /// A body to check against the route's OpenAPI spec once read.
     openapi: Option<Box<OpenApiBody<'r>>>,
+    /// A request the response cache looked up and missed: its answer may
+    /// be kept.
+    cache: Option<Box<crate::cache::Fill>>,
 }
 
 /// A request body the route's OpenAPI spec checks once it is read whole.
@@ -2552,6 +2599,63 @@ struct OpenApiBody<'r> {
     /// The most the spec check reads.
     max: usize,
     content_type: Option<String>,
+}
+
+/// A kept answer: fresh (`x-cache: HIT`), or expired and sent because the
+/// upstream failed (`STALE`).
+fn cache_answer(
+    e: &crate::cache::Entry,
+    stale: bool,
+    shape: Option<&crate::shaping::Shape>,
+    accept: Option<&str>,
+    reuse: bool,
+) -> Answer {
+    let (headers, body) =
+        crate::cache::answer(e, if stale { "STALE" } else { "HIT" }, shape, accept);
+    Answer::Plugin {
+        outcome: if stale { "cache_stale" } else { "cache_hit" },
+        status: e.status,
+        headers,
+        body,
+        reuse,
+    }
+}
+
+/// The stale answer of a request whose upstream failed, if it has one.
+fn stale_answer(
+    shared: &Shared,
+    cache: &mut Option<Box<crate::cache::Fill>>,
+    shape: Option<&crate::shaping::Shape>,
+    accept: Option<&str>,
+) -> Option<Answer> {
+    let fill = cache.take()?;
+    let e = fill.stale.as_ref()?;
+    shared.cache.served_stale(&fill.route);
+    Some(cache_answer(e, true, shape, accept, false))
+}
+
+/// Starts keeping an upstream answer, and marks it `x-cache: MISS`.
+fn cache_record(
+    cache: Option<Box<crate::cache::Fill>>,
+    status: u16,
+    buf: &[u8],
+    hdrs: &[Hdr],
+    plugin: &mut Option<crate::plugins::ResponseAction>,
+) -> Option<crate::cache::Recorder> {
+    let fill = cache?;
+    let a = plugin.get_or_insert_default();
+    a.set_headers
+        .retain(|(n, _)| !n.eq_ignore_ascii_case(crate::cache::HEADER));
+    a.set_headers
+        .push((crate::cache::HEADER.to_string(), "MISS".to_string()));
+    (*fill).record(status, owned_headers(buf, hdrs))
+}
+
+fn cache_max(rt: &Runtime) -> usize {
+    rt.cfg
+        .cache
+        .as_ref()
+        .map_or(crate::cache::DEFAULT_MAX_BYTES, |c| c.max_bytes)
 }
 
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
@@ -3482,6 +3586,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         shape,
         origin,
         accept_encoding,
+        mut cache,
         ..
     } = f;
     // A request body already read in full goes out with the head.
@@ -3540,7 +3645,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         Err(e) => {
             log.error = Some(e.to_string());
             idem_failed(idem, &e);
-            answer_h1(client, log, &Answer::upstream_failure(&e)).await?;
+            let a = stale_answer(shared, &mut cache, shape, accept_encoding.as_deref())
+                .unwrap_or_else(|| Answer::upstream_failure(&e));
+            answer_h1(client, log, &a).await?;
             return Ok(Next::Close);
         }
     };
@@ -3599,6 +3706,13 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         keepalive = false;
         up_keepalive = false;
     }
+    if resp.status >= 500
+        && let Some(a) = stale_answer(shared, &mut cache, shape, accept_encoding.as_deref())
+    {
+        log.error = Some(format!("upstream answered {}", resp.status));
+        answer_h1(client, log, &a).await?;
+        return Ok(Next::Close);
+    }
     log.status = resp.status;
     if let Some(g) = &mut llm_guard {
         g.observe(resp.status, ub, &resp.hdrs);
@@ -3630,6 +3744,11 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             plugin,
         );
     }
+    let mut cache_rec = if resp.status == 101 {
+        None
+    } else {
+        cache_record(cache, resp.status, ub, &resp.hdrs, &mut plugin)
+    };
     let rechunk = rechunk && compress.is_none();
 
     if resp.status == 101 && upgrade_to.is_some() {
@@ -3723,12 +3842,15 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     c.ubuf.advance(resp.len);
     if let Some(enc) = compress {
         client.write_all(&c.out).await?;
-        let tap = f_llm || idem.is_some();
+        let tap = f_llm || idem.is_some() || cache_rec.is_some();
         let mut feed = |d: &[u8]| {
             if let Some(g) = &mut llm_guard {
                 g.feed(d);
             }
             if let Some(r) = &mut idem {
+                r.feed(d);
+            }
+            if let Some(r) = &mut cache_rec {
                 r.feed(d);
             }
         };
@@ -3744,6 +3866,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         .await?;
         if let Some(r) = idem {
             r.finish();
+        }
+        if let Some(r) = cache_rec {
+            r.finish(&shared.cache, cache_max(rt));
         }
         if up_keepalive && c.ubuf.is_empty() {
             worker.give_back(target_addr, sni, upstream);
@@ -3763,6 +3888,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             if let Some(r) = &mut idem {
                 r.feed(&c.ubuf[..n as usize]);
             }
+            if let Some(r) = &mut cache_rec {
+                r.feed(&c.ubuf[..n as usize]);
+            }
             c.out.extend_from_slice(&c.ubuf[..n as usize]);
             c.ubuf.advance(n as usize);
             Framing::None
@@ -3770,12 +3898,15 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         f => f,
     };
     client.write_all(&c.out).await?;
-    let tap = f_llm || idem.is_some();
+    let tap = f_llm || idem.is_some() || cache_rec.is_some();
     let mut feed = |d: &[u8]| {
         if let Some(g) = &mut llm_guard {
             g.feed(d);
         }
         if let Some(r) = &mut idem {
+            r.feed(d);
+        }
+        if let Some(r) = &mut cache_rec {
             r.feed(d);
         }
     };
@@ -3792,6 +3923,9 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     .await?;
     if let Some(r) = idem {
         r.finish();
+    }
+    if let Some(r) = cache_rec {
+        r.finish(&shared.cache, cache_max(rt));
     }
 
     // Return the upstream connection only when it is clean.
@@ -4599,7 +4733,9 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
         Err(e) => {
             log.error = Some(e.to_string());
             idem_failed(idem, &e);
-            return answer_mux(&mut respond, log, &Answer::upstream_failure(&e)).await;
+            let a = stale_answer(shared, &mut f.cache, f.shape, f.accept_encoding.as_deref())
+                .unwrap_or_else(|| Answer::upstream_failure(&e));
+            return answer_mux(&mut respond, log, &a).await;
         }
     };
 
@@ -4637,6 +4773,12 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
     if rframing == Framing::UntilClose {
         up_keepalive = false;
     }
+    if resp.status >= 500
+        && let Some(a) = stale_answer(shared, &mut f.cache, f.shape, f.accept_encoding.as_deref())
+    {
+        log.error = Some(format!("upstream answered {}", resp.status));
+        return answer_mux(&mut respond, log, &a).await;
+    }
     log.status = resp.status;
     if let Some(h) = resp
         .hdrs
@@ -4670,6 +4812,7 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
         &resp.hdrs,
         plugin,
     );
+    let mut cache_rec = cache_record(f.cache.take(), resp.status, ub, &resp.hdrs, &mut plugin);
 
     let mut out = http::Response::builder().status(resp.status);
     if let Some(headers) = out.headers_mut() {
@@ -4720,12 +4863,15 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
     let end = matches!(rframing, Framing::None | Framing::Length(0));
     respond.head(out, end).await?;
     c.ubuf.advance(resp.len);
-    let tap = llm_guard.is_some() || idem.is_some();
+    let tap = llm_guard.is_some() || idem.is_some() || cache_rec.is_some();
     let mut feed = |d: &[u8]| {
         if let Some(g) = &mut llm_guard {
             g.feed(d);
         }
         if let Some(r) = &mut idem {
+            r.feed(d);
+        }
+        if let Some(r) = &mut cache_rec {
             r.feed(d);
         }
     };
@@ -4761,6 +4907,9 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
     }
     if let Some(r) = idem {
         r.finish();
+    }
+    if let Some(r) = cache_rec {
+        r.finish(&shared.cache, cache_max(rt));
     }
     if up_keepalive && c.ubuf.is_empty() {
         worker.give_back(target, f.sni, upstream);

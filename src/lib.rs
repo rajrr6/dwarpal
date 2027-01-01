@@ -17,6 +17,7 @@ pub mod attacks;
 pub mod audit;
 pub mod auth;
 pub mod balance;
+pub mod cache;
 pub mod certs;
 pub mod cluster;
 pub mod config;
