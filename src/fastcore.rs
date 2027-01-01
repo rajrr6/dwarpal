@@ -1795,19 +1795,22 @@ async fn prepare<'r>(
                 reuse: can_reuse,
             });
         };
+        // The last x-forwarded-for, as the upstream head below extends.
         let forwarded_for = crate::extauth::forwarded_for(
             head.hdrs
                 .iter()
-                .filter(|h| eq_ic(slice(b, h.name), "x-forwarded-for"))
+                .rfind(|h| eq_ic(slice(b, h.name), "x-forwarded-for"))
                 .map(|h| slice(b, h.value)),
             &c.client_ip,
         );
+        let client = client_addr().map_or_else(|| c.client_ip.clone(), |a| a.to_string());
         let req = crate::extauth::Request {
             method: method_str,
             target: target_str,
             host: host_str,
             https: c.https,
             forwarded_for: &forwarded_for,
+            client: &client,
             request_id: &log.request_id,
             headers: head
                 .hdrs
@@ -1834,7 +1837,13 @@ async fn prepare<'r>(
                     outcome: d.outcome(),
                     status: d.status,
                     headers: d.headers.clone(),
-                    body: d.body.clone(),
+                    // A HEAD answer has no body (the service's HEAD answer
+                    // had none either; this holds for any verdict).
+                    body: if method == b"HEAD" {
+                        Vec::new()
+                    } else {
+                        d.body.clone()
+                    },
                     reuse: can_reuse,
                 });
             }
@@ -2077,6 +2086,7 @@ async fn prepare<'r>(
         let caller = crate::cache::Caller {
             consumer: log.consumer.as_deref(),
             auth: log.consumer_auth.as_deref(),
+            unnamed: route.auth == AuthMode::Ext && log.consumer.is_none(),
         };
         match crate::cache::fill(rule, &route.name, host_str, target, &caller, headers) {
             None => shared.cache.bypassed(&route.name),

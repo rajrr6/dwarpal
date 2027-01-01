@@ -599,6 +599,7 @@ impl Gateway {
         let caller = crate::cache::Caller {
             consumer: ctx.consumer.as_deref(),
             auth: ctx.consumer_auth.as_deref(),
+            unnamed: ctx.route().is_some_and(|r| r.auth == AuthMode::Ext) && ctx.consumer.is_none(),
         };
         let Some(mut fill) =
             crate::cache::fill(rule, &route, request_host(req), target, &caller, headers)
@@ -1358,13 +1359,17 @@ impl ProxyHttp for Gateway {
             let https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
             let req = session.req_header();
             let peer = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
+            // The first x-forwarded-for, as upstream_request_filter extends.
             let forwarded_for = crate::extauth::forwarded_for(
                 req.headers
-                    .get_all("x-forwarded-for")
-                    .iter()
+                    .get("x-forwarded-for")
+                    .filter(|v| v.to_str().is_ok())
                     .map(|v| v.as_bytes()),
                 &peer,
             );
+            let client = ctx
+                .forwarded_ip
+                .map_or_else(|| peer.clone(), |a| a.to_string());
             let target = req.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
             let check = crate::extauth::Request {
                 method: req.method.as_str(),
@@ -1372,6 +1377,7 @@ impl ProxyHttp for Gateway {
                 host: request_host(req),
                 https,
                 forwarded_for: &forwarded_for,
+                client: &client,
                 request_id: &ctx.request_id,
                 headers: req
                     .headers
@@ -1396,13 +1402,19 @@ impl ProxyHttp for Gateway {
                     for (k, v) in d.headers.iter().chain(&ctx.cors) {
                         h.append_header(k.clone(), v.as_str())?;
                     }
-                    h.insert_header("content-length", d.body.len().to_string())?;
+                    // A HEAD answer has no body.
+                    let body: &[u8] = if session.req_header().method == http::Method::HEAD {
+                        &[]
+                    } else {
+                        &d.body
+                    };
+                    h.insert_header("content-length", body.len().to_string())?;
                     h.insert_header("x-request-id", ctx.request_id.as_str())?;
-                    let end = d.body.is_empty();
+                    let end = body.is_empty();
                     session.write_response_header(Box::new(h), end).await?;
                     if !end {
                         session
-                            .write_response_body(Some(Bytes::from(d.body.clone())), true)
+                            .write_response_body(Some(Bytes::copy_from_slice(body)), true)
                             .await?;
                     }
                     return Ok(true);

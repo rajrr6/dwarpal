@@ -5528,7 +5528,12 @@ fn serve_auth(mut s: TcpStream, log: &std::sync::Mutex<Vec<String>>) {
         log.lock().unwrap().push(head.clone());
         let auth = echoed(&head, "authorization").pop().unwrap_or_default();
         let uri = echoed(&head, "x-forwarded-uri").pop().unwrap_or_default();
+        let session = echoed(&head, "x-session").pop();
         let resp = match auth.as_str() {
+            _ if session.is_some() => format!(
+                "HTTP/1.1 200 OK\r\nx-user-id: user-{}\r\ncontent-length: 0\r\n\r\n",
+                session.unwrap()
+            ),
             "Bearer good" => "HTTP/1.1 200 OK\r\nx-user-id: 42\r\nx-user: alice\r\nx-secret: no\r\ncontent-length: 2\r\n\r\nok".to_string(),
             "Bearer bob" => "HTTP/1.1 200 OK\r\nx-user-id: 7\r\nx-user: bob\r\ncontent-length: 0\r\n\r\n".to_string(),
             "Bearer slow" => {
@@ -5590,6 +5595,14 @@ auth = "ext"
 ext_auth = "cached"
 
 [[route]]
+name = "ext-session"
+path_prefix = "/session"
+upstream = "echo"
+auth = "ext"
+ext_auth = "session"
+cache = {{ ttl_secs = 60 }}
+
+[[route]]
 name = "ext-down"
 path_prefix = "/down"
 upstream = "echo"
@@ -5620,6 +5633,12 @@ consumer_header = "x-user"
 name = "cached"
 url = "http://127.0.0.1:{auth}/"
 cache_secs = 60
+
+[[ext_auth]]
+name = "session"
+url = "http://127.0.0.1:{auth}/"
+forward_headers = ["x-session"]
+response_headers = ["x-user-id"]
 
 [[ext_auth]]
 name = "down"
@@ -5708,6 +5727,12 @@ timeout_ms = 300
     assert!(r.header("x-request-id").is_some());
     assert!(r.header("x-secret").is_none());
 
+    // A refusal to HEAD has no body, though the service sent one.
+    let r = request(p, "HEAD", "/ext/orders", &[("authorization", "Bearer bad")]).unwrap();
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.header("www-authenticate"), Some("Bearer realm=\"test\""));
+    assert_eq!(r.body, "");
+
     // A login redirect passes through with its cookie.
     let r = request(p, "GET", "/ext/account?tab=1", &[]).unwrap();
     assert_eq!(r.status, 302, "{}", r.body);
@@ -5748,6 +5773,20 @@ timeout_ms = 300
     }
     assert_eq!(asked(&seen), 2);
 
+    // Signed in by a session header, with no consumer: the route's
+    // response cache must not give one user's answer to another.
+    for user in ["s-a", "s-b", "s-a"] {
+        let r = request(p, "GET", "/session/me", &[("x-session", user)]).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(
+            echoed(&r.body, "x-user-id"),
+            [format!("user-{user}")],
+            "{}",
+            r.body
+        );
+        assert_ne!(r.header("x-cache"), Some("HIT"), "{}", r.body);
+    }
+
     // The service is down: 503, or through without a consumer (and never
     // with the client's own x-user-id) with failure_mode = "allow".
     let r = request(p, "GET", "/down", &[("authorization", "Bearer good")]).unwrap();
@@ -5777,12 +5816,12 @@ timeout_ms = 300
     let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
     for line in [
         "dwarpal_ext_auth_allowed_total{service=\"idp\"} 6",
-        "dwarpal_ext_auth_denied_total{service=\"idp\"} 2",
+        "dwarpal_ext_auth_denied_total{service=\"idp\"} 3",
         "dwarpal_ext_auth_errors_total{service=\"down\"} 1",
         "dwarpal_ext_auth_errors_total{service=\"down-open\"} 1",
         "dwarpal_ext_auth_errors_total{service=\"quick\"} 1",
         "dwarpal_ext_auth_cache_hits_total{service=\"cached\"} 2",
-        "dwarpal_ext_auth_duration_seconds_count{service=\"idp\"} 8",
+        "dwarpal_ext_auth_duration_seconds_count{service=\"idp\"} 9",
     ] {
         assert!(m.contains(line), "missing {line}\n{m}");
     }

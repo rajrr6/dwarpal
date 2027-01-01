@@ -158,6 +158,10 @@ pub struct Request<'a> {
     /// The `x-forwarded-for` the upstream would get: the client's chain
     /// and the peer.
     pub forwarded_for: &'a str,
+    /// The client's address as the gateway trusts it: the peer, or read
+    /// past `server.trusted_proxies`. The cache keys on it, not on the
+    /// chain the client can write.
+    pub client: &'a str,
     pub request_id: &'a str,
     pub headers: Vec<(&'a [u8], &'a [u8])>,
 }
@@ -254,8 +258,14 @@ impl Cache {
         if m.len() >= CACHE_MAX && !m.contains_key(&key) {
             m.retain(|_, (until, _)| *until > now);
             if m.len() >= CACHE_MAX {
-                // All still fresh: start again rather than track use.
-                m.clear();
+                // All still fresh: drop a tenth (whichever the map yields
+                // first) rather than track use. Someone sending many
+                // different requests only pushes some answers out, and
+                // each of theirs was asked of the service anyway.
+                let drop: Vec<[u8; 32]> = m.keys().take(CACHE_MAX / 10).copied().collect();
+                for k in drop {
+                    m.remove(&k);
+                }
             }
         }
         m.insert(key, (now + self.ttl, v));
@@ -371,14 +381,15 @@ impl Service {
             .any(|f| f.as_bytes().eq_ignore_ascii_case(name))
     }
 
-    /// The request head sent to the service, and how much of it (all but
-    /// the request id) names the request for the cache.
+    /// The request head sent to the service, and how much of it names the
+    /// request for the cache: all but `x-forwarded-for` (the cache takes
+    /// the trusted client address instead) and the request id.
     pub fn head(&self, req: &Request<'_>) -> (Vec<u8>, usize) {
         let path = req.target.split('?').next().unwrap_or("/");
         let mut out = Vec::with_capacity(512);
         let _ = write!(
             out,
-            "{} {}{path} HTTP/1.1\r\nhost: {}\r\nx-forwarded-method: {}\r\nx-forwarded-proto: {}\r\nx-forwarded-host: {}\r\nx-forwarded-uri: {}\r\nx-forwarded-for: {}\r\n",
+            "{} {}{path} HTTP/1.1\r\nhost: {}\r\nx-forwarded-method: {}\r\nx-forwarded-proto: {}\r\nx-forwarded-host: {}\r\nx-forwarded-uri: {}\r\n",
             req.method,
             self.base_path,
             self.authority,
@@ -386,7 +397,6 @@ impl Service {
             if req.https { "https" } else { "http" },
             req.host,
             req.target,
-            req.forwarded_for,
         );
         if !matches!(req.method, "GET" | "HEAD" | "OPTIONS" | "DELETE" | "TRACE") {
             out.extend_from_slice(b"content-length: 0\r\n");
@@ -425,8 +435,22 @@ impl Service {
             let _ = write!(out, "{n}: {v}\r\n");
         }
         let key_len = out.len();
-        let _ = write!(out, "x-request-id: {}\r\n\r\n", req.request_id);
+        let _ = write!(
+            out,
+            "x-forwarded-for: {}\r\nx-request-id: {}\r\n\r\n",
+            req.forwarded_for, req.request_id
+        );
         (out, key_len)
+    }
+
+    /// The cache key of a request: its head's key part and the trusted
+    /// client address.
+    fn cache_key(head: &[u8], key_len: usize, client: &str) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update((key_len as u64).to_be_bytes());
+        h.update(&head[..key_len]);
+        h.update(client.as_bytes());
+        h.finalize().into()
     }
 
     /// What an answer means.
@@ -490,10 +514,10 @@ impl Service {
     pub async fn check(&self, req: &Request<'_>) -> (Verdict, Option<String>) {
         let start = Instant::now();
         let (head, key_len) = self.head(req);
-        let key = self.cache.as_ref().map(|_| {
-            let d: [u8; 32] = Sha256::digest(&head[..key_len]).into();
-            d
-        });
+        let key = self
+            .cache
+            .as_ref()
+            .map(|_| Self::cache_key(&head, key_len, req.client));
         if let (Some(c), Some(k)) = (&self.cache, &key)
             && let Some(v) = c.get(k, start)
         {
@@ -601,19 +625,15 @@ pub fn build_all(cfg: &crate::config::Config, previous: &[Arc<Service>]) -> std:
     Ok((services, routes))
 }
 
-/// The `x-forwarded-for` an upstream gets: the client's own entries, then
-/// the peer.
-pub fn forwarded_for<'a>(prior: impl Iterator<Item = &'a [u8]>, peer: &str) -> String {
-    let mut out = String::new();
-    for p in prior {
-        let p = String::from_utf8_lossy(p.trim_ascii());
-        if !p.is_empty() {
-            out.push_str(&p);
-            out.push_str(", ");
-        }
+/// The `x-forwarded-for` an upstream gets: the client's own chain (the
+/// one header the engine passes on upstream), then the peer. Each engine
+/// passes the same header here as it extends for the upstream, so the auth
+/// service and the upstream see one value.
+pub fn forwarded_for(prior: Option<&[u8]>, peer: &str) -> String {
+    match prior.map(|p| String::from_utf8_lossy(p.trim_ascii())) {
+        Some(p) if !p.is_empty() => format!("{p}, {peer}"),
+        _ => peer.to_string(),
     }
-    out.push_str(peer);
-    out
 }
 
 #[cfg(test)]
@@ -644,6 +664,7 @@ mod tests {
             host: "api.example.com",
             https: true,
             forwarded_for: "203.0.113.9, 192.0.2.1",
+            client: "192.0.2.1",
             request_id: "req-1",
             headers,
         }
@@ -695,6 +716,7 @@ mod tests {
         assert!(text.ends_with("x-request-id: req-1\r\n\r\n"));
         // The request id is not part of what the cache keys on.
         assert!(!text[..key_len].contains("req-1"));
+        assert!(!text[..key_len].contains("x-forwarded-for"));
 
         let mut post = request(Vec::new());
         post.method = "POST";
@@ -817,6 +839,8 @@ mod tests {
             c.put(k, v.clone(), now);
         }
         assert!(c.len() <= CACHE_MAX);
+        // Full of fresh answers, a new one pushes out a tenth, not all.
+        assert!(c.len() >= CACHE_MAX - CACHE_MAX / 10, "{}", c.len());
         // Expired ones go first when it is full.
         let c = Cache {
             ttl: Duration::from_secs(1),
@@ -834,20 +858,31 @@ mod tests {
     #[test]
     fn the_cache_key_covers_the_request_not_the_id() {
         let s = service("cache_secs = 5");
-        let (a, la) = s.head(&request(vec![(b"authorization", b"Bearer t")]));
-        let mut r = request(vec![(b"authorization", b"Bearer t")]);
+        let key = |r: &Request<'_>| {
+            let (h, l) = s.head(r);
+            Service::cache_key(&h, l, r.client)
+        };
+        let t = || request(vec![(b"authorization", b"Bearer t")]);
+        let a = key(&t());
+        let mut r = t();
         r.request_id = "req-2";
-        let (b, lb) = s.head(&r);
-        assert_eq!(a[..la], b[..lb]);
+        assert_eq!(a, key(&r));
+        // The chain the client writes doesn't make new entries; the
+        // trusted address does.
+        let mut r = t();
+        r.forwarded_for = "198.51.100.1, 192.0.2.1";
+        assert_eq!(a, key(&r));
+        let mut r = t();
+        r.client = "192.0.2.2";
+        assert_ne!(a, key(&r));
         // Another path, method or credential is another entry.
-        let mut r = request(vec![(b"authorization", b"Bearer t")]);
+        let mut r = t();
         r.target = "/admin";
-        assert_ne!(a[..la], s.head(&r).0[..s.head(&r).1]);
-        let mut r = request(vec![(b"authorization", b"Bearer t")]);
+        assert_ne!(a, key(&r));
+        let mut r = t();
         r.method = "DELETE";
-        assert_ne!(a[..la], s.head(&r).0[..s.head(&r).1]);
-        let r = request(vec![(b"authorization", b"Bearer u")]);
-        assert_ne!(a[..la], s.head(&r).0[..s.head(&r).1]);
+        assert_ne!(a, key(&r));
+        assert_ne!(a, key(&request(vec![(b"authorization", b"Bearer u")])));
     }
 
     #[test]
@@ -884,9 +919,10 @@ mod tests {
 
     #[test]
     fn forwarded_for_joins_the_chain() {
-        assert_eq!(forwarded_for(std::iter::empty(), "192.0.2.1"), "192.0.2.1");
+        assert_eq!(forwarded_for(None, "192.0.2.1"), "192.0.2.1");
+        assert_eq!(forwarded_for(Some(b" "), "192.0.2.1"), "192.0.2.1");
         assert_eq!(
-            forwarded_for([&b"203.0.113.9 "[..], b""].into_iter(), "192.0.2.1"),
+            forwarded_for(Some(b"203.0.113.9 "), "192.0.2.1"),
             "203.0.113.9, 192.0.2.1"
         );
     }

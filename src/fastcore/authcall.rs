@@ -10,7 +10,10 @@
 //! reader), so it reads answers as strictly as the proxy reads upstreams.
 //! Both engines use it. Idle connections are kept per thread, as the core
 //! keeps its upstream connections per worker: a connection belongs to the
-//! runtime whose thread opened it, and every thread runs one runtime.
+//! runtime whose thread opened it, and a thread runs one runtime at a time.
+//! The pool remembers which runtime filled it; when a thread is found
+//! running another (a runtime dropped and a new one built on the same
+//! thread), the old connections are closed rather than used.
 //! [`crate::http_client`] is not used here: it blocks, opens a connection
 //! per request and returns no headers.
 
@@ -36,8 +39,29 @@ const MAX_IDLE: Duration = Duration::from_secs(30);
 /// Seconds a looked-up address is used before it is looked up again.
 const DNS_TTL: Duration = Duration::from_secs(30);
 
+/// One thread's idle connections, by service, and the runtime they belong
+/// to.
+#[derive(Default)]
+struct Pool {
+    runtime: Option<tokio::runtime::Id>,
+    idle: HashMap<String, Vec<(Up, Instant)>>,
+}
+
+impl Pool {
+    /// The idle connections, emptied first if they belong to another
+    /// runtime than the one running now.
+    fn idle(&mut self) -> &mut HashMap<String, Vec<(Up, Instant)>> {
+        let now = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+        if self.runtime != now {
+            self.idle.clear();
+            self.runtime = now;
+        }
+        &mut self.idle
+    }
+}
+
 thread_local! {
-    static POOL: RefCell<HashMap<String, Vec<(Up, Instant)>>> = RefCell::new(HashMap::new());
+    static POOL: RefCell<Pool> = RefCell::new(Pool::default());
 }
 
 /// Where an auth service is.
@@ -115,7 +139,7 @@ pub struct Reply {
 fn take_pooled(key: &str) -> Option<Up> {
     POOL.with(|p| {
         let mut p = p.borrow_mut();
-        let list = p.get_mut(key)?;
+        let list = p.idle().get_mut(key)?;
         while let Some((conn, since)) = list.pop() {
             if since.elapsed() < MAX_IDLE {
                 return Some(conn);
@@ -128,7 +152,10 @@ fn take_pooled(key: &str) -> Option<Up> {
 fn give_back(key: &str, conn: Up) {
     POOL.with(|p| {
         let mut p = p.borrow_mut();
-        let list = p.entry(key.to_string()).or_default();
+        let list = p.idle().entry(key.to_string()).or_default();
+        // The oldest sit at the bottom, under ones in use; close those idle
+        // too long.
+        list.retain(|(_, since)| since.elapsed() < MAX_IDLE);
         if list.len() < POOL_PER_SERVICE {
             list.push((conn, Instant::now()));
         }
@@ -314,6 +341,32 @@ mod tests {
         let r = call(&t, head, false, 1024, w).await.unwrap();
         assert_eq!(r.status, 401);
         assert_eq!(task.await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_new_runtime_on_the_thread_gets_no_old_connections() {
+        let rt = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let pooled = |r: &tokio::runtime::Runtime| {
+            r.block_on(async {
+                POOL.with(|p| p.borrow_mut().idle().values().map(Vec::len).sum::<usize>())
+            })
+        };
+        let first = rt();
+        first.block_on(async {
+            let (addr, _task) = serve(b"HTTP/1.1 204 No Content\r\n\r\n", 1).await;
+            let head = b"GET / HTTP/1.1\r\nhost: x\r\n\r\n";
+            call(&target(addr), head, false, 64, Duration::from_secs(2))
+                .await
+                .unwrap();
+        });
+        assert_eq!(pooled(&first), 1);
+        drop(first);
+        assert_eq!(pooled(&rt()), 0);
     }
 
     #[tokio::test]

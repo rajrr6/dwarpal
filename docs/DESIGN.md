@@ -527,8 +527,11 @@ parts: `connect` (plain TCP or rustls with the same trusted roots),
 the body reader, so auth answers are read as strictly as upstream answers.
 Both engines use it. Idle connections are kept per thread, as the core
 keeps upstream connections per worker: a Tokio socket belongs to the
-runtime that opened it, and each thread runs one runtime (a core worker, or
-a Pingora service thread). A pooled connection found closed before any
+runtime that opened it, and a thread runs one runtime at a time (a core
+worker, or a Pingora service thread). The pool records the runtime's id
+(`tokio::runtime::Handle::id`); on a thread found running another runtime
+it closes the old connections instead of using them, and connections idle
+over 30 seconds are closed when the pool is next touched. A pooled connection found closed before any
 answer is replaced once with a fresh one; the auth request has no body, so
 sending it again is safe. The whole call, connect included, is bounded by
 `timeout_ms`. `http_client.rs` is not used: it blocks, connects per
@@ -547,11 +550,25 @@ all (config validation refuses them). The consumer counts under
 so it never shares a bucket or an identity with an API key of that name.
 
 The optional cache maps a SHA-256 of the auth request head (all of it but
-the request id) to the verdict, for `cache_secs`, in a `Mutex<HashMap>` per
-service of at most 10,000 entries: when full, expired entries go, and if
-all are fresh it starts again. Keying on the whole head, not only the
-forwarded credentials, means a verdict for `GET /a` is never reused for
-`DELETE /b` or from another client address. Only 2xx, 401 and 403 answers
+`x-forwarded-for` and the request id) and the trusted client address to
+the verdict, for `cache_secs`, in a `Mutex<HashMap>` per service of at most
+10,000 entries: when full, expired entries go, and if all are fresh a
+tenth are dropped, so no client can empty it by varying its requests.
+Keying on the whole head, not only the forwarded credentials, means a
+verdict for `GET /a` is never reused for `DELETE /b` or for another
+client. The client's own `x-forwarded-for` chain is left out of the key,
+so writing a new one each time makes no new entries.
+
+The response cache (`src/cache.rs`) keys signed-in requests by consumer.
+An `ext` route whose service named no consumer is signed in with no name,
+so the caller is marked `unnamed` and such requests bypass the response
+cache unless it is `shared`: the upstream may answer them per user (from a
+copied header such as `x-user-id`) through a credential the key doesn't
+hold.
+
+Each engine sends the auth service the same `x-forwarded-for` it sends
+upstream: the core extends the last header of that name, Pingora the
+first. Only 2xx, 401 and 403 answers
 without `set-cookie` are kept. Counters (allowed, denied, errors, cache
 hits, latency buckets) and an unchanged service's cache carry over config
 reloads by service name.
