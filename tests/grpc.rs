@@ -53,6 +53,8 @@ struct Backend {
 ///   trailers, and the `te` and `:authority` it got as headers.
 /// - `/test.Echo/Bidi`: each piece of the body back as soon as it comes.
 /// - `/test.Echo/Missing`: a trailers-only `grpc-status: 5`.
+/// - Any call with `x-want-status`: a trailers-only answer with that
+///   status.
 /// - `/grpc.health.v1.Health/Check`: `SERVING`, or `NOT_SERVING` when
 ///   `sick`.
 fn start_backend(tls: bool, sick: bool) -> Backend {
@@ -142,6 +144,10 @@ async fn answer(
         .authority()
         .map(|a| a.to_string())
         .unwrap_or_default();
+    let want = req
+        .headers()
+        .get("x-want-status")
+        .map(|v| v.to_str().unwrap().to_string());
     let mut body = req.into_body();
     let ok = |extra: &[(&str, String)]| {
         let mut r = http::Response::builder()
@@ -158,6 +164,10 @@ async fn answer(
         t.insert("grpc-message", "done".parse().unwrap());
         t
     };
+    if let Some(code) = want {
+        respond.send_response(ok(&[("grpc-status", code)]), true)?;
+        return Ok(());
+    }
     match path.as_str() {
         "/grpc.health.v1.Health/Check" => {
             checks.fetch_add(1, Ordering::SeqCst);
@@ -220,6 +230,7 @@ fn start_gateway(engine: &str, plain: u16, tls: u16, sick: u16) -> Gateway {
     let admin = free_port();
     let hash = dwarpal::auth::hash_key_hex(KEY);
     let admin_hash = dwarpal::auth::hash_key_hex("grpc-admin-token");
+    let descriptors = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/grpc/echo.pb");
     let cfg = format!(
         r#"
 [server]
@@ -259,12 +270,19 @@ health_check_grpc_service = ""
 name = "echo"
 path_prefix = "/test.Echo/"
 upstream = "grpc"
+grpc_web = true
 
 [[route]]
 name = "secure"
 path_prefix = "/secure.Echo/"
 upstream = "grpc"
 auth = "api_key"
+
+[[route]]
+name = "json"
+path_prefix = "/v1/"
+upstream = "grpc"
+grpc_json = {{ descriptors = "{descriptors}" }}
 
 [[route]]
 name = "tls"
@@ -565,4 +583,221 @@ fn http1_clients_reach_http2_upstreams_core() {
     assert!(text.contains("x-got-te: trailers"), "{text}");
     assert!(text.contains("over h1"), "{text}");
     assert!(text.contains("\r\n0\r\ngrpc-status: 0\r\n"), "{text}");
+}
+
+/// One HTTP/1.1 exchange on a new connection: the status, the head (in
+/// lower case) and the body, de-chunked.
+fn http1(port: u16, head: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut req = head.replace('\n', "\r\n");
+    req.push_str(&format!(
+        "host: api\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    ));
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a whole head")
+        + 4;
+    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+    let status = head[9..12].parse().unwrap();
+    let mut rest = &raw[end..];
+    if !head.contains("transfer-encoding: chunked") {
+        return (status, head, rest.to_vec());
+    }
+    let mut out = Vec::new();
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+        let size =
+            usize::from_str_radix(std::str::from_utf8(&rest[..line_end]).unwrap().trim(), 16)
+                .unwrap();
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            assert_eq!(rest, b"\r\n", "no trailer section after a gRPC-Web body");
+            return (status, head, out);
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
+
+fn b64(b: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+fn unb64(b: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(b).unwrap()
+}
+
+/// gRPC-Web's last message: the trailers.
+fn trailer_frame(block: &str) -> Vec<u8> {
+    let mut b = vec![0x80];
+    b.extend_from_slice(&(block.len() as u32).to_be_bytes());
+    b.extend_from_slice(block.as_bytes());
+    b
+}
+
+#[test]
+fn grpc_web_and_json_core() {
+    grpc_web_and_json("core");
+}
+
+#[test]
+fn grpc_web_and_json_pingora() {
+    grpc_web_and_json("pingora");
+}
+
+fn grpc_web_and_json(engine: &str) {
+    let plain = start_backend(false, false);
+    let gw = start_gateway(engine, plain.port, free_port(), free_port());
+    let port = gw.port;
+
+    // gRPC-Web, binary, over HTTP/1.1: the same message back, then the
+    // trailers as a message of their own; no HTTP trailers.
+    let (status, head, body) = http1(
+        port,
+        "POST /test.Echo/Unary HTTP/1.1\ncontent-type: application/grpc-web+proto\nx-grpc-web: 1\n",
+        &frame(b"from a browser"),
+    );
+    assert_eq!(status, 200, "{head}");
+    assert!(
+        head.contains("content-type: application/grpc-web+proto"),
+        "{head}"
+    );
+    assert!(head.contains("x-got-te: trailers"), "{head}");
+    let mut want = frame(b"from a browser").to_vec();
+    want.extend(trailer_frame("grpc-status:0\r\ngrpc-message:done\r\n"));
+    assert_eq!(body, want);
+
+    // gRPC-Web text: base64 both ways, the request in two padded pieces.
+    let req = format!("{}{}", b64(&frame(b"one")), b64(&frame(b"two!")));
+    let (status, head, body) = http1(
+        port,
+        "POST /test.Echo/Unary HTTP/1.1\ncontent-type: application/grpc-web-text\n",
+        req.as_bytes(),
+    );
+    assert_eq!(status, 200, "{head}");
+    assert!(
+        head.contains("content-type: application/grpc-web-text+proto"),
+        "{head}"
+    );
+    let mut want = frame(b"one").to_vec();
+    want.extend_from_slice(&frame(b"two!"));
+    want.extend(trailer_frame("grpc-status:0\r\ngrpc-message:done\r\n"));
+    assert_eq!(unb64(&body), want);
+
+    // A trailers-only answer keeps its status in the head.
+    let (status, head, body) = http1(
+        port,
+        "POST /test.Echo/Missing HTTP/1.1\ncontent-type: application/grpc-web\n",
+        &frame(b""),
+    );
+    assert_eq!(status, 200, "{head}");
+    assert!(head.contains("grpc-status: 5"), "{head}");
+    assert!(
+        head.contains("content-type: application/grpc-web+proto"),
+        "{head}"
+    );
+    assert!(body.is_empty());
+
+    // The gateway's refusals, as gRPC-Web reads them.
+    let (status, head, _) = http1(
+        port,
+        "POST /secure.Echo/Unary HTTP/1.1\ncontent-type: application/grpc-web-text\n",
+        b64(&frame(b"x")).as_bytes(),
+    );
+    assert_eq!(status, 200, "{head}");
+    assert!(head.contains("grpc-status: 16"), "{head}");
+    assert!(
+        head.contains("content-type: application/grpc-web-text+proto"),
+        "{head}"
+    );
+
+    // gRPC-Web over HTTP/2.
+    run(async move {
+        let client = h2c(port).await;
+        let mut c = client.ready().await.unwrap();
+        let req = http::Request::builder()
+            .method("POST")
+            .uri(format!("http://127.0.0.1:{port}/test.Echo/Unary"))
+            .header("content-type", "application/grpc-web")
+            .body(())
+            .unwrap();
+        let (resp, mut send) = c.send_request(req, false).unwrap();
+        send.send_data(frame(b"h2 web"), true).unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(10), resp)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.headers()["content-type"], "application/grpc-web+proto");
+        let mut recv = resp.into_body();
+        let mut got = Vec::new();
+        while let Some(d) = recv.data().await {
+            let d = d.unwrap();
+            let _ = recv.flow_control().release_capacity(d.len());
+            got.extend_from_slice(&d);
+        }
+        let mut want = frame(b"h2 web").to_vec();
+        want.extend(trailer_frame("grpc-status:0\r\ngrpc-message:done\r\n"));
+        assert_eq!(got, want);
+    });
+
+    // JSON to gRPC: path and query fill the message; the (echoed) reply
+    // comes back as JSON.
+    let json = |method: &str, path: &str, extra: &str, body: &str| {
+        let (status, head, body) = http1(
+            port,
+            &format!("{method} {path} HTTP/1.1\ncontent-type: application/json\n{extra}"),
+            body.as_bytes(),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| panic!("{path}: {}", String::from_utf8_lossy(&body)));
+        (status, head, v)
+    };
+    let (status, head, v) = json("GET", "/v1/echo/bob?count=3&tags=a&tags=b", "", "");
+    assert_eq!(status, 200, "{head} {v}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(head.contains("x-got-te: trailers"), "{head}");
+    assert!(head.contains("x-request-id: "), "{head}");
+    assert_eq!(
+        v,
+        serde_json::json!({ "name": "bob", "count": "3", "tags": ["a", "b"] })
+    );
+    let (status, _, v) = json(
+        "POST",
+        "/v1/echo",
+        "",
+        r#"{"name":"al","displayName":"Al","flag":true}"#,
+    );
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        v,
+        serde_json::json!({ "name": "al", "displayName": "Al", "flag": true })
+    );
+    let (status, _, v) = json("POST", "/v1/stream", "", r#"{"name":"s"}"#);
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v, serde_json::json!([{ "name": "s" }]));
+
+    // A gRPC error keeps its meaning as an HTTP status.
+    let (status, _, v) = json("GET", "/v1/echo/x", "x-want-status: 7\n", "");
+    assert_eq!(status, 403, "{v}");
+    assert_eq!(v["code"], 7);
+    // Refusals before any call.
+    let (status, _, v) = json("GET", "/v1/nothing/here", "", "");
+    assert_eq!(status, 404, "{v}");
+    assert_eq!(v["error"], "not_found");
+    let (status, head, _) = json("DELETE", "/v1/echo/bob", "", "");
+    assert_eq!(status, 405);
+    assert!(head.contains("allow: get"), "{head}");
+    let (status, _, v) = json("POST", "/v1/echo", "", "{bad");
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"], "bad_request");
+    assert!(v["request_id"].is_string(), "{v}");
 }

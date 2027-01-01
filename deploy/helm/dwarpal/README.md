@@ -33,5 +33,5 @@ access to Services and EndpointSlices, for upstreams with
 `discovery.kind = "kubernetes"`. `kubernetes.gatewayClass` also creates the
 GatewayClass, grants access to the Gateway API objects and their status,
 and adds `[kubernetes] gateway_class` to the config. Then any Gateway of
-class `dwarpal` and the HTTPRoutes attached to it are served. See
+class `dwarpal` and the HTTPRoutes and GRPCRoutes attached to it are served. See
 [docs/KUBERNETES.md](../../../docs/KUBERNETES.md).

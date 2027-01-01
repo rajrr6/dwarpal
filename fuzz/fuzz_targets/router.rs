@@ -42,6 +42,8 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         idempotency: None,
         openapi: None,
         cache: None,
+        grpc_web: false,
+        grpc_json: None,
         kubernetes: None,
     }
 }

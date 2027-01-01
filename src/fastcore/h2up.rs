@@ -101,12 +101,21 @@ fn h2_drops(name: &[u8]) -> bool {
         || eq_ic(name, "http2-settings")
 }
 
+/// A gRPC-Web call the gateway turns into plain gRPC: its flavour and the
+/// client's `content-type`.
+#[derive(Clone)]
+pub(super) struct WebCall {
+    pub web: crate::grpc::Web,
+    pub content_type: String,
+}
+
 /// The HTTP/2 request for an HTTP/1.1 head, and the bytes after the head
 /// (a body sent with it).
 fn to_request(
     head: &[u8],
     tls: bool,
     target: SocketAddr,
+    web: Option<&WebCall>,
 ) -> io::Result<(http::Request<()>, usize)> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "request head");
     let mut raw = [httparse::EMPTY_HEADER; MAX_HEADERS];
@@ -136,6 +145,15 @@ fn to_request(
             if h2_drops(name) {
                 continue;
             }
+            // A gRPC-Web call goes up as gRPC; `-text` bodies shrink once
+            // decoded.
+            if web.is_some()
+                && (eq_ic(name, "content-type")
+                    || (eq_ic(name, "content-length")
+                        && web.is_some_and(|w| w.web == crate::grpc::Web::Text)))
+            {
+                continue;
+            }
             if let (Ok(n), Ok(v)) = (
                 http::HeaderName::from_bytes(name),
                 http::HeaderValue::from_bytes(h.value),
@@ -146,6 +164,12 @@ fn to_request(
         // The one `te` HTTP/2 allows. gRPC servers look for it, and the
         // gateway does pass trailers on.
         headers.insert(http::header::TE, http::HeaderValue::from_static("trailers"));
+        if let Some(w) = web
+            && let Ok(v) =
+                http::HeaderValue::from_str(&crate::grpc::upstream_content_type(&w.content_type))
+        {
+            headers.insert(http::header::CONTENT_TYPE, v);
+        }
     }
     Ok((out.body(()).map_err(|_| bad())?, len))
 }
@@ -164,6 +188,7 @@ pub(super) async fn open(
     sni: Option<&str>,
     head: &[u8],
     body: Framing,
+    web: Option<&WebCall>,
 ) -> io::Result<(H2Send, Up, SocketAddr, Option<InFlight>)> {
     let (connect_in, _) = up_times(up);
     let mut retries = up.map_or(0, |u| u.retries);
@@ -171,8 +196,17 @@ pub(super) async fn open(
     let mut stale = 0;
     let balancer = up.and_then(|u| rt.balancers.get(&u.name));
     loop {
-        let (req, head_len) = to_request(head, sni.is_some(), target)?;
-        let rest = &head[head_len..];
+        let (req, head_len) = to_request(head, sni.is_some(), target, web)?;
+        let mut text = web
+            .filter(|w| w.web == crate::grpc::Web::Text)
+            .map(|_| crate::grpc::TextDecoder::default());
+        let rest: std::borrow::Cow<[u8]> = match &mut text {
+            Some(d) => d
+                .feed(&head[head_len..])
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                .into(),
+            None => head[head_len..].into(),
+        };
         let key = (target, sni.map(str::to_string));
         let in_flight = balancer.and_then(|b| b.start(target));
         let pooled = worker.h2.borrow().get(&key).cloned();
@@ -218,14 +252,21 @@ pub(super) async fn open(
                 if !rest.is_empty() {
                     stream
                         .send_data(
-                            Bytes::copy_from_slice(rest),
+                            Bytes::copy_from_slice(&rest),
                             matches!(state, SendState::Done),
                         )
                         .map_err(h2_io)?;
                 }
                 return Ok((
-                    H2Send { stream, state },
-                    Up::H2(Box::new(H2Recv::new(resp))),
+                    H2Send {
+                        stream,
+                        state,
+                        text,
+                    },
+                    Up::H2(Box::new(H2Recv::new(
+                        resp,
+                        web.map(|w| (crate::grpc::WebAnswer::new(w.web), w.content_type.clone())),
+                    ))),
                     target,
                     in_flight,
                 ));
@@ -265,10 +306,11 @@ pub(super) async fn exchange_h2<R: AsyncRead + Unpin>(
     src: &mut R,
     buf: &mut BytesMut,
     ubuf: &mut BytesMut,
+    web: Option<&WebCall>,
 ) -> io::Result<(Up, RespHead, SocketAddr, Option<InFlight>)> {
     let (_, read_in) = up_times(up);
     let (mut send, mut conn, target, in_flight) =
-        open(worker, rt, up, target, sni, head, body).await?;
+        open(worker, rt, up, target, sni, head, body, web).await?;
     ubuf.clear();
     if let Err(e) = copy_body(body, src, buf, &mut send, CLIENT_IDLE, false, true, None).await {
         send.reset();
@@ -319,6 +361,8 @@ enum SendState {
 pub(super) struct H2Send {
     stream: SendStream<Bytes>,
     state: SendState,
+    /// A `grpc-web-text` body, decoded on its way up.
+    text: Option<crate::grpc::TextDecoder>,
 }
 
 impl H2Send {
@@ -381,6 +425,21 @@ impl AsyncWrite for H2Send {
             }
             SendState::Done => unreachable!("checked above"),
         };
+        let data = match &mut this.text {
+            Some(d) => {
+                let out = d
+                    .feed(&data)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if end && !d.finished() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the gRPC-Web text body ends partway through a group",
+                    )));
+                }
+                Bytes::from(out)
+            }
+            None => data,
+        };
         if !data.is_empty() || end {
             this.stream.send_data(data, end).map_err(h2_io)?;
         }
@@ -413,15 +472,51 @@ pub(super) struct H2Recv {
     state: RecvState,
     pending: Bytes,
     chunked: bool,
+    /// The answer to a gRPC-Web call, and the client's `content-type`: the
+    /// trailers go out as the body's last message.
+    web: Option<(crate::grpc::WebAnswer, String)>,
 }
 
 impl H2Recv {
-    fn new(resp: ResponseFuture) -> H2Recv {
+    fn new(resp: ResponseFuture, web: Option<(crate::grpc::WebAnswer, String)>) -> H2Recv {
         H2Recv {
             state: RecvState::Head(resp),
             pending: Bytes::new(),
             chunked: false,
+            web,
         }
+    }
+
+    /// One chunk of the body as HTTP/1.1 frames it.
+    fn chunk(&self, data: Bytes) -> Bytes {
+        if !self.chunked {
+            return data;
+        }
+        let mut b = Vec::with_capacity(data.len() + 16);
+        let _ = write!(b, "{:x}\r\n", data.len());
+        b.extend_from_slice(&data);
+        b.extend_from_slice(b"\r\n");
+        Bytes::from(b)
+    }
+
+    /// The end of a gRPC-Web answer: the trailers as the last message, and
+    /// a chunked body's end with no trailer section.
+    fn web_end(&mut self, trailers: Option<&http::HeaderMap>) -> Bytes {
+        let Some((answer, _)) = &mut self.web else {
+            return Bytes::new();
+        };
+        let last = answer.end(trailers.map(|t| {
+            t.iter()
+                .filter(|(n, _)| !hop_by_hop(n.as_str().as_bytes()))
+                .map(|(n, v)| (n.as_str(), v.as_bytes()))
+        }));
+        let mut out = if last.is_empty() {
+            Vec::new()
+        } else {
+            self.chunk(last).to_vec()
+        };
+        out.extend_from_slice(b"0\r\n\r\n");
+        Bytes::from(out)
     }
 
     fn head_bytes(&mut self, resp: &http::Response<RecvStream>) -> Bytes {
@@ -434,7 +529,18 @@ impl H2Recv {
             status.canonical_reason().unwrap_or("")
         );
         let mut has_length = false;
+        let web = self.web.as_ref().map(|(a, ct)| (a.web, ct.as_str()));
+        if let Some((w, ct)) = web {
+            let _ = write!(
+                out,
+                "content-type: {}\r\n",
+                crate::grpc::web_content_type(w, ct)
+            );
+        }
         for (name, value) in resp.headers() {
+            if web.is_some() && crate::grpc::web_drops(name.as_str()) {
+                continue;
+            }
             if name == http::header::CONTENT_LENGTH {
                 has_length = true;
             }
@@ -505,18 +611,14 @@ impl AsyncRead for H2Recv {
                 RecvState::Body(body) => match std::task::ready!(body.poll_data(cx)) {
                     Some(Ok(data)) => {
                         let _ = body.flow_control().release_capacity(data.len());
+                        let data = match &mut this.web {
+                            Some((answer, _)) => answer.body(&data),
+                            None => data,
+                        };
                         if data.is_empty() {
                             continue;
                         }
-                        this.pending = if this.chunked {
-                            let mut b = Vec::with_capacity(data.len() + 16);
-                            let _ = write!(b, "{:x}\r\n", data.len());
-                            b.extend_from_slice(&data);
-                            b.extend_from_slice(b"\r\n");
-                            Bytes::from(b)
-                        } else {
-                            data
-                        };
+                        this.pending = this.chunk(data);
                     }
                     Some(Err(e)) => return Poll::Ready(Err(h2_io(e))),
                     None => {
@@ -530,7 +632,9 @@ impl AsyncRead for H2Recv {
                 },
                 RecvState::Trailers(body) => {
                     let trailers = std::task::ready!(body.poll_trailers(cx)).map_err(h2_io)?;
-                    if this.chunked {
+                    if this.web.is_some() {
+                        this.pending = this.web_end(trailers.as_ref());
+                    } else if this.chunked {
                         this.pending = trailer_section(trailers.as_ref());
                     }
                     this.state = RecvState::Done;
@@ -551,7 +655,7 @@ mod tests {
         let head = b"POST /helloworld.Greeter/SayHello HTTP/1.1\r\nhost: api.test:8080\r\n\
             content-type: application/grpc\r\nconnection: keep-alive\r\n\
             transfer-encoding: chunked\r\nx-request-id: abc\r\n\r\nrest";
-        let (req, len) = to_request(head, false, "127.0.0.1:1".parse().unwrap()).unwrap();
+        let (req, len) = to_request(head, false, "127.0.0.1:1".parse().unwrap(), None).unwrap();
         assert_eq!(&head[len..], b"rest");
         assert_eq!(req.method(), "POST");
         assert_eq!(
@@ -570,9 +674,28 @@ mod tests {
             b"GET /x HTTP/1.0\r\n\r\n",
             true,
             "10.0.0.1:443".parse().unwrap(),
+            None,
         )
         .unwrap();
         assert_eq!(req.uri().to_string(), "https://10.0.0.1:443/x");
+
+        // gRPC-Web goes up as gRPC; a text body's length goes.
+        let web = WebCall {
+            web: crate::grpc::Web::Text,
+            content_type: "application/grpc-web-text".into(),
+        };
+        let (req, _) = to_request(
+            b"POST /a.B/C HTTP/1.1\r\ncontent-type: application/grpc-web-text\r\n\
+              content-length: 8\r\nx-grpc-web: 1\r\n\r\n",
+            false,
+            "127.0.0.1:1".parse().unwrap(),
+            Some(&web),
+        )
+        .unwrap();
+        let h = req.headers();
+        assert_eq!(h["content-type"], "application/grpc");
+        assert!(h.get("content-length").is_none());
+        assert_eq!(h["te"], "trailers");
     }
 
     #[test]

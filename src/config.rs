@@ -1841,6 +1841,14 @@ pub struct RouteConfig {
     /// [`crate::cache`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<crate::cache::RouteCache>,
+    /// Turns gRPC-Web calls (browsers) into gRPC for the route's `http2`
+    /// upstream, and the answers back. See [`crate::grpc`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grpc_web: bool,
+    /// Answers JSON/REST calls by calling the gRPC methods a descriptor
+    /// set describes. See [`crate::grpc_json`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_json: Option<crate::grpc_json::RouteGrpcJson>,
     /// Set on routes made from Kubernetes objects; see
     /// [`KubernetesSource`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2849,6 +2857,7 @@ impl Config {
     /// Check everything that would otherwise fail at request time.
     pub fn validate(&self) -> Result<(), ConfigError> {
         crate::openapi::check_config(&self.openapi, &self.routes).map_err(ConfigError)?;
+        crate::grpc_json::check_config(&self.routes, &self.upstreams).map_err(ConfigError)?;
         if let Some(s) = &self.secrets {
             crate::secrets::validate(s).map_err(ConfigError)?;
         }

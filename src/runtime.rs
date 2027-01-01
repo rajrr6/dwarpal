@@ -60,6 +60,8 @@ pub struct Runtime {
     pub openapi: Vec<Option<crate::openapi::Validator>>,
     /// Every `[[openapi]]` spec, compiled.
     pub openapi_specs: Vec<Arc<crate::openapi::Spec>>,
+    /// Each route's JSON to gRPC transcoding, by route index.
+    pub grpc_json: Vec<Option<Arc<crate::grpc_json::Transcoder>>>,
     /// Clients that attack detection never reports.
     pub attack_ignore: Vec<crate::iplist::Block>,
     /// The global and project policies, with templates applied.
@@ -179,6 +181,7 @@ impl Runtime {
             specs: openapi_specs,
             routes: openapi,
         } = crate::openapi::build(&cfg.openapi, &cfg.routes).map_err(std::io::Error::other)?;
+        let grpc_json = crate::grpc_json::build_all(&cfg.routes).map_err(std::io::Error::other)?;
         let route_limits = (0..cfg.routes.len())
             .map(|i| policy.for_route(i).rate_limit)
             .collect();
@@ -210,6 +213,7 @@ impl Runtime {
             shapes,
             openapi,
             openapi_specs,
+            grpc_json,
             attack_ignore,
             policy,
             route_limits,

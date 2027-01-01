@@ -980,6 +980,8 @@ struct ReqLog {
     grpc: bool,
     /// The `grpc-status` of the answer, from its trailers or head.
     grpc_status: Option<u32>,
+    /// A gRPC-Web request: refusals go out trailers-only in its flavour.
+    web: Option<crate::grpc::Web>,
 }
 
 impl ReqLog {
@@ -1008,6 +1010,7 @@ impl ReqLog {
             cors: Vec::new(),
             grpc: false,
             grpc_status: None,
+            web: None,
         }
     }
 
@@ -1034,6 +1037,7 @@ impl ReqLog {
         self.target = None;
         self.grpc = false;
         self.grpc_status = None;
+        self.web = None;
     }
 
     fn record(&mut self, shared: &Shared, rt: &Runtime, client_ip: &str) {
@@ -1164,6 +1168,30 @@ async fn respond_error<C: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     log.status = status;
     log.outcome = error;
+    if log.grpc
+        && let Some(web) = log.web
+    {
+        // gRPC-Web reads a refusal from the head, as gRPC does.
+        log.grpc_status = Some(crate::grpc::status_for_http(status));
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n");
+        for (k, v) in crate::grpc::trailers_only(status, message, Some(web)) {
+            let _ = write!(out, "{k}: {v}\r\n");
+        }
+        let _ = write!(out, "x-request-id: {}\r\n", log.request_id);
+        for (k, v) in extra
+            .iter()
+            .map(|(k, v)| (*k, v))
+            .chain(log.cors.iter().map(|(k, v)| (k.as_str(), v)))
+        {
+            let _ = write!(out, "{k}: {v}\r\n");
+        }
+        if !keepalive {
+            out.extend_from_slice(b"connection: close\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        return client.write_all(&out).await;
+    }
     let body = error_body(error, message, &log.request_id);
     let mut out = Vec::with_capacity(256 + body.len());
     let _ = write!(
@@ -1467,6 +1495,10 @@ async fn prepare<'r>(
             .find(|h| eq_ic(slice(b, h.name), n))
             .and_then(|h| std::str::from_utf8(slice(b, h.value)).ok())
     };
+    log.web = find_header("content-type").and_then(|v| crate::grpc::web_kind(v.as_bytes()));
+    if log.web.is_some() {
+        log.grpc = true;
+    }
     let route_idx = match rt.router.find(host_str, method_str, path) {
         RouteMatch::Found(i) => i,
         // A CORS preflight asks about another method: it belongs to the
@@ -2054,6 +2086,44 @@ async fn prepare<'r>(
     };
     log.target = (target_addr != NO_TARGET).then_some(target_addr);
 
+    // gRPC-Web goes up as gRPC, on a route that turns it.
+    let web = log
+        .web
+        .filter(|_| route.grpc_web && up_cfg.is_some_and(|u| u.http2))
+        .map(|w| {
+            Box::new(h2up::WebCall {
+                web: w,
+                content_type: find_header("content-type").unwrap_or("").to_string(),
+            })
+        });
+    // A JSON call to a gRPC method: which method, before the body is read.
+    let grpc_json = match rt.grpc_json[route_idx].as_ref() {
+        Some(t) if upgrade_to.is_none() => match t.find(method_str, path) {
+            Ok(call) => Some(Box::new(JsonCall {
+                t: Arc::clone(t),
+                call,
+                query: target_str.split_once('?').map(|(_, q)| q.to_string()),
+                key: rt
+                    .balancers
+                    .get(up_name)
+                    .map(|lb| key_for(lb.hash_on()))
+                    .unwrap_or_default(),
+                body: Vec::new(),
+            })),
+            Err(m) => {
+                let (status, error, message, allow) = crate::grpc_json::refusal(&m);
+                return Plan::Answer(Answer::Refused {
+                    status,
+                    error,
+                    message,
+                    extra: allow.map(|a| ("allow", a)).into_iter().collect(),
+                    reuse: can_reuse,
+                });
+            }
+        },
+        _ => None,
+    };
+
     // Build the upstream request head. An HTTP/1.0 client's request goes
     // out as HTTP/1.0 too, so the upstream never answers it chunked.
     let api_key_header = rt.cfg.server.api_key_header.as_str();
@@ -2143,6 +2213,7 @@ async fn prepare<'r>(
         && (up_cfg.is_some_and(|u| u.sign_body)
             || idem_key.is_some()
             || openapi.is_some()
+            || grpc_json.is_some()
             || (framing == Framing::Chunked && shape.is_some_and(|s| s.max_body().is_some())));
     if let Some(secret) = rt.signers.get(up_name)
         && !whole_body
@@ -2194,6 +2265,8 @@ async fn prepare<'r>(
         openapi,
         openapi_resp,
         cache,
+        web,
+        grpc_json,
     })
 }
 
@@ -2473,6 +2546,9 @@ fn plugin_failed() -> Answer {
 }
 
 /// What `prepare` decided for one request.
+// Made once per request and taken apart at once: boxing `Forward` would
+// only add an allocation.
+#[allow(clippy::large_enum_variant)]
 enum Plan<'r> {
     Answer(Answer),
     Forward(Forward<'r>),
@@ -2595,6 +2671,83 @@ struct Forward<'r> {
     /// A request the response cache looked up and missed: its answer may
     /// be kept.
     cache: Option<Box<crate::cache::Fill>>,
+    /// A gRPC-Web call, turned into gRPC on its way up.
+    web: Option<Box<h2up::WebCall>>,
+    /// A JSON call the gateway makes to a gRPC method itself.
+    grpc_json: Option<Box<JsonCall>>,
+}
+
+/// A JSON request matched to a gRPC method; its body is read whole first.
+struct JsonCall {
+    t: Arc<crate::grpc_json::Transcoder>,
+    call: crate::grpc_json::Call,
+    query: Option<String>,
+    /// What the upstream's `hash_on` picks a target by.
+    key: Vec<u8>,
+    body: Vec<u8>,
+}
+
+/// Makes a JSON call's gRPC call and answers with the result. The
+/// metadata is the upstream head `prepare` wrote, with what the gateway
+/// adds to every request.
+async fn grpc_json_answer(
+    j: &JsonCall,
+    f: &Forward<'_>,
+    head: &[u8],
+    log: &mut ReqLog,
+    rt: &Runtime,
+) -> Answer {
+    let Some(up) = f.up else {
+        return Answer::bad_upstream();
+    };
+    let mut raw = [httparse::EMPTY_HEADER; MAX_HEADERS + 16];
+    let mut req = httparse::Request::new(&mut raw);
+    if !matches!(req.parse(head), Ok(httparse::Status::Complete(_))) {
+        return Answer::bad_upstream();
+    }
+    let mut authority = String::new();
+    let headers: Vec<(String, String)> = req
+        .headers
+        .iter()
+        .filter_map(|h| {
+            let v = std::str::from_utf8(h.value).ok()?;
+            if h.name.eq_ignore_ascii_case("host") {
+                authority = v.to_string();
+            }
+            Some((h.name.to_string(), v.to_string()))
+        })
+        .collect();
+    let to = crate::grpc_json::Target {
+        up,
+        lb: rt.balancers.get(&up.name).map(|b| &**b),
+        key: j.key.clone(),
+        first: f.target,
+    };
+    let (reply, target, error) = crate::grpc_json::run(
+        &j.t,
+        &j.call,
+        &to,
+        &authority,
+        &headers,
+        &j.body,
+        j.query.as_deref(),
+    )
+    .await;
+    if target.is_some() {
+        log.target = target;
+    }
+    log.error = error;
+    log.grpc_status = reply.grpc_status;
+    let reply = reply.with_request_id(&log.request_id);
+    let mut headers = reply.headers;
+    headers.push(("content-type".into(), "application/json".into()));
+    Answer::Plugin {
+        outcome: reply.outcome,
+        status: reply.status,
+        headers,
+        body: reply.body,
+        reuse: f.keepalive,
+    }
 }
 
 /// A request body the route's OpenAPI spec checks once it is read whole.
@@ -3040,6 +3193,13 @@ async fn body_gate<R: AsyncRead + Unpin>(
         Some(r) => r,
         None => max,
     };
+    let max = match &f.grpc_json {
+        Some(j) if signs || idem.is_some() || f.openapi.is_some() || route_max.is_some() => {
+            max.min(j.t.max_body)
+        }
+        Some(j) => j.t.max_body,
+        None => max,
+    };
     let room = match f.framing {
         Framing::None => 0,
         Framing::Length(n) => usize::try_from(n).unwrap_or(usize::MAX).min(max),
@@ -3105,6 +3265,10 @@ async fn body_gate<R: AsyncRead + Unpin>(
         f.framing != Framing::None,
     );
     f.framing = Framing::None;
+    if let Some(j) = &mut f.grpc_json {
+        j.body = body;
+        return Ok((permit, None));
+    }
     let (Some(i), Some(key)) = (idem, f.idem_key.as_deref()) else {
         return Ok((permit, None));
     };
@@ -3620,6 +3784,15 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
     } else {
         c.buf.advance(head.len);
     }
+    if let Some(j) = f.grpc_json.take() {
+        let a = grpc_json_answer(&j, &f, &c.out, log, rt).await;
+        answer_h1(client, log, &a).await?;
+        return Ok(if a.reuse() {
+            Next::KeepAlive
+        } else {
+            Next::Close
+        });
+    }
     let Forward {
         rate,
         target: target_addr,
@@ -3636,6 +3809,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         origin,
         accept_encoding,
         mut cache,
+        web,
         openapi_resp,
         ..
     } = f;
@@ -3669,6 +3843,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
             client,
             &mut c.buf,
             &mut c.ubuf,
+            web.as_deref(),
         )
         .await
     } else {
@@ -4311,7 +4486,7 @@ async fn answer_mux<R: Responder>(out: &mut R, log: &mut ReqLog, a: &Answer) -> 
         log.outcome = error;
         log.grpc_status = Some(crate::grpc::status_for_http(status));
         let mut resp = http::Response::builder().status(200);
-        for (k, v) in crate::grpc::trailers_only(status, message) {
+        for (k, v) in crate::grpc::trailers_only(status, message, log.web) {
             resp = resp.header(k, v);
         }
         resp = resp.header("x-request-id", log.request_id.as_str());
@@ -4732,6 +4907,10 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
             Err(a) => return answer_mux(&mut respond, log, &a).await,
         }
     }
+    if let Some(j) = f.grpc_json.take() {
+        let a = grpc_json_answer(&j, &f, &c.out, log, rt).await;
+        return answer_mux(&mut respond, log, &a).await;
+    }
     if f.framing == Framing::None
         && let Some(i) = log.route
     {
@@ -4767,12 +4946,24 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
             &mut src,
             &mut c.buf,
             &mut c.ubuf,
+            f.web.as_deref(),
         )
         .await
     } else {
         // Both ways at once: the body goes up while the answer comes
         // down, as gRPC's bidirectional streams need.
-        match h2up::open(worker, rt, f.up, f.target, f.sni, &c.out, f.framing).await {
+        match h2up::open(
+            worker,
+            rt,
+            f.up,
+            f.target,
+            f.sni,
+            &c.out,
+            f.framing,
+            f.web.as_deref(),
+        )
+        .await
+        {
             Ok((mut send, mut conn, target, in_flight)) => {
                 let framing = f.framing;
                 let mut buf = std::mem::take(&mut c.buf);

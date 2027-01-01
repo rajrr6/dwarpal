@@ -460,7 +460,32 @@ stream, with the HTTP status mapped as gRPC's own table does, except that
 429 and 413 are `RESOURCE_EXHAUSTED`. On Pingora that head is written to
 the HTTP/2 stream directly, because Pingora's session drops the
 end-of-stream flag on a head. Every gRPC answer's `grpc-status` is in the
-access log.
+access log. gRPC-Web requests get the same refusals, with their own
+content type.
+
+gRPC-Web (`grpc_web`, `src/grpc.rs`) is a change of framing on the way
+through, so it streams. Going up, the content type becomes
+`application/grpc` and a `-text` body is base64-decoded as it comes, one
+4-character group at a time so padded pieces decode too. Coming down, the
+content type becomes the client's flavour, a `-text` answer is encoded
+with up to two bytes held back, and the trailers become the body's last
+message (flag 0x80). On the core engine this sits in `h2up` (the request
+side in `H2Send`, the answer side in `H2Recv`, which then writes a chunked
+body with no trailer section); on Pingora in the body and trailer filters,
+where `response_trailer_filter` returning bytes makes them the last body
+chunk. A trailers-only answer keeps its status in the head.
+
+JSON transcoding (`grpc_json`, `src/grpc_json.rs`) is not done in the
+stream. The HTTP status depends on `grpc-status`, which comes in the
+trailers after the head would already have gone, and a `GET` has no body
+for the engines to carry the message in. So after routing, sign-in and
+limits the gateway reads the JSON body whole, builds the message
+(`prost-reflect` over the descriptor set), and makes the call itself with
+its own HTTP/2 client (one connection per target, shared by all workers,
+another target tried when one can't be reached, health and in-flight
+counts kept as for proxied requests); then it answers with the whole
+reply as JSON. Bindings are sorted most specific first at load: templates
+without `**`, then more literal segments.
 
 ### Auth
 
