@@ -16,6 +16,7 @@ listen = "0.0.0.0:8080"
 # cert_file = "/etc/dwarpal/cert.pem"
 # key_file = "/etc/dwarpal/key.pem"
 # http3 = true
+# key_exchange = ["x25519", "p256"]       # the default; add "p384" only for clients that need it
 #
 # [server.tls.acme]                       # instead of cert_file and key_file
 # domains = ["api.example.com", "*.example.com"]

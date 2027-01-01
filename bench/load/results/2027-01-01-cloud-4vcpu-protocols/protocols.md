@@ -63,3 +63,5 @@ Throughput with large answers, where HTTP/2 and HTTP/3 flow control windows matt
 **FAIL** stalled handshakes (pingora): 2000 left open, 0 failed
 
 6 of 7 passed; failed: stalled handshakes (pingora)
+
+_Note: this run held stalled connections for 20 s, less than Pingora's fixed 60 s handshake limit, hence its one failure. The rerun with a hold past each engine's limit passed: [hostile-pingora-60s.md](hostile-pingora-60s.md)._

@@ -340,7 +340,11 @@ certificate), and `oha` built with HTTP/3: `cargo install oha --locked
 ### Results: 2027-01-01, cloud container, 4 vCPU
 
 Every part passed after the fix below. Single runs of 10 s; raw tables in
-[protocols.md](results/2027-01-01-cloud-4vcpu-protocols/protocols.md).
+[protocols.md](results/2027-01-01-cloud-4vcpu-protocols/protocols.md)
+(its one failure is Pingora's stalled handshakes, held for 20 s against
+Pingora's fixed 60 s limit; the rerun past the limit passed:
+[hostile-pingora-60s.md](results/2027-01-01-cloud-4vcpu-protocols/hostile-pingora-60s.md)),
+and the soak in [soak.md](results/2027-01-01-cloud-4vcpu-protocols/soak.md).
 
 | Requests a second, small answers | Core | Pingora | NGINX 1.29.8 |
 |---|---:|---:|---:|
@@ -383,7 +387,8 @@ streams the core engine is 40% ahead.
   closed after 10 s on the core engine and after 60 s on Pingora, whose
   handshake limit is fixed in Pingora itself (NGINX's
   `client_header_timeout` is 60 s by default too). Requests beside them
-  kept p99 under 1.5 ms.
+  kept p99 under 1.5 ms. On Pingora this is a documented exposure, not
+  fixed: a slow-handshake flood holds each socket for a minute.
 - **Soak**, 5 minutes per engine, 15,000 requests/s across HTTPS, HTTP/2
   and HTTP/3 plus 50 new TLS connections a second: 4.5 million requests
   on the core engine and 3 million on Pingora, none failed, p99 2.6 ms or

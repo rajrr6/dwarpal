@@ -136,6 +136,21 @@ pub fn server_crypto_provider(groups: &[KeyExchange]) -> rustls::crypto::CryptoP
     provider
 }
 
+/// The process-wide default provider, for the TLS listeners Pingora builds
+/// (the main one on the Pingora engine; admin, portal and metrics over TLS
+/// on both engines): the `[server.tls] key_exchange` groups, or X25519 and
+/// P-256 without `[server.tls]`.
+///
+/// Pingora's upstream connector takes the same default, so on the Pingora
+/// engine TLS to upstreams offers only these groups too; the core engine's
+/// upstream TLS uses [`crypto_provider`] with all three.
+pub fn process_crypto_provider(tls: Option<&ServerTls>) -> rustls::crypto::CryptoProvider {
+    match tls {
+        Some(t) => server_crypto_provider(&t.key_exchange),
+        None => server_crypto_provider(&[KeyExchange::X25519, KeyExchange::P256]),
+    }
+}
+
 /// Makes `provider` the process default, which Pingora's TLS listener and
 /// connector use. Call before any TLS setup; only the first call counts.
 pub fn install_crypto_provider(provider: rustls::crypto::CryptoProvider) {
@@ -761,6 +776,27 @@ mod tests {
         ] {
             assert_eq!(
                 negotiated(server(&default), client),
+                rustls::NamedGroup::X25519
+            );
+        }
+        // The listeners Pingora builds take the process default, with or
+        // without [server.tls].
+        let tls = crate::config::Config::from_toml(
+            "[server]\nlisten = \"127.0.0.1:1\"\n[server.tls]\nlisten = \"127.0.0.1:2\"\ncert_file = \"c\"\nkey_file = \"k\"\n",
+        )
+        .unwrap()
+        .server
+        .tls;
+        for t in [tls.as_ref(), None] {
+            let provider = Arc::new(process_crypto_provider(t));
+            let key = certified_key(CERT, KEY).unwrap();
+            let pingora_like = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(CertResolver::new(key));
+            assert_eq!(
+                negotiated(Arc::new(pingora_like), &[X25519, SECP256R1, SECP384R1]),
                 rustls::NamedGroup::X25519
             );
         }
