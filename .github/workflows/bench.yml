@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       gateways:
-        description: "Targets to compare (any of: dwarpal nginx kong dwarpal-pingora)"
+        description: "Targets to compare (any of: dwarpal nginx kong envoy traefik apisix dwarpal-pingora)"
         default: "dwarpal nginx"
       runs:
         description: "How many times to repeat the whole benchmark"

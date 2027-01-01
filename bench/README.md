@@ -1,7 +1,8 @@
-# Benchmarks: Dwarpal, NGINX and Kong
+# Benchmarks: Dwarpal against NGINX, Kong, Envoy, Traefik and APISIX
 
-A repeatable test of Dwarpal against NGINX open source and Kong open source,
-each in front of the same upstream on the same machine.
+A repeatable test of Dwarpal against NGINX, Kong, Envoy, Traefik and Apache
+APISIX (all open source, stock images), each in front of the same upstream
+on the same machine.
 
 ## What is measured
 
@@ -23,7 +24,10 @@ generator on CPU 3. Only one gateway runs at a time.
 |---|---|---|
 | Dwarpal | built from this repository, core engine | [configs/dwarpal.toml](configs/dwarpal.toml) ([Pingora engine](configs/dwarpal-pingora.toml)) |
 | NGINX | `nginx:1.29.8` (stock, the Debian build; see [below](#nginx-image) for Alpine) | [configs/nginx.conf](configs/nginx.conf) |
-| Kong | `kong/kong:3.9.1` (stock, Apache-2.0, DB-less) | [configs/kong.yml](configs/kong.yml) and the environment in [docker-compose.yml](docker-compose.yml) |
+| Kong | `kong/kong:3.9.5` (stock, Apache-2.0, DB-less; 3.9 is Kong's last open-source line) | [configs/kong.yml](configs/kong.yml) and the environment in [docker-compose.yml](docker-compose.yml) |
+| Envoy | `envoyproxy/envoy:v1.40.2` (stock, `--concurrency 2`) | [configs/envoy.yaml](configs/envoy.yaml) |
+| Traefik | `traefik:v3.8.3` (stock, `GOMAXPROCS=2`, file provider) | [configs/traefik.yml](configs/traefik.yml), [configs/traefik-dynamic.yml](configs/traefik-dynamic.yml) |
+| APISIX | `apache/apisix:3.21.0-debian` (stock, standalone YAML, no etcd) | [configs/apisix-config.yaml](configs/apisix-config.yaml), [configs/apisix.yaml](configs/apisix.yaml) |
 | Upstream | `nginx:1.29.8-alpine` (stock) | [configs/upstream.conf](configs/upstream.conf) |
 
 ## Run it
@@ -32,7 +36,8 @@ Needs Docker with Compose, `oha` (`cargo install oha`), Python 3 and
 `taskset`, on a machine with at least 4 CPUs.
 
 ```sh
-bench/run.sh                          # all three
+bench/run.sh                          # all six
+bench/run.sh dwarpal envoy traefik apisix   # some of them
 bench/run.sh dwarpal nginx            # some of them
 bench/run.sh dwarpal-pingora          # Dwarpal on the Pingora engine
 bench/run.sh dwarpal-nows             # Pingora engine, work stealing off
@@ -99,7 +104,79 @@ If Docker can't reach Debian's package mirror, build the Dwarpal binary on an
 Ubuntu 24.04 host and pack it with
 `docker build -f bench/Dockerfile.prebuilt -t dwarpal:bench .` first.
 
-## Latest results: HTTP/3, 2026-12-21, cloud container, 4 vCPU
+## Latest results: six gateways, 2027-01-01, cloud container, 4 vCPU
+
+Five runs of `RUNS=5 DURATION=15s bench/repeat.sh dwarpal nginx kong envoy
+traefik apisix` over plain HTTP, the gateway order reversed every other
+run, Dwarpal at commit `0e10e1e` (main, with gRPC, reliability targets,
+the response cache, OpenAPI checks, the hash-chained audit log and secrets
+from Vault and KMS). Each gateway had the same 2 CPUs, one route, no
+plugins and no access log. Median requests per second (lowest to highest):
+
+| Connections | Baseline | Dwarpal | NGINX | Kong | Envoy | Traefik | APISIX |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 101,118 | 99,991 | 93,629 | 42,612 | 33,931 | 24,782 | 61,179 |
+| 64 | 130,202 | 121,323 | 118,846 | 46,387 | 41,672 | 26,622 | 68,399 |
+| 256 | 148,871 | 122,901 | 123,943 | 41,991 | 35,572 | 24,575 | 60,869 |
+
+| Connections | Dwarpal vs NGINX | vs Kong | vs Envoy | vs Traefik | vs APISIX |
+|---:|---:|---:|---:|---:|---:|
+| 16 | +6.8% (ahead 2 of 5) | +135% (5 of 5) | +195% (5 of 5) | +304% (5 of 5) | +63% (5 of 5) |
+| 64 | +2.1% (4 of 5) | +162% (5 of 5) | +191% (5 of 5) | +356% (5 of 5) | +77% (5 of 5) |
+| 256 | -0.8% (3 of 5) | +193% (5 of 5) | +246% (5 of 5) | +400% (5 of 5) | +102% (5 of 5) |
+
+p99 latency at 256 connections (medians, ms): Dwarpal 13.2, NGINX 13.2,
+Kong 14.0, Envoy 10.1, Traefik 24.8, APISIX 8.0. Memory (medians, MiB,
+idle / peak at 256 connections): Dwarpal 26 / 44, NGINX 17 / 22, Kong 174 /
+304, Envoy 15 / 30, Traefik 17 / 109, APISIX 69 / 96. No gateway returned
+a non-200 response or an error.
+
+What this does and does not show:
+
+- **Dwarpal and NGINX are tied, at the machine's ceiling.** Both reach the
+  baseline (the load generator straight to the upstream) at 16 and 64
+  connections, so `oha` on its one CPU is the limit, not the gateway. This
+  setup cannot rank the two; the earlier runs below found them within noise
+  too.
+- **Dwarpal is well ahead of Kong, Envoy, Traefik and APISIX** on this
+  minimal route: ahead in all 15 pairings (5 runs, 3 levels) with each.
+  To rule out a setup mistake for the two furthest behind, Envoy and
+  Traefik were rechecked under load: each used both its CPUs fully
+  (`docker stats`) while the upstream sat at about 30%, and each held 64
+  kept-alive connections to the upstream at 64 client connections. They
+  were CPU-bound, not misconfigured.
+- Envoy and APISIX have lower p99 latency at 256 connections than Dwarpal
+  and NGINX, because they serve fewer requests per second: at that rate the
+  load generator's own queueing sets the tail. Compare latency at equal
+  load, not here.
+- It measures a bare proxy. With auth, rate limits or plugins turned on,
+  each gateway pays a different price; Dwarpal's API-key cost is measured
+  with the `dwarpal-keyed` targets.
+- A shared cloud container, five runs. Single runs swung by up to 20% for
+  Dwarpal and NGINX. The gaps to the other four are far larger than that,
+  but dedicated hardware is still the test that counts; see
+  [On another machine](#on-another-machine).
+
+Raw data: [results/2027-01-01-cloud-4vcpu-six-gateways-repeat](results/2027-01-01-cloud-4vcpu-six-gateways-repeat/).
+
+### Has main become slower than v0.17.0?
+
+No. Five runs of `RUNS=5 DURATION=15s bench/repeat.sh dwarpal-base
+dwarpal`, v0.17.0 and main (`0e10e1e`) built the same way on this machine
+(`cargo build --release`, packed with `Dockerfile.prebuilt`):
+
+| Connections | v0.17.0 median | main median | main vs v0.17.0 |
+|---:|---:|---:|---:|
+| 16 | 105,732 | 107,622 | +1.8% |
+| 64 | 134,251 | 134,576 | +0.2% |
+| 256 | 134,666 | 139,789 | +3.8% |
+
+All within run-to-run noise. The new features are off in this config, so
+this checks that they cost nothing when unused; turning one on (the cache,
+OpenAPI checks) adds its own cost on the routes that use it. Raw data:
+[results/2027-01-01-cloud-4vcpu-main-vs-v0.17.0-repeat](results/2027-01-01-cloud-4vcpu-main-vs-v0.17.0-repeat/).
+
+## HTTP/3, 2026-12-21, cloud container, 4 vCPU
 
 Three runs of `SCHEME=h3 bench/repeat.sh dwarpal nginx`, 15 seconds each,
 one request at a time per connection, NGINX on its Debian image with

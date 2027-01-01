@@ -43,8 +43,8 @@ def main(folder):
             "mem": peak(out / f"{name}-c{conc}.mem"),
             "idle": peak(out / f"{name}-idle.mem"),
         })
-    order = {"baseline": 0, "dwarpal-base": 1, "dwarpal": 2, "dwarpal-tracing": 3, "nginx": 4, "kong": 5}
-    rows.sort(key=lambda r: (r["c"], order.get(r["name"], 9)))
+    order = {"baseline": 0, "dwarpal-base": 1, "dwarpal": 2, "dwarpal-tracing": 3, "nginx": 4, "kong": 5, "envoy": 6, "traefik": 7, "apisix": 8}
+    rows.sort(key=lambda r: (r["c"], order.get(r["name"], 99)))
 
     env = (out / "env.txt").read_text() if (out / "env.txt").exists() else ""
     print("| Connections | Target | Requests/s | p50 ms | p99 ms | Non-200 or errors | Peak memory MiB | Idle memory MiB |")

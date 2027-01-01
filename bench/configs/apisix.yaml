@@ -1,0 +1,9 @@
+# APISIX standalone routes: one route, one upstream node, no plugins.
+routes:
+  - id: api
+    uri: /api/*
+    upstream:
+      type: roundrobin
+      nodes:
+        "127.0.0.1:9000": 1
+#END

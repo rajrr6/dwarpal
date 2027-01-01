@@ -1,0 +1,17 @@
+# Apache APISIX (stock image), standalone: routes come from apisix.yaml, no
+# etcd and no Admin API. Two worker processes, no access log. No plugin is
+# bound to the route, like Kong's.
+apisix:
+  node_listen: 8090
+  enable_ipv6: false   # this benchmark uses IPv4 only
+  enable_admin: false
+  enable_control: false
+deployment:
+  role: data_plane
+  role_data_plane:
+    config_provider: yaml
+nginx_config:
+  worker_processes: 2
+  error_log_level: warn
+  http:
+    enable_access_log: false
