@@ -35,6 +35,7 @@ pub mod iplist;
 pub mod jwt;
 pub mod kube;
 pub mod llm;
+pub mod logship;
 pub mod mcp;
 pub mod metrics;
 pub mod openapi;

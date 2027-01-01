@@ -79,6 +79,10 @@ pub struct Runtime {
     attacks_projects: Vec<Option<crate::config::AttacksConfig>>,
     /// `server.trusted_proxies`, parsed. Empty: the peer is the client.
     pub trusted_proxies: Vec<crate::iplist::Block>,
+    /// `[[log_sink]]`s, each with its queue and sender thread. A sink whose
+    /// settings are unchanged keeps its thread across reloads; the others
+    /// end when the last runtime holding them is dropped.
+    pub log_sinks: crate::logship::Sinks,
 }
 
 impl fmt::Debug for Runtime {
@@ -215,9 +219,15 @@ impl Runtime {
             .map(|p| crate::iplist::Block::parse(p))
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
+        let log_sinks = crate::logship::Sinks::build(
+            &cfg.log_sinks,
+            &cfg.routes,
+            previous.map(|p| &p.log_sinks),
+        )?;
         let rt = Runtime {
             ext_auth,
             route_ext_auth,
+            log_sinks,
             ip_rules,
             shapes,
             openapi,

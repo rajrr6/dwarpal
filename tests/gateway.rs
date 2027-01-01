@@ -5569,9 +5569,16 @@ fn external_authorization_pingora() {
 
 fn external_authorization(engine: &str) {
     let (auth, seen) = start_auth_server();
+    let (collector, log_got) = start_log_collector(false);
     let down = free_port();
     let extra = format!(
         r#"
+[[log_sink]]
+name = "ext-log"
+kind = "http"
+url = "http://127.0.0.1:{collector}/ingest"
+routes = ["ext"]
+flush_ms = 100
 [[route]]
 name = "ext"
 path_prefix = "/ext"
@@ -5813,6 +5820,31 @@ timeout_ms = 300
         t.elapsed()
     );
 
+    // Ext routes' access log entries reach the log sinks, with the
+    // consumer the service named and the refusals' outcomes.
+    let logged = wait_for_paths(&log_got, &["/ext/orders", "/ext/account"]);
+    let allowed = logged
+        .iter()
+        .find(|e| e["path"] == "/ext/orders" && e["status"] == 200)
+        .unwrap();
+    assert_eq!(allowed["route"], "ext");
+    assert_eq!(allowed["consumer"], "alice");
+    assert_eq!(allowed["outcome"], "proxied");
+    let wait = Instant::now() + Duration::from_secs(10);
+    let refused = loop {
+        let all = shipped(&log_got);
+        if all.iter().any(|e| e["status"] == 401) {
+            break all;
+        }
+        assert!(Instant::now() < wait, "no 401 in {all:#?}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    let r401 = refused.iter().find(|e| e["status"] == 401).unwrap();
+    assert_eq!(r401["outcome"], "unauthorized");
+    let r302 = refused.iter().find(|e| e["status"] == 302).unwrap();
+    assert_eq!(r302["outcome"], "ext_auth_denied");
+    assert!(refused.iter().all(|e| e["route"] == "ext"));
+
     let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
     for line in [
         "dwarpal_ext_auth_allowed_total{service=\"idp\"} 6",
@@ -5825,4 +5857,334 @@ timeout_ms = 300
     ] {
         assert!(m.contains(line), "missing {line}\n{m}");
     }
+}
+
+/// A stand-in log collector: keeps each request whole (head and body) and
+/// answers 200, or, with `hang`, reads each request and never answers.
+fn start_log_collector(hang: bool) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = Arc::clone(&got);
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for mut s in listener.incoming().flatten() {
+            if hang {
+                // Keep the connection open, unread and unanswered.
+                held.push(s);
+                continue;
+            }
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let text = loop {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    break Some(String::from_utf8_lossy(&buf[..end + 4 + len]).to_string());
+                }
+            };
+            if let Some(t) = text {
+                keep.lock().unwrap().push(t);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+            }
+        }
+    });
+    (port, got)
+}
+
+/// Every entry a log collector got: NDJSON lines or JSON arrays.
+fn shipped(got: &std::sync::Mutex<Vec<String>>) -> Vec<serde_json::Value> {
+    got.lock()
+        .unwrap()
+        .iter()
+        .flat_map(|r| {
+            let body = r.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            if body.starts_with('[') {
+                serde_json::from_str::<Vec<serde_json::Value>>(body).unwrap()
+            } else {
+                body.lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect()
+            }
+        })
+        .collect()
+}
+
+/// Waits until the collector has an entry for each of `paths`.
+fn wait_for_paths(got: &std::sync::Mutex<Vec<String>>, paths: &[&str]) -> Vec<serde_json::Value> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let all = shipped(got);
+        if paths.iter().all(|p| all.iter().any(|e| e["path"] == *p)) {
+            return all;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing one of {paths:?} in {all:#?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The value of one series in a metrics page.
+fn metric(body: &str, series: &str) -> Option<u64> {
+    body.lines()
+        .find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+}
+
+#[test]
+fn log_shipping_core() {
+    log_shipping("core");
+}
+
+#[test]
+fn log_shipping_pingora() {
+    log_shipping("pingora");
+}
+
+/// Each access log entry reaches an HTTP log sink, with its header from a
+/// file, filtered by route, with no query string or key in it, while the
+/// stdout access log is off; a reload moves a sink.
+fn log_shipping(engine: &str) {
+    let (c1, got1) = start_log_collector(false);
+    let (c2, got2) = start_log_collector(false);
+    let (c3, got3) = start_log_collector(false);
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("dwarpal-logsink-{}-{engine}", std::process::id())),
+    );
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let token = dir.0.join("token");
+    std::fs::write(&token, "Bearer log-token-123\n").unwrap();
+    let extra = format!(
+        r#"
+[[log_sink]]
+name = "collector"
+kind = "http"
+url = "http://127.0.0.1:{c1}/ingest"
+header_files = {{ authorization = "{}" }}
+flush_ms = 100
+
+[[log_sink]]
+name = "orders-only"
+kind = "http"
+url = "http://127.0.0.1:{c2}/ingest"
+format = "json_array"
+routes = ["orders"]
+flush_ms = 100
+"#,
+        token.display()
+    );
+    let gw = start_gateway_full(
+        engine,
+        start_echo_backend(),
+        free_port(),
+        "access_log = false",
+        &extra,
+    );
+    let p = gw.port;
+    assert_eq!(
+        request(p, "GET", "/public/hello?secret=zzz", &[])
+            .unwrap()
+            .status,
+        200
+    );
+    let r = request(p, "GET", "/orders/7?y=2", &[("x-api-key", KEY)]).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(request(p, "GET", "/nowhere", &[]).unwrap().status, 404);
+
+    let all = wait_for_paths(&got1, &["/public/hello", "/orders/7", "/nowhere"]);
+    let find = |p: &str| all.iter().find(|e| e["path"] == p).unwrap().clone();
+    let public = find("/public/hello");
+    assert_eq!(public["route"], "public");
+    assert_eq!(public["upstream"], "echo");
+    assert_eq!(public["method"], "GET");
+    assert_eq!(public["status"], 200);
+    assert_eq!(public["outcome"], "proxied");
+    assert!(public["request_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(public["ts"].as_str().is_some_and(|s| s.ends_with('Z')));
+    let orders = find("/orders/7");
+    assert_eq!(orders["consumer"], "alice");
+    assert_eq!(orders["route"], "orders");
+    let missed = find("/nowhere");
+    assert_eq!(missed["status"], 404);
+    assert!(missed["route"].is_null());
+    let raw = got1.lock().unwrap().join("\n");
+    for leaked in ["zzz", "y=2", KEY] {
+        assert!(!raw.contains(leaked), "{leaked} reached the log sink");
+    }
+    let first = got1.lock().unwrap()[0].to_lowercase();
+    assert!(first.starts_with("post /ingest http/1.1\r\n"), "{first}");
+    assert!(first.contains("\r\nauthorization: bearer log-token-123\r\n"));
+    assert!(first.contains("\r\ncontent-type: application/x-ndjson\r\n"));
+
+    // The filtered sink gets only the orders route, as JSON arrays.
+    let orders_only = wait_for_paths(&got2, &["/orders/7"]);
+    assert!(orders_only.iter().all(|e| e["route"] == "orders"));
+    assert!(got2.lock().unwrap()[0].contains("content-type: application/json\r\n"));
+
+    // The counts show in metrics once the collector has answered.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+        let sent = metric(
+            &m,
+            "dwarpal_log_sink_entries_sent_total{sink=\"orders-only\"}",
+        );
+        if sent == Some(1) {
+            assert_eq!(
+                metric(
+                    &m,
+                    "dwarpal_log_sink_entries_dropped_total{sink=\"collector\"}"
+                ),
+                Some(0)
+            );
+            assert_eq!(
+                metric(&m, "dwarpal_log_sink_send_errors_total{sink=\"collector\"}"),
+                Some(0)
+            );
+            assert!(
+                metric(
+                    &m,
+                    "dwarpal_log_sink_entries_sent_total{sink=\"collector\"}"
+                )
+                .is_some_and(|n| n >= 3)
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "{m}");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // A reload points the sink somewhere else: new entries go there only.
+    let text = std::fs::read_to_string(&gw.config).unwrap().replace(
+        &format!("127.0.0.1:{c1}/ingest"),
+        &format!("127.0.0.1:{c3}/ingest"),
+    );
+    std::fs::write(&gw.config, text).unwrap();
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let r = request(gw.admin, "POST", "/api/reload", &[("authorization", &auth)]).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(request(p, "GET", "/public/moved", &[]).unwrap().status, 200);
+    wait_for_paths(&got3, &["/public/moved"]);
+    thread::sleep(Duration::from_millis(300));
+    assert!(!shipped(&got1).iter().any(|e| e["path"] == "/public/moved"));
+}
+
+#[test]
+fn dead_or_slow_log_sinks_do_not_slow_requests_core() {
+    dead_or_slow_log_sinks_do_not_slow_requests("core");
+}
+
+#[test]
+fn dead_or_slow_log_sinks_do_not_slow_requests_pingora() {
+    dead_or_slow_log_sinks_do_not_slow_requests("pingora");
+}
+
+/// Sinks that refuse connections, or take them and never answer or read,
+/// neither fail nor hold up requests: their entries are dropped and
+/// counted instead.
+fn dead_or_slow_log_sinks_do_not_slow_requests(engine: &str) {
+    let (hang, _) = start_log_collector(true);
+    let (hang_tcp, _) = start_log_collector(true);
+    let dead = free_port();
+    let extra = format!(
+        r#"
+[[log_sink]]
+name = "dead"
+kind = "http"
+url = "http://127.0.0.1:{dead}/"
+flush_ms = 10
+queue_max = 5
+
+[[log_sink]]
+name = "slow"
+kind = "http"
+url = "http://127.0.0.1:{hang}/"
+flush_ms = 10
+queue_max = 5
+
+[[log_sink]]
+name = "slow-tcp"
+kind = "tcp"
+address = "127.0.0.1:{hang_tcp}"
+queue_max = 5
+
+[[log_sink]]
+name = "dead-syslog"
+kind = "syslog"
+transport = "tcp"
+address = "127.0.0.1:{dead}"
+queue_max = 5
+
+[[log_sink]]
+name = "dead-udp"
+kind = "udp"
+address = "127.0.0.1:{dead}"
+"#
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let started = Instant::now();
+    let mut slowest = Duration::ZERO;
+    for i in 0..60 {
+        let t = Instant::now();
+        let r = request(gw.port, "GET", &format!("/public/{i}"), &[]).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+        slowest = slowest.max(t.elapsed());
+    }
+    // A request held by a sink would wait out its 5 s timeout.
+    assert!(
+        slowest < Duration::from_secs(2),
+        "slowest request {slowest:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+        let dropped = |s: &str| {
+            metric(
+                &m,
+                &format!("dwarpal_log_sink_entries_dropped_total{{sink=\"{s}\"}}"),
+            )
+            .unwrap_or(0)
+        };
+        let errors = |s: &str| {
+            metric(
+                &m,
+                &format!("dwarpal_log_sink_send_errors_total{{sink=\"{s}\"}}"),
+            )
+            .unwrap_or(0)
+        };
+        let done = dropped("dead") > 0
+            && errors("dead") > 0
+            && dropped("slow") > 0
+            && dropped("dead-syslog") > 0
+            && errors("dead-syslog") > 0
+            && dropped("slow-tcp")
+                + metric(&m, "dwarpal_log_sink_entries_sent_total{sink=\"slow-tcp\"}").unwrap_or(0)
+                >= 60;
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{m}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Still serving.
+    assert_eq!(
+        request(gw.port, "GET", "/public/after", &[])
+            .unwrap()
+            .status,
+        200
+    );
 }

@@ -3,7 +3,7 @@
 Every Dwarpal setting that needs a secret names an environment variable
 (`key_env`, `password_env`, `secret_env`, `token_env`, ...) or a file
 (`sign_secret_file`, `hmac_secret_file`, `client_secret_file`,
-`api_token_file`). With a `[secrets]` section, those values can come from
+`api_token_file`, a log sink's `header_files`). With a `[secrets]` section, those values can come from
 HashiCorp Vault (or OpenBao), AWS Secrets Manager, AWS KMS, Google Secret
 Manager, Google Cloud KMS or Azure Key Vault instead, and are fetched again
 as they rotate.

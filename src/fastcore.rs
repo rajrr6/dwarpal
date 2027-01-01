@@ -197,11 +197,10 @@ fn client_tls(alpn: &[u8]) -> Result<Arc<rustls::ClientConfig>, String> {
     if roots.is_empty() {
         return Err("no trusted certificates found".to_string());
     }
-    // The same crypto provider Pingora's rustls build uses. rustls
-    // marks it deprecated because it lacks post-quantum key exchange;
-    // that needs aws-lc-rs, a larger C dependency.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // ring, as Pingora's rustls build uses, with the fast key exchanges
+    // first (see `certs::crypto_provider`). It lacks post-quantum key
+    // exchange; that needs aws-lc-rs, a larger C dependency.
+    let provider = Arc::new(crate::certs::crypto_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
@@ -339,15 +338,16 @@ fn bind_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
 }
 
 /// The TLS side of the HTTPS listener, with its certificate from `certs`.
-/// With `http2`, clients may pick HTTP/2 as well as HTTP/1.1.
+/// With `http2`, clients may pick HTTP/2 as well as HTTP/1.1. Only the key
+/// exchanges in `key_exchange` are offered; see
+/// `certs::server_crypto_provider`.
 pub fn server_tls_config(
     certs: Arc<crate::certs::CertResolver>,
     http2: bool,
     client_auth: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    key_exchange: &[crate::config::KeyExchange],
 ) -> io::Result<Arc<rustls::ServerConfig>> {
-    // The same crypto provider as for upstream TLS; see `tls_config`.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::certs::server_crypto_provider(key_exchange));
     let alpn_challenges = certs.takes_alpn_challenges();
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -376,9 +376,9 @@ pub fn server_tls_config(
 pub fn quic_server_config(
     certs: Arc<crate::certs::CertResolver>,
     client_auth: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    key_exchange: &[crate::config::KeyExchange],
 ) -> io::Result<quinn::ServerConfig> {
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::certs::server_crypto_provider(key_exchange));
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?;
@@ -1087,8 +1087,8 @@ impl ReqLog {
         }
         let ts_ms = access_log::now_ms();
         let duration_ms = self.start.elapsed().as_secs_f64() * 1000.0;
-        if rt.cfg.server.access_log {
-            access_log::write(&AccessLog {
+        access_log::emit(rt.cfg.server.access_log, &rt.log_sinks, self.route, || {
+            AccessLog {
                 ts: access_log::format_unix_millis(ts_ms as i64),
                 request_id: &self.request_id,
                 client_ip: Some(client_ip.to_string()),
@@ -1102,8 +1102,8 @@ impl ReqLog {
                 outcome: self.outcome,
                 error: self.error.clone(),
                 grpc_status: self.grpc_status,
-            });
-        }
+            }
+        });
         if rt.attacks_for(self.route).is_some()
             && !matches!(self.outcome, "health" | "acme_challenge")
             && let Ok(peer) = client_ip.parse::<std::net::IpAddr>()

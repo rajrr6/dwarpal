@@ -222,6 +222,31 @@ meant to be unguessable. A hand-written exporter keeps the OpenTelemetry SDK
 and its gRPC stack out of the build; `tests/otel/jaeger.sh` checks the JSON
 against a real Jaeger in CI. Tracing settings need a restart.
 
+### Log shipping
+
+`[[log_sink]]` (`src/logship.rs`) sends each access log entry to HTTP,
+syslog, TCP or UDP sinks. Both engines end a request through
+`access_log::emit`, which first asks the runtime's sinks which of them take
+this request (a per-route table built once per config, then a per-thread
+wyrand draw for `sample`). Only when stdout or a sink wants it is the
+entry built and serialized, once; the JSON buffer becomes a `Bytes`
+without a copy and is shared between sinks by reference count. Each sink
+has a bounded `std::sync::mpsc` queue (`queue_max`) and its own thread; a
+request only calls `try_send`, so a full queue drops the entry and counts
+it instead of waiting. With no sinks the cost is one empty-list check.
+
+The thread batches (HTTP: up to `batch_max`, waiting at most `flush_ms`;
+TCP: whatever is queued; UDP: one entry per datagram, so a retry never
+sends one twice) and sends with the blocking `http_client` or plain
+sockets, retrying 3 times with doubling backoff on connection errors,
+timeouts, 5xx, 408 and 429. The sinks live in the `Runtime`. On a reload a
+sink whose settings (header values read from `header_files` included) are
+unchanged keeps its thread and queue; another one is marked closed when its
+last runtime is dropped, sends its queue once without retries (dropping the
+rest at the first failure) and ends, so reloads leave no threads behind.
+Counters are kept by sink name in a process-wide table so they only go up
+across reloads, and `/metrics` shows those of the sinks in use.
+
 ### Admin
 
 The admin service is a separate Pingora HTTP service on its own address.

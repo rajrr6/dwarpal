@@ -1,8 +1,9 @@
 // Copyright 2026 The Dwarpal Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! One JSON line per request on stdout. Keys, query strings and bodies are
-//! never logged, so secrets and personal data in URLs stay out of logs.
+//! One JSON line per request on stdout, and to any `[[log_sink]]` (see
+//! [`crate::logship`]). Keys, query strings and bodies are never logged, so
+//! secrets and personal data in URLs stay out of logs.
 
 use serde::Serialize;
 use std::io::Write;
@@ -29,10 +30,30 @@ pub struct AccessLog<'a> {
     pub grpc_status: Option<u32>,
 }
 
-pub fn write(entry: &AccessLog<'_>) {
-    if let Ok(line) = serde_json::to_string(entry) {
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}");
+/// Writes one request's entry: to stdout when `stdout` is set, and to the
+/// log sinks (`[[log_sink]]`) that take a request on `route`. The entry is
+/// built and turned into JSON only when one of them wants it, and only
+/// once for all of them.
+pub fn emit<'a>(
+    stdout: bool,
+    sinks: &crate::logship::Sinks,
+    route: Option<usize>,
+    entry: impl FnOnce() -> AccessLog<'a>,
+) {
+    let ship = sinks.wanted(route);
+    if !stdout && ship == 0 {
+        return;
+    }
+    let Ok(mut line) = serde_json::to_vec(&entry()) else {
+        return;
+    };
+    if stdout {
+        line.push(b'\n');
+        let _ = std::io::stdout().lock().write_all(&line);
+        line.pop();
+    }
+    if ship != 0 {
+        sinks.send(ship, bytes::Bytes::from(line));
     }
 }
 

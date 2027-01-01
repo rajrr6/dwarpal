@@ -201,8 +201,7 @@ pub(crate) fn tls_trusting(pem: &[u8], what: &str) -> Result<Arc<rustls::ClientC
     if roots.is_empty() {
         return Err(format!("{what} holds no certificate"));
     }
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::certs::crypto_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?

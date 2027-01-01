@@ -137,6 +137,11 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   bodies are never logged. Gateway errors, including failed upstreams, are
   JSON with the request id. A target going down or recovering is logged as one
   `upstream_health` JSON line.
+- **Log shipping** (`[[log_sink]]`): the same access log entries also go
+  to an HTTP collector in batches (NDJSON or a JSON array), to syslog
+  (RFC 5424 over UDP or TCP), or to any TCP or UDP listener, per route and
+  sampled, from a bounded queue that never slows a request. See
+  [Log shipping](#log-shipping).
 - **Config validation** that fails fast at startup with a clear message.
 - **Admin dashboard and API** on a separate listener, behind an admin token:
   live traffic and per-route counts, upstream health, and adding or editing
@@ -420,6 +425,89 @@ needs, and is written to the history.
 ```sh
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9901/api/stats
 ```
+
+## Log shipping
+
+Each `[[log_sink]]` gets every access log entry, the same JSON line the
+stdout access log writes, whether `server.access_log` is on or off. It is
+the gateway's answer to Kong's http-log, syslog, tcp-log and udp-log
+plugins, on both engines. Query strings, keys and bodies are never in an
+entry, so they never leave the gateway this way either.
+
+```toml
+# Batches POSTed to a collector (Vector, Fluent Bit, Logstash, Loki's
+# push gateway, a hosted service).
+[[log_sink]]
+name = "collector"
+kind = "http"
+url = "https://logs.example.com/ingest"
+header_files = { authorization = "secret:LOGS_TOKEN" }  # or a file path
+headers = { x-tenant = "shop" }   # not for secrets
+format = "ndjson"                 # default; or "json_array"
+batch_max = 100                   # default: entries per request
+flush_ms = 1000                   # default: longest an entry waits
+
+# RFC 5424 syslog; octet-counted messages over TCP, one datagram over UDP.
+[[log_sink]]
+name = "syslog"
+kind = "syslog"
+address = "syslog.internal:514"
+transport = "udp"                 # default; or "tcp"
+facility = "local0"               # default
+
+# One JSON line per entry, to a TCP or UDP listener.
+[[log_sink]]
+name = "orders-audit"
+kind = "tcp"                      # or "udp"
+address = "10.0.0.7:5170"
+routes = ["orders"]               # default: every route, and no route
+sample = 0.1                      # default 1: share of entries sent
+```
+
+- **Never in the way.** A request only puts its entry in the sink's queue
+  (`queue_max`, default 10,000), without waiting; one background thread
+  per sink sends from it. When the queue is full the entry is dropped and
+  counted. A sink that is down, slow or refuses entries costs a request
+  nothing.
+- **Retries.** A failed send (no connection, a timeout, a 5xx, 408 or 429
+  answer) is tried 3 more times, after 0.2, 0.4 and 0.8 s, then its
+  entries are dropped and counted. Another 4xx answer drops them at once.
+  Each try waits at most 5 s. A retried batch can arrive twice if the sink
+  took it but its answer was lost.
+- **HTTP.** `format = "ndjson"` sends one entry per line
+  (`application/x-ndjson`); `"json_array"` sends one array
+  (`application/json`). A batch goes when it has `batch_max` entries or
+  its first entry has waited `flush_ms`. Each request is a new
+  connection, over TLS for `https://`, checked against the system's
+  trusted certificates.
+- **Secrets stay out of the config.** `header_files` reads each header's
+  value from a file, or from [`[secrets.env]`](docs/SECRETS.md) with
+  `secret:NAME`, and reads it again when the config is reloaded or the
+  secret rotates. `headers` are for values that are not secret.
+- **Syslog.** Each message is `<PRI>1 TIMESTAMP HOST dwarpal PID access -
+  ENTRY`: severity informational, the entry's own time, the host name,
+  APP-NAME `dwarpal`, MSGID `access`, no structured data. Over TCP each
+  message is octet-counted (RFC 6587); over UDP it is one datagram.
+- **TCP and UDP.** One JSON line (ending in a newline) per entry; over TCP
+  on one connection kept open and made again when it breaks.
+- **Metrics.** With `[metrics]`, each sink has
+  `dwarpal_log_sink_entries_sent_total`,
+  `dwarpal_log_sink_entries_dropped_total` and
+  `dwarpal_log_sink_send_errors_total` (every failed try), labelled
+  `sink`. Failures are also logged, one warning a minute per sink at most.
+- **Reload.** A reload keeps the queue and thread of every sink whose
+  settings did not change (a new `routes` or `sample` included). A sink
+  that changed or went away sends what it has queued once more, without
+  retries, and its thread ends.
+- **Checked at start.** An unknown `kind`, a bad `url` or `address`, a
+  setting that belongs to another kind, a `sample` outside 0 to 1, a route
+  that does not exist or a name used twice stops the gateway with a
+  message that names the sink. At most 16 sinks. A route a sink's `routes`
+  names can't be deleted until the sink stops naming it.
+- **Config file only.** Sinks are set in the config file (and shared
+  through a fleet like the rest of it); the admin API and dashboard neither
+  show nor change them, so no dashboard role can send logs, or a header
+  from `[secrets.env]`, somewhere new.
 
 ## Alerts
 
@@ -1218,6 +1306,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `propagation_secs` | seconds to wait after adding the records before the certificate authority looks (default `30`) |
 | | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
+| | `key_exchange` | TLS key exchanges offered to clients, from `"x25519"`, `"p256"` and `"p384"` (default `["x25519", "p256"]`, which every current browser and HTTP library speaks). With `"p384"` listed, the TLS library picks it for any client that lists it too, at about five times the CPU per new connection: add it only for clients that need it. The admin, portal and metrics HTTPS listeners use the same list, and on the Pingora engine so does TLS to upstreams |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
 | | `audit_file` | append the change history to this file (owner-only), read back at start |
@@ -1263,6 +1352,11 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[tracing]` | `endpoint` | OTLP/HTTP traces URL of a collector, for example `http://127.0.0.1:4318/v1/traces` (optional) |
 | | `service_name`, `sample_ratio` | `service.name` on every span (default `dwarpal`), and the share of new traces to record, 0 to 1 (default `1`; a caller's `traceparent` decides for its own trace) |
 | | `headers` | extra headers to the collector, such as an API key |
+| `[[log_sink]]` | `name`, `kind` | a place every access log entry is also sent to: `"http"`, `"syslog"`, `"tcp"` or `"udp"` (see [Log shipping](#log-shipping)) |
+| | `url`, `headers`, `header_files` | `http`: where batches are POSTed, extra headers, and headers whose value comes from a file or `secret:NAME` |
+| | `format`, `batch_max`, `flush_ms` | `http`: `"ndjson"` (default) or `"json_array"`, entries per request (default `100`), and longest an entry waits, in ms (default `1000`) |
+| | `address`, `transport`, `facility` | `syslog`, `tcp`, `udp`: `host:port`; `syslog` only: `"udp"` (default) or `"tcp"`, and the facility (default `local0`) |
+| | `routes`, `sample`, `queue_max` | routes shipped (empty = all), share of entries sent, 0 to 1 (default `1`), and entries queued at most before new ones are dropped (default `10000`) |
 | `[server.tls.client_auth]` | `ca_file`, `required` | ask HTTPS clients for a certificate signed by these CAs; `required = true` refuses the handshake without one (default `false`: only `mtls` routes need one) |
 | `[[upstream]]` | `name`, `targets` | a pool of `host:port` targets |
 | | `weights` | each target's share of the traffic, in the order of `targets`, 1 to 1000 (default: all the same) |
