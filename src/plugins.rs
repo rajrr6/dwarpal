@@ -43,7 +43,10 @@
 //!
 //! A call that outlives its time limit is not stopped: it runs on until its
 //! fuel is spent. So the gateway runs at most [`max_running`] calls at once,
-//! counting those, and a call past that fails as a timed-out one does.
+//! counting those. A call past that waits for one to end, within its time
+//! limit, and fails as a timed-out one does if none ends in time. (It used
+//! to fail at once: with 64 clients and 16 slots, 2% of requests got 500
+//! under load; bench/load/extra.py.)
 
 use crate::config::PluginConfig;
 use serde::Deserialize;
@@ -316,9 +319,28 @@ impl Slot {
     }
 }
 
+/// Wakes a call waiting for a slot when one ends.
+static SLOT_FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+impl Slot {
+    /// A slot, waiting until `deadline` for one to come free.
+    async fn wait(deadline: tokio::time::Instant) -> Option<Slot> {
+        loop {
+            let freed = SLOT_FREED.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if let Some(slot) = Slot::take() {
+                return Some(slot);
+            }
+            tokio::time::timeout_at(deadline, freed).await.ok()?;
+        }
+    }
+}
+
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+        SLOT_FREED.notify_one();
     }
 }
 
@@ -517,19 +539,20 @@ impl Plugins {
         }
         let route = req.route.clone();
         let me = Arc::clone(&self);
-        let outcome = match Slot::take() {
+        let deadline = tokio::time::Instant::now() + within;
+        let outcome = match Slot::wait(deadline).await {
             Some(slot) => {
                 let job = tokio::task::spawn_blocking(move || {
                     let _slot = slot;
                     req.run(&me)
                 });
-                match tokio::time::timeout(within, job).await {
+                match tokio::time::timeout_at(deadline, job).await {
                     Ok(Ok(action)) => Ok(action),
                     Ok(Err(_)) => Err("stopped"),
                     Err(_) => Err("took too long"),
                 }
             }
-            None => Err("could not start, as too many plugin calls are running,"),
+            None => Err("could not start in time, as too many plugin calls were running,"),
         };
         match outcome {
             Ok(action) => action,
@@ -557,19 +580,20 @@ impl Plugins {
         }
         let route = resp.route.clone();
         let me = Arc::clone(&self);
-        let outcome = match Slot::take() {
+        let deadline = tokio::time::Instant::now() + within;
+        let outcome = match Slot::wait(deadline).await {
             Some(slot) => {
                 let job = tokio::task::spawn_blocking(move || {
                     let _slot = slot;
                     resp.run(&me)
                 });
-                match tokio::time::timeout(within, job).await {
+                match tokio::time::timeout_at(deadline, job).await {
                     Ok(Ok(action)) => Ok(action),
                     Ok(Err(_)) => Err("stopped"),
                     Err(_) => Err("took too long"),
                 }
             }
-            None => Err("could not start, as too many plugin calls are running,"),
+            None => Err("could not start in time, as too many plugin calls were running,"),
         };
         match outcome {
             Ok(action) => action,

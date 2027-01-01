@@ -5,6 +5,7 @@
 
     bench/load/extra.py scale       # many keys, many routes, many idle connections
     bench/load/extra.py hostile     # slowloris, large uploads, SSE and WebSockets
+    bench/load/extra.py features    # Redis-shared limits, JWT, plugin, tracing, HTTP/2, gRPC, AI gateway
     bench/load/extra.py scale hostile
 
 Each part prints its results and writes them to OUT (default
@@ -393,6 +394,168 @@ async def streams(g, sse_n=2000, ws_n=2000, events=20, msgs=20):
             "ws_p99": lat[int(len(lat) * 0.99)] if lat else 0, "mem": mem}
 
 
+# --- 6. Features not loaded yet -----------------------------------------------
+
+SIDE_CONF = r"""worker_processes 1;
+events { worker_connections 16384; }
+http {
+    access_log off;
+    keepalive_requests 1000000;
+    client_max_body_size 64m;
+    # h2c: HTTP/2 upstream and gRPC (a unary call answered with an empty
+    # message and grpc-status 0).
+    server {
+        listen 127.0.0.1:9102;
+        http2 on;
+        location /grpc. {
+            default_type application/grpc;
+            add_trailer grpc-status 0;
+            add_trailer grpc-message "";
+            alias /srv/empty.grpc;
+        }
+        location / { return 200 'ok'; }
+    }
+    # A stand-in LLM provider: one chat completion with its token counts.
+    server {
+        listen 127.0.0.1:9103;
+        location / {
+            default_type application/json;
+            return 200 '{"id":"c1","object":"chat.completion","model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}';
+        }
+    }
+    # An OpenTelemetry collector that takes every batch.
+    server {
+        listen 127.0.0.1:4318;
+        location / { return 200 '{}'; }
+    }
+}
+"""
+
+LLM_TOML = """[[route]]
+name = "chat"
+path_prefix = "/v1"
+upstream = "llm"
+
+[llm]
+
+[[llm.price]]
+model = "gpt-*"
+input = 1.0
+output = 2.0
+
+[[llm.route]]
+route = "chat"
+guard = { injection = true }
+"""
+
+
+def jwt_hs256(secret, claims):
+    import base64
+    import hmac
+
+    def b64(b):
+        return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    head = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    body = b64(json.dumps(claims).encode())
+    sig = hmac.new(secret, f"{head}.{body}".encode(), hashlib.sha256).digest()
+    return f"{head}.{body}.{b64(sig)}"
+
+
+def side_upstream(name, port, more=""):
+    return f'[[upstream]]\nname = "{name}"\ntargets = ["127.0.0.1:{port}"]\nhealth_check_interval_secs = 0\n{more}\n'
+
+
+def start_side(work):
+    (work / "empty.grpc").write_bytes(b"\0\0\0\0\0")
+    (work / "side.conf").write_text(SIDE_CONF)
+    subprocess.run(["docker", "rm", "-f", "extra-side", "extra-redis"], capture_output=True)
+    M.sh("docker", "run", "-d", "--name", "extra-side", "--network", "host", "--cpuset-cpus", "2",
+         "-v", f"{work / 'side.conf'}:/etc/nginx/nginx.conf:ro", "-v", f"{work / 'empty.grpc'}:/srv/empty.grpc:ro", M.UPSTREAM_IMAGE)
+    M.sh("docker", "run", "-d", "--name", "extra-redis", "--network", "host", "--cpuset-cpus", "2", "redis:7-alpine",
+         "redis-server", "--port", "6379", "--save", "", "--appendonly", "no")
+    time.sleep(2)
+
+
+def stop_side():
+    subprocess.run(["docker", "rm", "-f", "extra-side", "extra-redis"], capture_output=True)
+
+
+KEY = "loadtest-key-not-a-secret"
+KEY_TOML = f'[[api_key]]\nname = "load"\nkey_sha256 = "{hashlib.sha256(KEY.encode()).hexdigest()}"\n'
+
+
+def features(work):
+    say("## Features under load")
+    say()
+    say("Each one on its own, at the most this machine can send (64 connections, "
+        f"{DURATION}), next to the same gateway with nothing on.")
+    say()
+    start_side(work)
+    secret = b"loadtest-jwt-secret-not-a-secret-0123456789"
+    (work / "jwt.secret").write_bytes(secret)
+    token = jwt_hs256(secret, {"iss": "load", "sub": "load-user", "exp": int(time.time()) + 86400})
+    wasm = work / "security-headers.wasm"
+    try:
+        import wasmtime
+        wasm.write_bytes(wasmtime.wat2wasm((M.HERE.parent.parent / "examples/plugins/security-headers.wat").read_text()))
+    except ImportError:
+        wasm = None
+    chat = work / "chat.json"
+    chat.write_text('{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}')
+    grpc_body = work / "call.grpc"
+    grpc_body.write_bytes(b"\0\0\0\0\0")
+
+    auth = [f"x-api-key: {KEY}"]
+    jwt_toml = f'[[jwt_issuer]]\nname = "load"\nissuer = "load"\nhmac_secret_file = "{work / "jwt.secret"}"\n'
+    cases = [
+        ("Nothing on (HTTP/1.1 upstream)", "", "", "/api/", [], []),
+        ("API key, per-key limit, counts shared through Redis",
+         KEY_TOML + '[rate_limit_store]\nredis = "127.0.0.1:6379"\n',
+         'auth = "api_key"\nrate_limit = { requests_per_second = 1000000, burst = 1000000 }', "/api/", auth, []),
+        ("JWT (HS256)", jwt_toml, 'auth = "jwt"', "/api/", [f"authorization: Bearer {token}"], []),
+        ("Tracing, every request sampled", '[tracing]\nendpoint = "http://127.0.0.1:4318/v1/traces"\nsample_ratio = 1.0\n',
+         "", "/api/", [], []),
+        ("HTTP/2 upstream (h2c)", side_upstream("h2", 9102, "http2 = true")
+         + '[[route]]\nname = "h2"\npath_prefix = "/h2"\nupstream = "h2"\n', "", "/h2/", [], []),
+        ("gRPC, unary calls, HTTP/2 both ways", side_upstream("grpc", 9102, "http2 = true")
+         + '[[route]]\nname = "grpc"\npath_prefix = "/grpc."\nupstream = "grpc"\n',
+         "", "/grpc.Echo/Say", ["content-type: application/grpc", "te: trailers"],
+         ["--http2", "-m", "POST", "-D", str(grpc_body)]),
+        ("AI gateway: token counts, spend, prompt check", side_upstream("llm", 9103) + LLM_TOML,
+         "", "/v1/chat/completions", ["content-type: application/json"], ["-m", "POST", "-D", str(chat)]),
+    ]
+    if wasm:
+        cases.insert(3, ("WebAssembly plugin (security-headers)",
+                         f'[[plugin]]\nname = "sec"\nfile = "{wasm}"\n', "", "/api/", [], []))
+    rows = {}
+    say("| Feature | Requests/s | vs nothing on | Memory |")
+    say("|---|---:|---:|---:|")
+    base = None
+    try:
+        for name, extra, route_extra, path, headers, more in cases:
+            toml = server(extra=extra, route_extra=route_extra)
+            if "--http2" in more:
+                toml = toml.replace('health_path = "/__health"', 'health_path = "/__health"\nh2c = true')
+            g = Gateway(work, toml)
+            try:
+                wait_up("/__health")
+                probe = oha(path, headers, duration="1s", extra=more)
+                if probe["bad"] > probe["rps"] / 10:
+                    raise RuntimeError(f"{probe['codes']} {probe['errors']}; {(work / 'gw.err').read_text()[-600:]}")
+                r = oha(path, headers, extra=more)
+                base = base or r["rps"]
+                say(f"| {name} | {fmt(r)} | {r['rps'] / base:.0%} | {g.rss_mib():.0f} MiB |")
+                rows[name] = {**r, "mem": g.rss_mib()}
+            except RuntimeError as e:
+                say(f"| {name} | did not run: {str(e)[:300]} | | |")
+            finally:
+                g.stop()
+    finally:
+        stop_side()
+    data["features"] = rows
+    say()
+
+
 def main():
     parts = sys.argv[1:] or ["scale", "hostile"]
     raise_nofile()
@@ -408,7 +571,7 @@ def main():
     time.sleep(1)
     try:
         for p in parts:
-            {"scale": scale, "hostile": hostile}[p](work)
+            {"scale": scale, "hostile": hostile, "features": features}[p](work)
     finally:
         subprocess.run(["docker", "rm", "-f", "modules-up"], capture_output=True)
         (out / "extra.md").write_text("\n".join(report) + "\n")

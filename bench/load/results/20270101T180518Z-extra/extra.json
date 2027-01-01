@@ -1,0 +1,85 @@
+{
+ "features": {
+  "Nothing on (HTTP/1.1 upstream)": {
+   "rps": 95580.5896913798,
+   "p99": 10.344180999999999,
+   "bad": 0,
+   "codes": {
+    "200": 956079
+   },
+   "errors": {},
+   "mem": 35.703125
+  },
+  "API key, per-key limit, counts shared through Redis": {
+   "rps": 92682.27977834588,
+   "p99": 8.268768,
+   "bad": 0,
+   "codes": {
+    "200": 926939
+   },
+   "errors": {},
+   "mem": 35.72265625
+  },
+  "JWT (HS256)": {
+   "rps": 91366.82636297647,
+   "p99": 3.873955,
+   "bad": 0,
+   "codes": {
+    "200": 913886
+   },
+   "errors": {},
+   "mem": 36.18359375
+  },
+  "WebAssembly plugin (security-headers)": {
+   "rps": 31082.346859079946,
+   "p99": 5.670635,
+   "bad": 5954,
+   "codes": {
+    "200": 304872,
+    "500": 5954
+   },
+   "errors": {},
+   "mem": 184.46875
+  },
+  "Tracing, every request sampled": {
+   "rps": 69339.62561823764,
+   "p99": 3.4283629999999996,
+   "bad": 0,
+   "codes": {
+    "200": 693545
+   },
+   "errors": {},
+   "mem": 42.58203125
+  },
+  "HTTP/2 upstream (h2c)": {
+   "rps": 76000.78956933999,
+   "p99": 2.641608,
+   "bad": 0,
+   "codes": {
+    "200": 760174
+   },
+   "errors": {},
+   "mem": 39.578125
+  },
+  "gRPC, unary calls, HTTP/2 both ways": {
+   "rps": 39451.46944667325,
+   "p99": 16.419853000000003,
+   "bad": 0,
+   "codes": {
+    "200": 394783
+   },
+   "errors": {},
+   "mem": 58.76171875
+  },
+  "AI gateway: token counts, spend, prompt check": {
+   "rps": 80362.34619063478,
+   "p99": 2.6275209999999998,
+   "bad": 0,
+   "codes": {
+    "200": 803746
+   },
+   "errors": {},
+   "mem": 41.23828125
+  }
+ }
+}
