@@ -259,6 +259,8 @@ pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64
         );
     }
 
+    render_ext_auth(&mut out, &rt.ext_auth);
+
     header(
         &mut out,
         "dwarpal_upstream_target_healthy",
@@ -292,6 +294,79 @@ pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64
         }
     }
     out
+}
+
+/// Adds each `[[ext_auth]]` service's answers and call latency. Nothing
+/// without services.
+fn render_ext_auth(out: &mut String, services: &[Arc<crate::extauth::Service>]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if services.is_empty() {
+        return;
+    }
+    for (name, help, pick) in [
+        (
+            "dwarpal_ext_auth_allowed_total",
+            "Requests an external authorization service let through (cached answers included).",
+            (|c: &crate::extauth::Counters| c.allowed.load(Relaxed)) as fn(&_) -> u64,
+        ),
+        (
+            "dwarpal_ext_auth_denied_total",
+            "Requests an external authorization service refused (cached answers included).",
+            |c| c.denied.load(Relaxed),
+        ),
+        (
+            "dwarpal_ext_auth_errors_total",
+            "Calls to an external authorization service that failed, timed out or got an unreadable answer.",
+            |c| c.errors.load(Relaxed),
+        ),
+        (
+            "dwarpal_ext_auth_cache_hits_total",
+            "Requests answered from an external authorization service's cache.",
+            |c| c.cache_hits.load(Relaxed),
+        ),
+    ] {
+        header(out, name, "counter", help);
+        for s in services {
+            let _ = writeln!(
+                out,
+                "{name}{{service=\"{}\"}} {}",
+                label(s.name()),
+                pick(&s.counters)
+            );
+        }
+    }
+    header(
+        out,
+        "dwarpal_ext_auth_duration_seconds",
+        "histogram",
+        "Time an external authorization service took to answer, by service.",
+    );
+    for s in services {
+        let name = label(s.name());
+        let c = &s.counters;
+        let mut cumulative = 0;
+        for (i, bound) in LATENCY_BOUNDS.iter().enumerate() {
+            cumulative += c.latency[i].load(Relaxed);
+            let _ = writeln!(
+                out,
+                "dwarpal_ext_auth_duration_seconds_bucket{{service=\"{name}\",le=\"{bound}\"}} {cumulative}"
+            );
+        }
+        let calls = c.calls.load(Relaxed);
+        let _ = writeln!(
+            out,
+            "dwarpal_ext_auth_duration_seconds_bucket{{service=\"{name}\",le=\"+Inf\"}} {calls}"
+        );
+        let _ = writeln!(
+            out,
+            "dwarpal_ext_auth_duration_seconds_sum{{service=\"{name}\"}} {}",
+            c.latency_micros.load(Relaxed) as f64 / 1e6
+        );
+        let _ = writeln!(
+            out,
+            "dwarpal_ext_auth_duration_seconds_count{{service=\"{name}\"}} {calls}"
+        );
+    }
 }
 
 /// Serves `GET /metrics`; everything else is 404.
@@ -439,6 +514,41 @@ upstream = "users"
             assert!(value.parse::<f64>().is_ok(), "{l}");
             assert!(series.starts_with("dwarpal_"), "{l}");
         }
+    }
+
+    #[test]
+    fn renders_ext_auth_counts_and_latency() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cfg = Config::from_toml(
+            "[server]\nlisten = \"127.0.0.1:1\"\n\n[[ext_auth]]\nname = \"idp\"\nurl = \"http://127.0.0.1:9/\"\n",
+        )
+        .unwrap();
+        let rt = Runtime::build(cfg).unwrap();
+        let c = &rt.ext_auth[0].counters;
+        c.allowed.fetch_add(3, Relaxed);
+        c.denied.fetch_add(2, Relaxed);
+        c.errors.fetch_add(1, Relaxed);
+        c.latency[1].fetch_add(4, Relaxed);
+        c.calls.fetch_add(4, Relaxed);
+        c.latency_micros.fetch_add(2_000, Relaxed);
+        let text = render(&rt, &Stats::new().snapshot(), "core", None);
+        for line in [
+            "dwarpal_ext_auth_allowed_total{service=\"idp\"} 3",
+            "dwarpal_ext_auth_denied_total{service=\"idp\"} 2",
+            "dwarpal_ext_auth_errors_total{service=\"idp\"} 1",
+            "dwarpal_ext_auth_cache_hits_total{service=\"idp\"} 0",
+            "dwarpal_ext_auth_duration_seconds_bucket{service=\"idp\",le=\"0.0005\"} 0",
+            "dwarpal_ext_auth_duration_seconds_bucket{service=\"idp\",le=\"0.001\"} 4",
+            "dwarpal_ext_auth_duration_seconds_bucket{service=\"idp\",le=\"+Inf\"} 4",
+            "dwarpal_ext_auth_duration_seconds_sum{service=\"idp\"} 0.002",
+            "dwarpal_ext_auth_duration_seconds_count{service=\"idp\"} 4",
+        ] {
+            assert!(text.contains(line), "missing {line}\n{text}");
+        }
+        // Counts carry over a reload.
+        let (again, _) = Runtime::build_reusing(rt.cfg.clone(), Some(&rt)).unwrap();
+        assert_eq!(again.ext_auth[0].counters.allowed.load(Relaxed), 3);
+        assert!(!render(&runtime(), &Stats::new().snapshot(), "core", None).contains("ext_auth"));
     }
 
     #[test]

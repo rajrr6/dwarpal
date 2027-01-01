@@ -24,6 +24,7 @@ pub mod cluster;
 pub mod config;
 pub mod discovery;
 pub mod dns;
+pub mod extauth;
 pub mod fastcore;
 pub mod gateway_api;
 pub mod grpc;

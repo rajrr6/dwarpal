@@ -279,7 +279,7 @@ impl PortalApp {
                 AuthMode::None => docs(r).is_some(),
                 // Portal users sign in with an API key, which these routes
                 // do not take, so they are not listed.
-                AuthMode::Jwt | AuthMode::Mtls => false,
+                AuthMode::Jwt | AuthMode::Mtls | AuthMode::Ext => false,
             })
             .map(|r| {
                 let limit = if r.auth == AuthMode::ApiKey {

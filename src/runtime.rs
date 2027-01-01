@@ -40,6 +40,11 @@ pub struct Runtime {
     pub jwt: crate::jwt::Verifier,
     /// Clients known by certificate, for `auth = "mtls"` routes.
     pub client_certs: crate::auth::CertStore,
+    /// Every `[[ext_auth]]` service, in config order.
+    pub ext_auth: Vec<Arc<crate::extauth::Service>>,
+    /// Each route's ext_auth service, by route index; `None` for a route
+    /// without `auth = "ext"`.
+    pub route_ext_auth: Vec<Option<Arc<crate::extauth::Service>>>,
     /// Signing secrets, by upstream name.
     pub signers: HashMap<String, Arc<Vec<u8>>>,
     pub balancers: HashMap<String, Arc<Balancer>>,
@@ -182,6 +187,8 @@ impl Runtime {
             routes: openapi,
         } = crate::openapi::build(&cfg.openapi, &cfg.routes).map_err(std::io::Error::other)?;
         let grpc_json = crate::grpc_json::build_all(&cfg.routes).map_err(std::io::Error::other)?;
+        let (ext_auth, route_ext_auth) =
+            crate::extauth::build_all(&cfg, previous.map_or(&[][..], |p| &p.ext_auth))?;
         let route_limits = (0..cfg.routes.len())
             .map(|i| policy.for_route(i).rate_limit)
             .collect();
@@ -209,6 +216,8 @@ impl Runtime {
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
         let rt = Runtime {
+            ext_auth,
+            route_ext_auth,
             ip_rules,
             shapes,
             openapi,
