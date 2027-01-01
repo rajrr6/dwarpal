@@ -114,3 +114,48 @@ What the numbers mean, and don't:
   with more runs.
 - Not covered yet: the Pingora engine, HTTP/2 and gRPC upstreams, TLS to
   clients, and many distinct API keys.
+
+## Each module on its own, against Kong and NGINX
+
+[modules.py](modules.py) starts each gateway with one module on at a
+time, on one route, with the same settings on each as far as it has the
+module (Kong's plugins, NGINX's directives), and loads it with `oha` on 64
+connections. It prints a table and writes it to
+`results/<timestamp>-modules/`.
+
+```sh
+bench/load/modules.py                    # Dwarpal, Kong 3.9.5 and NGINX 1.29.8
+bench/load/modules.py dwarpal nginx
+MODULES="bare api_key gzip" RUNS=3 bench/load/modules.py
+```
+
+2027-01-01, cloud container, 4 vCPU, main at `38db5c8`, median of 2 runs
+of 8 s. n/a: the open-source build has no such module.
+
+| Module | Dwarpal | Kong 3.9.5 | NGINX 1.29.8 |
+|---|---:|---:|---:|
+| No modules | 99,982/s | 40,404/s | 100,365/s |
+| API key | 105,983/s | 29,788/s | 102,610/s |
+| API key + per-key rate limit | 96,563/s | 10,820/s | 94,501/s |
+| Per-IP rate limit | 98,191/s | 13,293/s | 90,959/s |
+| Route-wide rate limit | 101,864/s | 10,923/s | 97,016/s |
+| IP allow list | 99,124/s | 33,481/s | 99,693/s |
+| CORS | 92,090/s | 34,624/s | 100,165/s |
+| Request header changes | 102,920/s | 27,406/s | 100,427/s |
+| Response header changes | 101,509/s | 33,084/s | 99,601/s |
+| Path rewrite | 105,040/s | 37,453/s | 98,535/s |
+| Access log | 96,251/s | 37,523/s | 104,583/s |
+| OpenAPI request checks | 107,039/s | n/a | n/a |
+| Response cache (hits) | 75,784/s | 39,339/s | 79,364/s |
+| 8 KiB JSON, not compressed | 72,672/s | 34,503/s | 75,734/s |
+| 8 KiB JSON, gzip | 22,429/s | 18,188/s | 28,065/s |
+| 8 KiB JSON, brotli | 12,375/s | n/a | n/a |
+
+No gateway failed a request. The load generator alone, straight to the
+upstream, reached 114,724/s, so Dwarpal and NGINX are both near this
+machine's ceiling on the small answers and within noise of each other
+there (single runs swing by about 10%); this setup can't rank them. Kong
+is 2.5 to 9 times behind, most on rate limits. The clear gaps for Dwarpal:
+gzip (20% behind NGINX) and cache hits, which are slower than proxying to
+this fast local upstream on NGINX too. p99 latencies are in
+[modules.md](results/2027-01-01-cloud-4vcpu-modules/modules.md).
