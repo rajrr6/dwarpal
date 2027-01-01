@@ -60,6 +60,8 @@ MODULES = {
     "big": ("8 KiB JSON, not compressed", "/api/big", []),
     "gzip": ("8 KiB JSON, gzip", "/api/big", ["accept-encoding: gzip"]),
     "br": ("8 KiB JSON, brotli", "/api/big", ["accept-encoding: br"]),
+    "cache_gzip": ("8 KiB JSON, cached, gzip", "/api/big", ["accept-encoding: gzip"]),
+    "cache_br": ("8 KiB JSON, cached, brotli", "/api/big", ["accept-encoding: br"]),
 }
 
 OPENAPI = """openapi: 3.0.3
@@ -95,6 +97,8 @@ DWARPAL_ROUTE = {
     "big": "compress = { min_bytes = 512 }",
     "gzip": "compress = { min_bytes = 512 }",
     "br": "compress = { min_bytes = 512 }",
+    "cache_gzip": "compress = { min_bytes = 512 }\ncache = { ttl_secs = 60 }",
+    "cache_br": "compress = { min_bytes = 512 }\ncache = { ttl_secs = 60 }",
 }
 
 
@@ -150,12 +154,13 @@ def kong_plugins(module):
         "req_headers": [{"name": "request-transformer", "config": {"add": {"headers": ["x-env:prod"]}, "remove": {"headers": ["cookie"]}}}],
         "resp_headers": [{"name": "response-transformer", "config": {"add": {"headers": ["x-served-by:gateway"]}, "remove": {"headers": ["server"]}}}],
         "cache": [{"name": "proxy-cache", "config": {"strategy": "memory", "cache_ttl": 60, "content_type": ["text/plain"], "response_code": [200]}}],
+        "cache_gzip": [{"name": "proxy-cache", "config": {"strategy": "memory", "cache_ttl": 60, "content_type": ["application/json"], "response_code": [200]}}],
     }
     return p.get(module, [])
 
 
 def kong(module, work):
-    if module in ("openapi", "br"):
+    if module in ("openapi", "br", "cache_br"):
         return None  # open-source Kong has no OpenAPI checks and no brotli
     route = {"name": "api", "paths": ["/api"], "strip_path": False, "plugins": kong_plugins(module)}
     service = {"name": "backend", "url": "http://127.0.0.1:9100", "routes": [route]}
@@ -172,7 +177,7 @@ def kong(module, work):
         "KONG_PROXY_ACCESS_LOG": "/dev/null" if module == "access_log" else "off",
         "KONG_PROXY_ERROR_LOG": "/dev/stderr", "KONG_LOG_LEVEL": "warn",
     }
-    if module in ("gzip", "big"):
+    if module in ("gzip", "big", "cache_gzip"):
         env.update(KONG_NGINX_PROXY_GZIP="on", KONG_NGINX_PROXY_GZIP_TYPES="application/json",
                    KONG_NGINX_PROXY_GZIP_COMP_LEVEL="6", KONG_NGINX_PROXY_GZIP_MIN_LENGTH="512")
     args = ["docker", "run", "-d", "--name", "modules-gw", "--network", "host", "--cpuset-cpus", "0,1",
@@ -186,7 +191,7 @@ def kong(module, work):
 # --- NGINX (open source) -----------------------------------------------------
 
 def nginx(module, work):
-    if module in ("openapi", "br"):
+    if module in ("openapi", "br", "cache_br"):
         return None  # stock NGINX has no OpenAPI checks and no brotli
     http, loc = [], []
     key_check = ['if ($key_ok = 0) { return 401; }']
@@ -211,10 +216,10 @@ def nginx(module, work):
         loc += ["proxy_set_header x-env prod;", 'proxy_set_header Cookie "";']
     if module == "resp_headers":
         loc += ["add_header x-served-by gateway;", "proxy_hide_header Server;"]
-    if module == "cache":
+    if module in ("cache", "cache_gzip"):
         http.append("proxy_cache_path /tmp/cache keys_zone=c:10m max_size=16m;")
         loc += ["proxy_cache c;", "proxy_cache_valid 200 60s;"]
-    if module in ("gzip", "big"):
+    if module in ("gzip", "big", "cache_gzip"):
         http += ["gzip on;", "gzip_types application/json;", "gzip_comp_level 6;", "gzip_min_length 512;", "gzip_proxied any;"]
     target = "http://backend"
     prefix = "/api"

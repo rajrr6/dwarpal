@@ -159,3 +159,19 @@ is 2.5 to 9 times behind, most on rate limits. The clear gaps for Dwarpal:
 gzip (20% behind NGINX) and cache hits, which are slower than proxying to
 this fast local upstream on NGINX too. p99 latencies are in
 [modules.md](results/2027-01-01-cloud-4vcpu-modules/modules.md).
+
+### Cached and compressed
+
+The cache used to compress a kept answer again on every hit; now it keeps
+a gzip and a brotli copy, made at the first hit that asks for each. NGINX
+and Kong compress every hit. 8 KiB JSON, cached, `accept-encoding: gzip`
+(or `br`), median of 3 runs of 8 s, same machine as above:
+
+| | Dwarpal before | Dwarpal now | NGINX 1.29.8 | Kong 3.9.5 |
+|---|---:|---:|---:|---:|
+| Cached, gzip | 35,722/s | 80,855/s | 36,254/s | 16,758/s |
+| Cached, brotli | 20,013/s | 73,453/s | n/a | n/a |
+
+Dwarpal now serves cached gzip answers 2.2 times as fast as NGINX, and
+near this machine's ceiling. Answers that aren't cached still cost about
+the same on both, since both spend most of it in zlib at level 6.
