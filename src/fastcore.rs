@@ -5746,13 +5746,19 @@ pub mod fuzzing {
         };
         let mut log = ReqLog::new();
         let rt = shared.current();
-        // Without plugins, `prepare` never waits, so one poll finishes it.
+        // Without plugins or `auth = "basic"` routes (whose password check
+        // may wait for a hash slot and a blocking thread), `prepare` never
+        // waits, so one poll finishes it. The fuzz configs have neither.
         let plan = {
             let fut = std::pin::pin!(prepare(&mut c, &head, &mut log, &rt, shared));
             let mut cx = Context::from_waker(std::task::Waker::noop());
             match fut.poll(&mut cx) {
                 Poll::Ready(p) => p,
-                Poll::Pending => panic!("prepare waited on plugins, which fuzzing doesn't load"),
+                Poll::Pending => {
+                    panic!(
+                        "prepare waited on plugins or a Basic password, which fuzzing doesn't load"
+                    )
+                }
             }
         };
         match plan {

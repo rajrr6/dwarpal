@@ -506,7 +506,6 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// The token in an `Authorization: Bearer` header value.
 /// Adds the groups in a claim: a list of strings, or one string of names
 /// separated by spaces (as OAuth's `scope`). Anything else adds none.
 fn claim_groups(v: &Value, into: &mut Vec<String>) {
@@ -522,6 +521,7 @@ fn claim_groups(v: &Value, into: &mut Vec<String>) {
     }
 }
 
+/// The token in an `Authorization: Bearer` header value.
 pub fn bearer(header: &str) -> &str {
     let h = header.trim();
     match h.split_once(' ') {

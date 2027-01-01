@@ -1459,13 +1459,17 @@ groups = ["finance"]              # optional
   `x-consumer-name` header and `x-consumer-auth: basic`.
 - The `Authorization` header is removed before the request reaches the
   upstream or a plugin, unless the route sets `forward_credentials = true`.
-- The password is compared in constant time. An unknown user name takes
-  as long as a wrong password, so names can't be found by timing.
+- The password is compared in constant time. An unknown user name is
+  checked against a dummy hash with the iteration count most users have,
+  so it takes as long as a wrong password. Hash every password with the
+  same count (the `dwarpal hash-password` default does): a user whose hash
+  has another count takes a different time, so that name could be told
+  apart by timing.
 - The hash is slow on purpose, a fraction of a second of one core with
   the default 600,000 iterations. So a password that checked out is
   remembered for 60 seconds (at most 10,000 of them, kept as an HMAC under
-  a key made at startup, never the password), and only that many requests
-  skip the hash. Wrong passwords are never remembered. The hash runs on a
+  a random key, never the password), and only those requests skip the
+  hash. Wrong passwords are never remembered. The hash runs on a
   blocking thread, at most one per two cores at a time across the whole
   gateway; a request that waits 2 seconds for a turn gets `503 busy`.
 - Failed sign-ins count as other auth modes' do: against the route's
@@ -1475,8 +1479,11 @@ groups = ["finance"]              # optional
   public Basic route.
 - `dwarpal_basic_auth_total{result}` counts sign-ins: `cached`,
   `verified`, `wrong`, `missing`, `malformed` and `busy`.
-- Changing the config (from the file or the dashboard) forgets every
-  remembered password, so a changed or removed user takes effect at once.
+- Remembered passwords survive config changes that leave every
+  `[[basic_auth_user]]` as it was (DNS refreshes, key edits, certificate
+  renewals, cluster sync). Any change to the users (a new hash, a removed
+  user, other `routes` or `groups`) forgets them all, so it takes effect
+  at once.
 
 ## Consumer groups
 

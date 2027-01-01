@@ -540,8 +540,11 @@ real password, so it is the one with a slow hash: PBKDF2-HMAC-SHA256 from
 PHC string `$pbkdf2-sha256$i=<n>$<salt>$<hash>`, 10,000 to 10,000,000
 iterations, 600,000 from `dwarpal hash-password`. `ring::pbkdf2::verify`
 compares in constant time, and an unknown user is checked against a dummy
-hash with the most iterations any user has, so a wrong name costs what a
-wrong password does. The header parser (`auth::parse_basic`) takes the
+hash with the iteration count most users have (the higher on a tie), so a
+wrong name costs what a wrong password does. With mixed counts, a user
+whose count differs from the dummy's takes a different time and its name
+can be told apart; one count for all users (the `hash-password` default)
+avoids that. The header parser (`auth::parse_basic`) takes the
 scheme in any case, base64 with or without padding, and splits at the first
 colon, so passwords may hold colons; non-UTF-8, no colon or an empty user is
 malformed. The decoded bytes are zeroed when dropped.
@@ -565,8 +568,14 @@ CPU second, and wrong passwords a cheap way to burn the gateway's CPU. So:
   count for attack detection's brute-force threshold (which can block the
   address) and `dwarpal_auth_failed_total`, as for the other modes.
 
-The store is part of the `Runtime`, so any config change forgets the cache
-and a removed user or changed hash takes effect at once. On `basic` routes
+The store is an `Arc` in the `Runtime`. `Runtime::build_renewing` hands the
+previous runtime's store on when `basic_auth_users` is unchanged, so DNS
+refreshes (every 30 s by default), key edits, certificate and secret
+renewals and cluster sync keep the cache. Any change to the users builds
+a new store with a new key and an empty cache, so a removed user or changed
+hash takes effect at once. The hash's semaphore permit moves into the
+blocking closure, so a request dropped mid-hash keeps its slot until the
+hash ends. On `basic` routes
 both engines drop the `Authorization` header from the upstream request,
 from plugins' view of the request and from gRPC JSON calls' metadata,
 unless `forward_credentials` is set; the user is the consumer

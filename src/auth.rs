@@ -451,7 +451,11 @@ struct BasicUser {
 pub struct BasicStore {
     users: HashMap<String, BasicUser>,
     /// Checked for an unknown user, so a wrong name takes as long as a
-    /// wrong password and does not show which names exist.
+    /// wrong password and does not show which names exist. It has the
+    /// iteration count most users have (the higher on a tie): a user
+    /// whose hash has another count takes a different time, so with mixed
+    /// counts such a name can be told apart. Hash every password with the
+    /// same count (as `dwarpal hash-password` does by default) to avoid it.
     dummy: Option<Arc<PasswordHash>>,
     /// Credentials that checked out, until when, by an HMAC of
     /// `user:password` under a key made for this store: memory never holds
@@ -486,11 +490,14 @@ impl BasicStore {
         // Without a random source the store still works; the cache key and
         // the dummy salt are just less secret.
         let _ = getrandom::fill(&mut secret);
-        let dummy = users
-            .values()
-            .map(|u| u.hash.iterations)
-            .max()
-            .map(|iterations| {
+        let mut counts: HashMap<NonZeroU32, usize> = HashMap::new();
+        for u in users.values() {
+            *counts.entry(u.hash.iterations).or_default() += 1;
+        }
+        let dummy = counts
+            .into_iter()
+            .max_by_key(|&(iterations, n)| (n, iterations))
+            .map(|(iterations, _)| {
                 Arc::new(PasswordHash {
                     iterations,
                     salt: secret[32..48].to_vec(),
@@ -553,12 +560,17 @@ impl BasicStore {
         let Some(hash) = user.map(|u| &u.hash).or(self.dummy.as_ref()).cloned() else {
             return Err(BasicRefusal::Wrong);
         };
-        let Ok(Ok(_slot)) = tokio::time::timeout(BASIC_WAIT, hash_slots().acquire()).await else {
+        let Ok(Ok(slot)) = tokio::time::timeout(BASIC_WAIT, hash_slots().acquire()).await else {
             return Err(BasicRefusal::Busy);
         };
-        let ok = tokio::task::spawn_blocking(move || hash.verify(cred.password()))
-            .await
-            .unwrap_or(false);
+        // The slot goes with the hash: if this request is dropped while
+        // the hash runs, the slot stays taken until the hash ends.
+        let ok = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            hash.verify(cred.password())
+        })
+        .await
+        .unwrap_or(false);
         match user {
             Some(u) if ok => {
                 self.remember(key, Instant::now());
@@ -901,6 +913,27 @@ mod tests {
         assert_eq!(store.cached(), full);
         store.remember([9; 32], later + Duration::from_secs(1));
         assert_eq!(store.cached(), 1);
+    }
+
+    #[test]
+    fn the_dummy_hash_has_the_most_common_iteration_count() {
+        let at = |name: &str, iterations: u32| BasicAuthUserConfig {
+            password_hash: hash_password_with("pw", SALT, iterations),
+            ..user(name, "pw", &[])
+        };
+        let dummy = |users: &[BasicAuthUserConfig]| {
+            BasicStore::new(users)
+                .dummy
+                .as_ref()
+                .map(|d| d.iterations())
+        };
+        assert_eq!(dummy(&[]), None);
+        assert_eq!(
+            dummy(&[at("a", 20_000), at("b", 10_000), at("c", 10_000)]),
+            Some(10_000)
+        );
+        // On a tie, the higher count.
+        assert_eq!(dummy(&[at("a", 10_000), at("b", 20_000)]), Some(20_000));
     }
 
     #[test]
