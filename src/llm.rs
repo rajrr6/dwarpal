@@ -695,7 +695,7 @@ impl Llm {
     pub fn build(llm: Option<&LlmConfig>, mcp: Option<&McpConfig>, previous: Option<&Llm>) -> Llm {
         let state = previous.map(|p| Arc::clone(&p.state)).unwrap_or_default();
         let mut l = match llm {
-            Some(cfg) => Llm::with_env(cfg, state, &|name| std::env::var(name).ok()),
+            Some(cfg) => Llm::with_env(cfg, state, &crate::secrets::var),
             None => Llm {
                 max_body_bytes: 1024 * 1024,
                 max_buffered_bytes: 256 * 1024 * 1024,

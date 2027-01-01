@@ -256,7 +256,8 @@ impl Sso {
         if p.issuer != pending.issuer {
             return Err("the sign-in provider changed during sign-in; start again".into());
         }
-        let secret = std::fs::read_to_string(&cfg.client_secret_file)
+        let secret = crate::secrets::read_file(&cfg.client_secret_file)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
             .map_err(|e| format!("cannot read admin.sso.client_secret_file: {e}"))?;
         let form = format!(
             "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&client_secret={}&code_verifier={}",

@@ -149,7 +149,8 @@ fn relative_name(name: &str, zone: &str) -> String {
 /// Reads an API token from a file, so it stays out of the config.
 fn read_token(cfg: &DnsConfig, provider: &str) -> io::Result<String> {
     let path = cfg.api_token_file.as_deref().unwrap_or("");
-    let token = std::fs::read_to_string(path)
+    let token = crate::secrets::read_file(path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
         .map_err(|e| {
             io::Error::other(format!("cannot read the {provider} token file {path}: {e}"))
         })?
@@ -336,10 +337,11 @@ struct Route53 {
     creds: AwsCredentials,
 }
 
-struct AwsCredentials {
-    key_id: String,
-    secret: String,
-    session_token: Option<String>,
+/// AWS access keys, with a session token for temporary ones.
+pub(crate) struct AwsCredentials {
+    pub(crate) key_id: String,
+    pub(crate) secret: String,
+    pub(crate) session_token: Option<String>,
 }
 
 const R53_XMLNS: &str = "https://route53.amazonaws.com/doc/2013-04-01/";
@@ -348,7 +350,7 @@ const R53_SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Route53 {
     fn new(cfg: &DnsConfig) -> io::Result<Route53> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let var = |k: &str| crate::secrets::var(k).filter(|v| !v.trim().is_empty());
         let (Some(key_id), Some(secret)) = (var("AWS_ACCESS_KEY_ID"), var("AWS_SECRET_ACCESS_KEY"))
         else {
             return Err(io::Error::other(
@@ -393,6 +395,7 @@ impl Route53 {
                 region: "us-east-1",
                 service: "route53",
                 amz_date: &amz_date(std::time::SystemTime::now()),
+                headers: &[],
             },
         );
         let mut headers: Vec<(&str, &str)> = signed.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -553,7 +556,7 @@ fn same_name(a: &str, b: &str) -> bool {
 
 /// The text of every `<tag>...</tag>` in `xml`, unescaped. Enough for
 /// Route 53's answers, which have no attributes on these tags and no CDATA.
-fn xml_tags(xml: &str, tag: &str) -> Vec<String> {
+pub(crate) fn xml_tags(xml: &str, tag: &str) -> Vec<String> {
     let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
     let mut out = Vec::new();
     let mut rest = xml;
@@ -585,7 +588,7 @@ fn xml_unescape(s: &str) -> String {
 
 /// Percent-encoding as Signature Version 4 wants it: everything but
 /// `A-Z a-z 0-9 - _ . ~`.
-fn aws_encode(s: &str) -> String {
+pub(crate) fn aws_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -599,7 +602,7 @@ fn aws_encode(s: &str) -> String {
 
 /// A query string, encoded and sorted, so the URL sent and the one signed
 /// are the same.
-fn canonical_query(params: &[(&str, &str)]) -> String {
+pub(crate) fn canonical_query(params: &[(&str, &str)]) -> String {
     let mut pairs: Vec<(String, String)> = params
         .iter()
         .map(|(k, v)| (aws_encode(k), aws_encode(v)))
@@ -613,7 +616,7 @@ fn canonical_query(params: &[(&str, &str)]) -> String {
 }
 
 /// `YYYYMMDDTHHMMSSZ` for a time.
-fn amz_date(t: std::time::SystemTime) -> String {
+pub(crate) fn amz_date(t: std::time::SystemTime) -> String {
     let ms = t
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -628,29 +631,37 @@ fn amz_date(t: std::time::SystemTime) -> String {
     out
 }
 
-struct SigningInput<'a> {
-    method: &'a str,
-    host: &'a str,
+pub(crate) struct SigningInput<'a> {
+    pub(crate) method: &'a str,
+    pub(crate) host: &'a str,
     /// The path, already safe to send as it is.
-    path: &'a str,
+    pub(crate) path: &'a str,
     /// From `canonical_query`.
-    query: &'a str,
-    body: &'a [u8],
-    region: &'a str,
-    service: &'a str,
-    amz_date: &'a str,
+    pub(crate) query: &'a str,
+    pub(crate) body: &'a [u8],
+    pub(crate) region: &'a str,
+    pub(crate) service: &'a str,
+    pub(crate) amz_date: &'a str,
+    /// More headers to sign, lower-case names, such as `x-amz-target`.
+    /// The caller sends them too; they are not in the answer.
+    pub(crate) headers: &'a [(&'a str, &'a str)],
 }
 
 /// The headers that sign a request with AWS Signature Version 4.
-fn sign_v4(creds: &AwsCredentials, r: &SigningInput) -> Vec<(&'static str, String)> {
+pub(crate) fn sign_v4(creds: &AwsCredentials, r: &SigningInput) -> Vec<(&'static str, String)> {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let date = &r.amz_date[..8];
-    let mut canonical_headers = format!("host:{}\nx-amz-date:{}\n", r.host, r.amz_date);
-    let mut signed_headers = "host;x-amz-date".to_string();
+    let mut all: Vec<(&str, &str)> = vec![("host", r.host), ("x-amz-date", r.amz_date)];
     if let Some(t) = &creds.session_token {
-        canonical_headers.push_str(&format!("x-amz-security-token:{t}\n"));
-        signed_headers.push_str(";x-amz-security-token");
+        all.push(("x-amz-security-token", t));
     }
+    all.extend(r.headers.iter().copied());
+    all.sort();
+    let canonical_headers: String = all
+        .iter()
+        .map(|(k, v)| format!("{k}:{}\n", v.trim()))
+        .collect();
+    let signed_headers = all.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(";");
     let canonical = format!(
         "{}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{}",
         r.method,
@@ -901,6 +912,7 @@ mod tests {
             region: "us-east-1",
             service: "service",
             amz_date: "20150830T123600Z",
+            headers: &[],
         };
         let auth = |h: Vec<(&str, String)>| {
             h.into_iter()
@@ -915,6 +927,17 @@ mod tests {
         let q = canonical_query(&[("Param2", "value2"), ("Param1", "value1")]);
         assert!(auth(sign_v4(&creds, &input(&q))).ends_with(
             "Signature=b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+        ));
+        // post-x-www-form-urlencoded: a header of the caller's is signed
+        // too, in sorted order.
+        let form = SigningInput {
+            method: "POST",
+            body: b"Param1=value1",
+            headers: &[("content-type", "application/x-www-form-urlencoded")],
+            ..input("")
+        };
+        assert!(auth(sign_v4(&creds, &form)).ends_with(
+            "SignedHeaders=content-type;host;x-amz-date, Signature=ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"
         ));
         let with_token = AwsCredentials {
             session_token: Some("tok".into()),

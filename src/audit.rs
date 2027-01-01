@@ -57,9 +57,10 @@ impl ChainKey {
         }
     }
 
-    /// The key named by `admin.audit_key_env`, read from the environment.
+    /// The key named by `admin.audit_key_env`, read from the environment
+    /// or from where `[secrets.env]` says.
     pub fn from_env(var: &str) -> Result<ChainKey, String> {
-        let v = std::env::var(var).map_err(|_| format!("{var} is not set"))?;
+        let v = crate::secrets::var(var).ok_or_else(|| format!("{var} is not set"))?;
         if v.len() < MIN_KEY_LEN {
             return Err(format!("{var} must be {MIN_KEY_LEN} bytes or more"));
         }

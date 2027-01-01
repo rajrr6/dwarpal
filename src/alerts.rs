@@ -616,7 +616,7 @@ impl Board {
                 // Whether the password is there, never its variable's name.
                 // Null when none is configured.
                 "password_set": (!e.password_env.is_empty())
-                    .then(|| std::env::var_os(&e.password_env).is_some()),
+                    .then(|| crate::secrets::is_set(&e.password_env)),
             })),
             "last_check": b.last_check_ms.map(|ms| crate::access_log::format_unix_millis(ms as i64)),
             "rules": rules,
@@ -639,9 +639,9 @@ pub fn password(cfg: &AlertEmailConfig) -> Result<Option<String>, String> {
     if cfg.password_env.is_empty() {
         return Ok(None);
     }
-    std::env::var(&cfg.password_env)
+    crate::secrets::var(&cfg.password_env)
         .map(Some)
-        .map_err(|_| format!("environment variable {} is not set", cfg.password_env))
+        .ok_or_else(|| format!("environment variable {} is not set", cfg.password_env))
 }
 
 /// Names this gateway in an email: host name and proxy address.

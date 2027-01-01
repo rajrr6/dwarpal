@@ -41,8 +41,8 @@ pub const HEADER: &str = "x-dwarpal-signature";
 
 /// Reads a secret file: at least 32 bytes once whitespace is trimmed.
 pub fn load_secret(path: &str) -> io::Result<Vec<u8>> {
-    let raw =
-        std::fs::read(path).map_err(|e| io::Error::other(format!("cannot read {path}: {e}")))?;
+    let raw = crate::secrets::read_file(path)
+        .map_err(|e| io::Error::other(format!("cannot read {path}: {e}")))?;
     let secret = raw.trim_ascii().to_vec();
     if secret.len() < 32 {
         return Err(io::Error::other(format!(

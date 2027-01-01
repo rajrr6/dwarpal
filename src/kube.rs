@@ -187,15 +187,19 @@ fn message(body: &[u8]) -> String {
 
 /// TLS that trusts only the certificate authorities in `pem`.
 fn tls_with_ca(pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, String> {
+    tls_trusting(pem, "kubernetes CA file")
+}
+
+/// TLS that trusts only the certificate authorities in `pem`; `what`
+/// names the file in errors.
+pub(crate) fn tls_trusting(pem: &[u8], what: &str) -> Result<Arc<rustls::ClientConfig>, String> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(pem) {
-        let cert = cert.map_err(|e| format!("kubernetes CA file: {e}"))?;
-        roots
-            .add(cert)
-            .map_err(|e| format!("kubernetes CA file: {e}"))?;
+        let cert = cert.map_err(|e| format!("{what}: {e}"))?;
+        roots.add(cert).map_err(|e| format!("{what}: {e}"))?;
     }
     if roots.is_empty() {
-        return Err("kubernetes CA file holds no certificate".into());
+        return Err(format!("{what} holds no certificate"));
     }
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());

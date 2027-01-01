@@ -38,6 +38,7 @@ PAGES = [
     ("openapi.md", "OpenAPI", ("readme", "OpenAPI")),
     ("llm.md", "LLM token limits", ("readme", "LLM token limits")),
     ("plugins.md", "WebAssembly plugins", ("readme", "WebAssembly plugins")),
+    ("secrets.md", "Secrets from Vault and KMS", ("file", "docs/SECRETS.md")),
     ("signed-requests.md", "Signed requests", ("readme", "Signed requests")),
     ("responses.md", "Gateway responses", ("readme", "Gateway responses")),
     None,
