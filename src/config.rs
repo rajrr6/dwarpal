@@ -86,6 +86,10 @@ pub struct Config {
     /// [`crate::kube`] and [`crate::gateway_api`]. Belongs to this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<KubernetesConfig>,
+    /// OpenAPI specs routes check requests against. See
+    /// [`crate::openapi`].
+    #[serde(default, rename = "openapi", skip_serializing_if = "Vec::is_empty")]
+    pub openapi: Vec<crate::openapi::SpecConfig>,
     /// Where variables named by `*_env` settings come from: Vault, AWS,
     /// Google Cloud or Azure instead of the environment. Belongs to this
     /// machine. See [`crate::secrets`].
@@ -1830,6 +1834,9 @@ pub struct RouteConfig {
     /// client's idempotency key, so a payment is never made twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency: Option<Idempotency>,
+    /// Checks requests against an OpenAPI spec (see `openapi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openapi: Option<crate::openapi::RouteOpenApi>,
     /// Answers repeated `GET` requests from the gateway's memory. See
     /// [`crate::cache`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2841,6 +2848,7 @@ impl Config {
 
     /// Check everything that would otherwise fail at request time.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        crate::openapi::check_config(&self.openapi, &self.routes).map_err(ConfigError)?;
         if let Some(s) = &self.secrets {
             crate::secrets::validate(s).map_err(ConfigError)?;
         }

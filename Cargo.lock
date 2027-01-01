@@ -705,6 +705,7 @@ dependencies = [
  "rustls-native-certs 0.7.3",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "socket2",
  "subtle",

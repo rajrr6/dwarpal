@@ -21,7 +21,7 @@
 
   // The permission each tab's changes need, and the least role that has it.
   const TAB_NEEDS = {
-    projects: "access", routes: "routes", upstreams: "routes", keys: "access", portal: "access",
+    projects: "access", routes: "routes", upstreams: "routes", apis: "routes", keys: "access", portal: "access",
     alerts: "routes", reliability: "routes", security: "security", policies: "security", settings: "gateway", gateways: "gateway",
   };
   const NEED_ROLE = { routes: "Editor", security: "Security", access: "Admin", gateway: "Owner" };

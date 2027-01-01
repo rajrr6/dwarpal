@@ -16,6 +16,7 @@
 <script src="/policies.js" defer></script>
 <script src="/access.js" defer></script>
 <script src="/gateways.js" defer></script>
+<script src="/openapi.js" defer></script>
 </head>
 <body>
 <header>
@@ -29,6 +30,7 @@
     <button data-tab="projects">Projects</button>
     <button data-tab="routes">Routes</button>
     <button data-tab="upstreams">Upstreams</button>
+    <button data-tab="apis">APIs</button>
     <button data-tab="keys">API keys</button>
     <button data-tab="portal">Portal</button>
     <button data-tab="llm">AI</button>
@@ -150,6 +152,12 @@
       <label class="check"><input name="sign_body" type="checkbox"> Sign a digest of the request body</label>
       <div class="actions"><button type="submit">Save upstream</button><button type="reset" class="secondary">Clear</button></div>
     </form>
+  </section>
+
+  <section id="apis" class="tab" hidden>
+    <h2>APIs</h2>
+    <p class="lede">OpenAPI specs: import one to make its routes, and check each request against it before it reaches the upstream.</p>
+    <div id="apis-body"></div>
   </section>
 
   <section id="keys" class="tab" hidden>

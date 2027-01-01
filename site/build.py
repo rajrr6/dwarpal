@@ -35,6 +35,7 @@ PAGES = [
     ("attacks.md", "Attack detection", ("readme", "Attack detection")),
     ("portal.md", "Developer portal", ("readme", "Developer portal")),
     ("grpc.md", "gRPC", ("readme", "gRPC")),
+    ("openapi.md", "OpenAPI", ("readme", "OpenAPI")),
     ("llm.md", "LLM token limits", ("readme", "LLM token limits")),
     ("plugins.md", "WebAssembly plugins", ("readme", "WebAssembly plugins")),
     ("secrets.md", "Secrets from Vault and KMS", ("file", "docs/SECRETS.md")),

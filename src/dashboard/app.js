@@ -280,7 +280,8 @@ async function loadConfig() {
     cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : "") + (r.idempotency ? " · idempotency keys" + (r.idempotency.required ? " (required)" : "") : ""));
     cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : ""));
     cell(tr, limitText(r.rate_limit));
-    const shaped = window.dwarpalShaping ? window.dwarpalShaping.summary(r) : "";
+    const shaped = [window.dwarpalShaping ? window.dwarpalShaping.summary(r) : "",
+      window.dwarpalOpenApi ? window.dwarpalOpenApi.summary(r) : ""].filter(Boolean).join(", ");
     cell(tr, shaped || "–", shaped ? "" : "muted");
     if (r.kubernetes) {
       // Made from the cluster again on every sync: change it there.
@@ -380,6 +381,7 @@ function editRoute(r) {
   el(f, "allow_ips").value = (r.allow_ips || []).join(", ");
   el(f, "deny_ips").value = (r.deny_ips || []).join(", ");
   if (window.dwarpalShaping) window.dwarpalShaping.fill(r);
+  if (window.dwarpalOpenApi) window.dwarpalOpenApi.fill(r);
   const cn = r.canary || {};
   el(f, "canary_upstream").value = cn.upstream || "";
   el(f, "canary_percent").value = cn.upstream ? cn.percent : "";
@@ -420,6 +422,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   const l = limitFrom(f);
   if (l) route.rate_limit = l;
   if (window.dwarpalShaping) window.dwarpalShaping.read(route);
+  if (window.dwarpalOpenApi) window.dwarpalOpenApi.read(route);
   if (el(f, "canary_upstream").value) {
     route.canary = { upstream: el(f, "canary_upstream").value, percent: Number(el(f, "canary_percent").value || 0) };
     if (el(f, "canary_header").value.trim()) route.canary.header = el(f, "canary_header").value.trim();

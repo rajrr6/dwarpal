@@ -34,6 +34,7 @@ pub mod kube;
 pub mod llm;
 pub mod mcp;
 pub mod metrics;
+pub mod openapi;
 pub mod otel;
 pub mod plugins;
 pub mod policy;

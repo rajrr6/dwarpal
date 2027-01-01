@@ -34,6 +34,13 @@ USAGE:
                                        Show this site's and the other site's store
     dwarpal cluster promote --config <file> --site <name>
                                        Make this site the primary (disaster recovery)
+    dwarpal openapi import <spec> --upstream <name> [options]
+                                       Print routes for an OpenAPI spec (JSON or YAML)
+          --name <name>                  The spec's name in the config (default: file name)
+          --layout single|per-path       One route for the API, or one per path (default single)
+          --validate report|enforce|off  Check requests against the spec (default report)
+          --base-path <path>             Path in front of the spec's paths (default: servers[0])
+          --project <name>               Put the routes in a project
     dwarpal secrets check --config <file>
                                        Fetch each [secrets.env] entry and show where
                                        it came from (never its value)
@@ -76,7 +83,11 @@ fn main() -> ExitCode {
                 eprint!("{USAGE}");
                 return ExitCode::from(2);
             };
-            match Config::from_file(&path) {
+            match Config::from_file(&path).and_then(|cfg| {
+                dwarpal::openapi::build(&cfg.openapi, &cfg.routes)
+                    .map_err(dwarpal::config::ConfigError)?;
+                Ok(cfg)
+            }) {
                 Ok(cfg) => {
                     println!(
                         "config ok: {} upstreams, {} routes, {} api keys",
@@ -93,6 +104,7 @@ fn main() -> ExitCode {
             }
         }
         Some("cluster") => cluster_command(&args),
+        Some("openapi") => openapi_command(&args),
         Some("secrets") => secrets_command(&args),
         Some("audit") => audit_command(&args),
         Some("hash-key") => {
@@ -125,6 +137,102 @@ fn main() -> ExitCode {
             eprint!("{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// `dwarpal openapi import`: routes for a spec, printed as config.
+fn openapi_command(args: &[String]) -> ExitCode {
+    use dwarpal::openapi::{ImportOptions, Layout, Mode, Spec, SpecConfig};
+    let flag = |n: &str| {
+        args.iter()
+            .position(|a| a == n)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let (Some("import"), Some(file), Some(upstream)) = (
+        args.get(1).map(String::as_str),
+        args.get(2).filter(|a| !a.starts_with("--")),
+        flag("--upstream"),
+    ) else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let fail = |e: String| {
+        eprintln!("dwarpal: {e}");
+        ExitCode::from(1)
+    };
+    let name = flag("--name").unwrap_or_else(|| {
+        std::path::Path::new(file)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "api".into())
+    });
+    let layout = match flag("--layout").as_deref() {
+        None | Some("single") => Layout::Single,
+        Some("per-path" | "per_path") => Layout::PerPath,
+        Some(o) => return fail(format!("--layout {o}: use single or per-path")),
+    };
+    let validate = match flag("--validate").as_deref() {
+        None | Some("report") => Some(Mode::Report),
+        Some("enforce") => Some(Mode::Enforce),
+        Some("off" | "none") => None,
+        Some(o) => return fail(format!("--validate {o}: use report, enforce or off")),
+    };
+    let base_path = flag("--base-path");
+    let entry = SpecConfig {
+        name: name.clone(),
+        file: file.clone(),
+        inline: String::new(),
+        base_path: base_path.clone(),
+        max_body_bytes: 1024 * 1024,
+        reject_unknown_query: false,
+    };
+    let spec = match Spec::load(&entry) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let routes = match dwarpal::openapi::import(
+        &spec,
+        &ImportOptions {
+            spec: name,
+            upstream,
+            layout,
+            project: flag("--project").unwrap_or_default(),
+            validate,
+            base_path,
+            auth: None,
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    #[derive(serde::Serialize)]
+    struct Out {
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        openapi: Vec<SpecConfig>,
+        route: Vec<dwarpal::config::RouteConfig>,
+    }
+    let out = Out {
+        openapi: if validate.is_some() {
+            vec![entry]
+        } else {
+            Vec::new()
+        },
+        route: routes,
+    };
+    match toml::to_string(&out) {
+        Ok(t) => {
+            eprintln!(
+                "# {} {} ({} operations): {} routes",
+                spec.title,
+                spec.version,
+                spec.operations().len(),
+                out.route.len()
+            );
+            print!("{t}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e.to_string()),
     }
 }
 
