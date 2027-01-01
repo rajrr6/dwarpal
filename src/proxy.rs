@@ -108,6 +108,15 @@ pub struct Ctx {
     /// The HTTP status a gRPC refusal stands for, logged in place of the
     /// 200 it went out with.
     logged_status: Option<u16>,
+    /// A gRPC-Web request, and its `content-type`.
+    web: Option<crate::grpc::Web>,
+    web_content_type: String,
+    /// The route turns this gRPC-Web call into gRPC: a `-text` body is
+    /// decoded on its way up, and the answer's trailers become its last
+    /// message.
+    web_bridge: bool,
+    web_text: Option<crate::grpc::TextDecoder>,
+    web_answer: Option<crate::grpc::WebAnswer>,
 }
 
 impl Ctx {
@@ -263,7 +272,7 @@ impl Gateway {
             // the head and no body. The log keeps the HTTP status.
             ctx.grpc_status = Some(crate::grpc::status_for_http(status));
             let mut h = ResponseHeader::build(200, Some(6 + extra.len()))?;
-            for (k, v) in crate::grpc::trailers_only(status, message) {
+            for (k, v) in crate::grpc::trailers_only(status, message, ctx.web) {
                 h.insert_header(k, v)?;
             }
             h.insert_header("x-request-id", ctx.request_id.as_str())?;
@@ -305,6 +314,157 @@ impl Gateway {
         session.write_response_header(Box::new(h), false).await?;
         session.write_response_body(Some(body), true).await?;
         Ok(true)
+    }
+
+    /// A JSON call to a gRPC method, which the gateway makes itself and
+    /// answers; always `Ok(true)`.
+    async fn grpc_json(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        t: &crate::grpc_json::Transcoder,
+    ) -> Result<bool> {
+        let req = session.req_header();
+        let call = match t.find(req.method.as_str(), req.uri.path()) {
+            Ok(c) => c,
+            Err(m) => {
+                let (status, error, message, allow) = crate::grpc_json::refusal(&m);
+                let extra: Vec<(&'static str, String)> =
+                    allow.map(|a| ("allow", a)).into_iter().collect();
+                return self
+                    .respond_json(session, ctx, status, error, &message, &extra)
+                    .await;
+            }
+        };
+        let query = req.uri.query().map(str::to_string);
+        let mut body = ctx.read_body.take().unwrap_or_default();
+        while let Some(chunk) = session.read_request_body().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > t.max_body {
+                let message = format!("the request body is larger than {} bytes", t.max_body);
+                return self
+                    .respond_json(session, ctx, 413, "body_too_large", &message, &[])
+                    .await;
+            }
+        }
+        let rt = Arc::clone(&ctx.rt);
+        let Some(up) = ctx.upstream_name().and_then(|n| rt.cfg.upstream(n)) else {
+            return self
+                .respond_json(session, ctx, 502, "upstream_error", "no upstream", &[])
+                .await;
+        };
+        let lb = rt.balancers.get(&up.name).map(|b| &**b);
+        let key = lb
+            .map(|b| balance_key(b.hash_on(), session.req_header(), ctx))
+            .unwrap_or_default();
+        let Some(first) = lb.and_then(|b| b.pick_except(&key, &[])) else {
+            return self
+                .respond_json(
+                    session,
+                    ctx,
+                    503,
+                    "no_healthy_upstream",
+                    "no healthy upstream target",
+                    &[],
+                )
+                .await;
+        };
+        let headers = self.grpc_metadata(session, ctx);
+        let authority = request_host(session.req_header()).to_string();
+        let to = crate::grpc_json::Target { up, lb, key, first };
+        let (reply, target, error) =
+            crate::grpc_json::run(t, &call, &to, &authority, &headers, &body, query.as_deref())
+                .await;
+        ctx.target = target;
+        ctx.answered = target.is_some() && error.is_none();
+        ctx.grpc_status = reply.grpc_status;
+        if let Some(e) = error {
+            log::warn!("grpc_json call to {} failed: {e}", up.name);
+        }
+        ctx.outcome = reply.outcome;
+        let reply = reply.with_request_id(&ctx.request_id);
+        let mut h = ResponseHeader::build(reply.status, Some(4 + reply.headers.len()))?;
+        for (k, v) in &reply.headers {
+            h.append_header(k.clone(), v.as_str())?;
+        }
+        h.insert_header("content-type", "application/json")?;
+        h.insert_header("content-length", reply.body.len().to_string())?;
+        h.insert_header("x-request-id", ctx.request_id.as_str())?;
+        if let Some(d) = ctx.rate {
+            h.insert_header("ratelimit-limit", d.limit.to_string())?;
+            h.insert_header("ratelimit-remaining", d.remaining.to_string())?;
+            h.insert_header("ratelimit-reset", d.reset_secs().to_string())?;
+        }
+        for (k, v) in &ctx.cors {
+            h.insert_header(k.clone(), v.as_str())?;
+        }
+        session.write_response_header(Box::new(h), false).await?;
+        session
+            .write_response_body(Some(Bytes::from(reply.body)), true)
+            .await?;
+        Ok(true)
+    }
+
+    /// The metadata a JSON call to a gRPC method carries: the client's
+    /// headers, less what the gateway never passes on, and what the
+    /// gateway adds to every request.
+    fn grpc_metadata(&self, session: &Session, ctx: &Ctx) -> Vec<(String, String)> {
+        let server = &ctx.rt.cfg.server;
+        let ours = [
+            server.api_key_header.as_str(),
+            server.consumer_header.as_str(),
+            crate::fastcore::CONSUMER_AUTH_HEADER,
+            "x-request-id",
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "traceparent",
+            "tracestate",
+            crate::signing::HEADER,
+        ];
+        let req = session.req_header();
+        let mut out: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .filter(|(n, _)| {
+                let n = n.as_str().as_bytes();
+                // `eq_hdr` takes `_` for `-`, so spoofed spellings go too.
+                !ours.iter().any(|h| crate::fastcore::eq_hdr(n, h))
+            })
+            .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .collect();
+        let prev_xff = req
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty());
+        if let Some(ip) = ctx.client_ip {
+            out.push((
+                "x-forwarded-for".into(),
+                match prev_xff {
+                    Some(p) => format!("{p}, {ip}"),
+                    None => ip.to_string(),
+                },
+            ));
+        }
+        let https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
+        out.push((
+            "x-forwarded-proto".into(),
+            if https { "https" } else { "http" }.into(),
+        ));
+        out.push(("x-request-id".into(), ctx.request_id.clone()));
+        if let Some(c) = &ctx.consumer {
+            out.push((server.consumer_header.clone(), c.clone()));
+            if let Some(a) = &ctx.consumer_auth {
+                out.push((crate::fastcore::CONSUMER_AUTH_HEADER.into(), a.clone()));
+            }
+        }
+        if let Some(t) = &ctx.trace {
+            out.push(("traceparent".into(), t.traceparent()));
+            if let Some(s) = &t.tracestate {
+                out.push(("tracestate".into(), s.clone()));
+            }
+        }
+        out
     }
 
     /// Reads an LLM route's body and checks it; `Ok(true)` when refused.
@@ -766,6 +926,11 @@ impl ProxyHttp for Gateway {
             cache_rec: None,
             grpc: false,
             grpc_status: None,
+            web: None,
+            web_content_type: String::new(),
+            web_bridge: false,
+            web_text: None,
+            web_answer: None,
             logged_status: None,
         }
     }
@@ -796,10 +961,17 @@ impl ProxyHttp for Gateway {
         ctx.client_ip = client_ip(session);
         let rt = Arc::clone(&ctx.rt);
         let req = session.req_header();
-        ctx.grpc = req
-            .headers
-            .get(http::header::CONTENT_TYPE)
-            .is_some_and(|v| crate::grpc::is_grpc(v.as_bytes()));
+        let content_type = req.headers.get(http::header::CONTENT_TYPE);
+        ctx.grpc = content_type.is_some_and(|v| crate::grpc::is_grpc(v.as_bytes()));
+        ctx.web = content_type.and_then(|v| crate::grpc::web_kind(v.as_bytes()));
+        if ctx.web.is_some() {
+            // Refusals go out as gRPC-Web reads them.
+            ctx.grpc = true;
+            ctx.web_content_type = content_type
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+        }
         ctx.request_id = req
             .headers
             .get("x-request-id")
@@ -1273,6 +1445,23 @@ impl ProxyHttp for Gateway {
             let key = balance_key(sticky.as_ref(), req, ctx);
             ctx.canary = crate::balance::to_canary(c, header, &key);
         }
+        if ctx.web.is_some()
+            && route.grpc_web
+            && ctx
+                .upstream_name()
+                .and_then(|n| rt.cfg.upstream(n))
+                .is_some_and(|u| u.http2)
+        {
+            ctx.web_bridge = true;
+            if ctx.web == Some(crate::grpc::Web::Text) {
+                ctx.web_text = Some(crate::grpc::TextDecoder::default());
+            }
+        }
+        if let Some(t) = rt.grpc_json[index].as_ref()
+            && !session.is_upgrade_req()
+        {
+            return self.grpc_json(session, ctx, t).await;
+        }
         if let Some(i) = &route.idempotency
             && i.methods
                 .iter()
@@ -1438,6 +1627,21 @@ impl ProxyHttp for Gateway {
         }
         if let Some(new) = &ctx.llm_body {
             *body = end_of_stream.then(|| new.clone());
+        }
+        if let Some(d) = &mut ctx.web_text {
+            let decoded = match body.as_ref() {
+                Some(b) => d.feed(b).map_err(|m| Error::explain(HTTPStatus(400), m))?,
+                None => Vec::new(),
+            };
+            if end_of_stream && !d.finished() {
+                return Err(Error::explain(
+                    HTTPStatus(400),
+                    "the gRPC-Web text body ends partway through a group",
+                ));
+            }
+            if body.is_some() {
+                *body = Some(Bytes::from(decoded));
+            }
         }
         Ok(())
     }
@@ -1666,6 +1870,17 @@ impl ProxyHttp for Gateway {
         {
             upstream_request.insert_header("te", "trailers")?;
         }
+        if ctx.web_bridge {
+            // A gRPC-Web call goes up as gRPC; a `-text` body shrinks once
+            // decoded.
+            upstream_request.insert_header(
+                "content-type",
+                crate::grpc::upstream_content_type(&ctx.web_content_type),
+            )?;
+            if ctx.web_text.is_some() {
+                upstream_request.remove_header("content-length");
+            }
+        }
         Ok(())
     }
 
@@ -1723,6 +1938,16 @@ impl ProxyHttp for Gateway {
         if let Some(v) = upstream_trailers.get("grpc-status") {
             ctx.grpc_status = crate::grpc::parse_status(v.as_bytes());
         }
+        // gRPC-Web: the trailers become the body's last message.
+        if let Some(a) = &mut ctx.web_answer {
+            let last = a.end(Some(
+                upstream_trailers
+                    .iter()
+                    .map(|(n, v)| (n.as_str(), v.as_bytes())),
+            ));
+            ctx.web_answer = None;
+            return Ok(Some(last));
+        }
         Ok(None)
     }
 
@@ -1753,6 +1978,25 @@ impl ProxyHttp for Gateway {
         // unchanged (a body without a length still ends at connection close).
         if upstream_response.version == pingora::http::Version::HTTP_10 {
             upstream_response.set_version(pingora::http::Version::HTTP_11);
+        }
+        if let Some(web) = ctx.web.filter(|_| ctx.web_bridge) {
+            let drop: Vec<http::HeaderName> = upstream_response
+                .headers
+                .keys()
+                .filter(|n| crate::grpc::web_drops(n.as_str()))
+                .cloned()
+                .collect();
+            for n in drop {
+                upstream_response.remove_header(&n);
+            }
+            upstream_response.insert_header(
+                "content-type",
+                crate::grpc::web_content_type(web, &ctx.web_content_type),
+            )?;
+            // A trailers-only answer has its status in the head already.
+            if upstream_response.headers.get("grpc-status").is_none() {
+                ctx.web_answer = Some(crate::grpc::WebAnswer::new(web));
+            }
         }
         let rt = Arc::clone(&ctx.rt);
         let mut action = None;
@@ -1849,9 +2093,20 @@ impl ProxyHttp for Gateway {
         &self,
         _session: &mut Session,
         body: &mut Option<Bytes>,
-        _end_of_stream: bool,
+        end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<Option<std::time::Duration>> {
+        if let Some(a) = &mut ctx.web_answer {
+            let mut out = body.as_ref().map(|b| a.body(b)).unwrap_or_default();
+            if end_of_stream {
+                // Ended without trailers: what the text encoder holds.
+                let mut all = out.to_vec();
+                all.extend_from_slice(&a.end(None::<[(&str, &[u8]); 0]>));
+                out = Bytes::from(all);
+                ctx.web_answer = None;
+            }
+            *body = Some(out);
+        }
         if let (Some(t), Some(b), Some(llm)) =
             (ctx.llm.as_mut(), body.as_ref(), ctx.rt.llm.as_ref())
         {

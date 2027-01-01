@@ -69,7 +69,7 @@ extraVolumeMounts: []
 kubernetes:
   enabled: false
   # Serve the Gateway API as this GatewayClass: routes come from the
-  # HTTPRoutes attached to Gateways of the class. Needs the Gateway API
+  # HTTPRoutes and GRPCRoutes attached to Gateways of the class. Needs the Gateway API
   # CRDs (https://gateway-api.sigs.k8s.io/guides/#installing-gateway-api).
   # Adds `[kubernetes] gateway_class` to `config` unless `config` has a
   # [kubernetes] section of its own. Empty: off.

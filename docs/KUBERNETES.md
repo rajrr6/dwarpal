@@ -7,8 +7,8 @@ to the cluster, each usable without the other:
 - **Service discovery:** an upstream takes its targets from the ready pods
   of a Service (or from Consul, or DNS SRV records) instead of a fixed list.
 - **The Gateway API:** dwarpal is the controller of a GatewayClass. The
-  HTTPRoutes attached to its Gateways become routes, and their status says
-  whether each was taken.
+  HTTPRoutes and GRPCRoutes attached to its Gateways become routes, and
+  their status says whether each was taken.
 
 ## Service discovery
 
@@ -113,6 +113,38 @@ listener protocols other than HTTP and HTTPS. When two routes claim the
 same host, path and methods, the older HTTPRoute wins and the newer one's
 status names the clash.
 
+### GRPCRoutes
+
+GRPCRoutes are read the same way, on the same HTTP and HTTPS listeners,
+with the same hostnames, backends, weights, `ReferenceGrant`s, header
+filters and mirrors:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: { name: greeter, namespace: shop }
+spec:
+  parentRefs: [{ name: edge, namespace: default }]
+  hostnames: [grpc.example.com]
+  rules:
+    - matches: [{ method: { service: helloworld.Greeter, method: SayHello } }]
+      backendRefs: [{ name: greeter, port: 50051 }]
+```
+
+| GRPCRoute | dwarpal |
+|---|---|
+| `method` with `service` and `method` | `path_prefix = "/service/method"`, `path_exact = true` |
+| `method` with `service` only | `path_prefix = "/service/"` |
+| no `method` | every path |
+| `backendRefs` | an upstream with `http2 = true` (h2c) following the Service |
+
+The Services a GRPCRoute names get upstreams of their own, spoken to over
+cleartext HTTP/2, even when an HTTPRoute names the same Service. Clients
+reach them over HTTP/2: TLS on `[server.tls]`, or cleartext with
+`[server] h2c = true`. Not supported, and said so in the status:
+`RegularExpression` method matches, a method without a service, and
+header matches.
+
 ### How the routes live
 
 Routes and upstreams made from the Gateway API are named `k8s.…` and carry
@@ -141,7 +173,7 @@ certificates come from dwarpal's own config or its ACME support.
 
 Unless `write_status = false`, the gateway writes `status` back: the
 GatewayClass's `Accepted`, each Gateway's `Accepted` and `Programmed` with
-each listener's attached route count, and on each HTTPRoute one entry per
+each listener's attached route count, and on each HTTPRoute and GRPCRoute one entry per
 Gateway of ours with `Accepted` and `ResolvedRefs`. It writes only when
 something changed, and leaves other controllers' entries as they are.
 
@@ -152,6 +184,6 @@ kubectl -n shop get httproute orders -o jsonpath='{.status.parents[0].conditions
 ### Access it needs
 
 The chart's ClusterRole: `get` and `list` on Services and EndpointSlices
-(for discovery), on GatewayClasses, Gateways, HTTPRoutes and
+(for discovery), on GatewayClasses, Gateways, HTTPRoutes, GRPCRoutes and
 ReferenceGrants, and `patch` on their `status`. Outside a pod, set
 `[kubernetes] api_url`, `token_file` and `ca_file`.

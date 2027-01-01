@@ -63,6 +63,7 @@ fn snap(routes: Vec<Value>) -> Snapshot {
         class: Some(class("dwarpal.dev/gateway-controller")),
         gateways: vec![gateway("All", None)],
         routes,
+        grpc_routes: Vec::new(),
         grants: Vec::new(),
     }
 }
@@ -558,4 +559,117 @@ upstream = "file"
     assert!(ctl.sync(&cfg2, &k).await.is_err());
     assert!(shared.current().cfg.has_kubernetes_parts());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grpc_routes_become_http2_routes() {
+    let mut sn = snap(Vec::new());
+    sn.grpc_routes = vec![route(
+        "shop",
+        "greeter",
+        json!({
+            "parentRefs": [parent()],
+            "hostnames": ["grpc.shop.test"],
+            "rules": [
+                {
+                    "matches": [
+                        {"method": {"service": "helloworld.Greeter", "method": "SayHello"}},
+                        {"method": {"service": "helloworld.Admin"}},
+                        {"method": {"type": "RegularExpression", "service": "x.*"}},
+                        {"method": {"method": "Alone"}},
+                        {"headers": [{"name": "x-a", "value": "1"}]}
+                    ],
+                    "filters": [{"type": "RequestHeaderModifier",
+                                 "requestHeaderModifier": {"set": [{"name": "x-via", "value": "gw"}]}}],
+                    "backendRefs": [{"name": "greeter", "port": 50051}]
+                },
+                {"backendRefs": [{"name": "greeter", "port": 50051}]}
+            ]
+        }),
+    )];
+    // The same Service from an HTTPRoute keeps an HTTP/1.1 upstream.
+    sn.routes = vec![route(
+        "shop",
+        "greeter",
+        json!({
+            "parentRefs": [parent()],
+            "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/web"}}],
+                       "backendRefs": [{"name": "greeter", "port": 50051}]}]
+        }),
+    )];
+    let t = translate(&sn, &k(), &base());
+    let grpc: Vec<&RouteConfig> = t
+        .routes
+        .iter()
+        .filter(|r| r.kubernetes.as_deref() == Some("GRPCRoute shop/greeter"))
+        .collect();
+    assert_eq!(grpc.len(), 3, "{:?}", t.grpc_routes_status);
+    let exact = grpc.iter().find(|r| r.path_exact).unwrap();
+    assert_eq!(exact.path_prefix, "/helloworld.Greeter/SayHello");
+    assert_eq!(exact.host.as_deref(), Some("grpc.shop.test"));
+    assert!(
+        exact.name.starts_with("k8s.grpc.shop.greeter."),
+        "{}",
+        exact.name
+    );
+    assert!(exact.request_headers.is_some());
+    assert!(
+        grpc.iter()
+            .any(|r| r.path_prefix == "/helloworld.Admin/" && !r.path_exact)
+    );
+    assert!(grpc.iter().any(|r| r.path_prefix == "/" && !r.path_exact));
+    let up = t
+        .upstreams
+        .iter()
+        .find(|u| u.name == exact.upstream)
+        .unwrap();
+    assert!(up.http2);
+    let web = t
+        .routes
+        .iter()
+        .find(|r| r.kubernetes.as_deref() == Some("HTTPRoute shop/greeter"))
+        .unwrap();
+    assert_ne!(web.upstream, exact.upstream);
+    assert!(
+        !t.upstreams
+            .iter()
+            .find(|u| u.name == web.upstream)
+            .unwrap()
+            .http2
+    );
+
+    // Status: taken in part, naming what was left out; written to the
+    // GRPCRoute.
+    let st = &t.grpc_routes_status[&("shop".to_string(), "greeter".to_string())];
+    let msg = &st.parents[0].1[0].message;
+    assert!(msg.contains("RegularExpression"), "{msg}");
+    assert!(msg.contains("without a service"), "{msg}");
+    assert!(msg.contains("headers matches"), "{msg}");
+    let patches = status_patches(&t, &sn, "dwarpal.dev/gateway-controller");
+    assert!(
+        patches
+            .iter()
+            .any(|(p, _)| p.ends_with("/namespaces/shop/grpcroutes/greeter/status"))
+    );
+    assert!(
+        patches
+            .iter()
+            .any(|(p, _)| p.ends_with("/namespaces/shop/httproutes/greeter/status"))
+    );
+}
+
+#[test]
+fn grpc_method_matches() {
+    let m = |v: Value| grpc_match(&v);
+    assert_eq!(m(json!({})), Ok(("/".into(), false)));
+    assert_eq!(
+        m(json!({"method": {"service": "a.B", "method": "C"}})),
+        Ok(("/a.B/C".into(), true))
+    );
+    assert_eq!(
+        m(json!({"method": {"service": "a.B"}})),
+        Ok(("/a.B/".into(), false))
+    );
+    assert!(m(json!({"method": {"service": "a B"}})).is_err());
+    assert!(m(json!({"method": {"type": "RegularExpression", "service": "a"}})).is_err());
 }

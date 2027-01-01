@@ -277,7 +277,7 @@ async function loadConfig() {
     cell(tr, r.host || "any");
     cell(tr, r.path_prefix + (r.path_exact ? " (exact)" : "") + (r.strip_prefix ? " (stripped)" : ""));
     cell(tr, r.methods.length ? r.methods.join(", ") : "any");
-    cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : "") + (r.idempotency ? " · idempotency keys" + (r.idempotency.required ? " (required)" : "") : ""));
+    cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : "") + (r.idempotency ? " · idempotency keys" + (r.idempotency.required ? " (required)" : "") : "") + (r.grpc_web ? " · gRPC-Web" : "") + (r.grpc_json ? " · JSON to gRPC" : ""));
     cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : ""));
     cell(tr, limitText(r.rate_limit));
     const shaped = [window.dwarpalShaping ? window.dwarpalShaping.summary(r) : "",

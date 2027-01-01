@@ -6,7 +6,8 @@
 # cluster that already has the ghcr.io/rajrr6/dwarpal:ci image loaded:
 # installs the Gateway API CRDs and the chart with the Gateway API on,
 # runs two backends, and checks that an HTTPRoute reaches them, that its
-# status says Accepted, that a scaled backend's new pods take traffic, and
+# status says Accepted, that a GRPCRoute is taken and routed by service,
+# that a scaled backend's new pods take traffic, and
 # that deleting the route takes it away again.
 set -euo pipefail
 
@@ -113,6 +114,29 @@ done
 test "$s" = True
 kubectl get gateway edge -o jsonpath='{.status.listeners[0].attachedRoutes}' | grep -qx 1
 kubectl get gatewayclass dwarpal -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' | grep -qx True
+
+echo "--- a GRPCRoute is taken"
+kubectl apply -f - <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: { name: greeter, namespace: shop }
+spec:
+  parentRefs: [{ name: edge, namespace: default }]
+  hostnames: [grpc.example.com]
+  rules:
+    - matches: [{ method: { service: helloworld.Greeter } }]
+      backendRefs: [{ name: orders, port: 80 }]
+YAML
+for i in $(seq 30); do
+  s=$(kubectl -n shop get grpcroute greeter -o jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].status}')
+  [ "$s" = True ] && break; sleep 1
+done
+test "$s" = True
+# Routed by service (to a backend that doesn't speak HTTP/2, so not a 404).
+for i in $(seq 30); do [ "$(code /helloworld.Greeter/SayHello grpc.example.com)" != 404 ] && break; sleep 1; done
+test "$(code /helloworld.Greeter/SayHello grpc.example.com)" != 404
+test "$(code /other.Service/Call grpc.example.com)" = 404
+kubectl -n shop delete grpcroute greeter
 
 echo "--- discovery without the Gateway API"
 for i in $(seq 30); do [ "$(code /direct/hostname any.host)" = 200 ] && break; sleep 1; done

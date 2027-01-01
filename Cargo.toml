@@ -51,6 +51,8 @@ tokio = { version = "1.55.0", features = ["time", "macros", "sync", "rt", "net",
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 toml = "1.2.3"
 wasmi = { version = "1", default-features = false, features = ["std"] }
+prost-reflect = { version = "0.16", features = ["serde"] }
+prost = "0.14"
 
 [profile.release]
 lto = "thin"

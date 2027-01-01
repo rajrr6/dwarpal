@@ -30,6 +30,13 @@
 //! | `URLRewrite` path                | `strip_prefix` and `rewrite`            |
 //! | `RequestMirror`                  | `mirror`                                |
 //!
+//! GRPCRoutes are read the same way. A method match becomes a path: with
+//! service and method, `/service/method` exactly; with a service alone,
+//! the `/service/` prefix; with neither, every path. Their Services get
+//! upstreams of their own that speak HTTP/2 without TLS (h2c), as gRPC
+//! services in a cluster do. `RegularExpression` method matches and a
+//! method without a service are left out, as header matches are.
+//!
 //! Header, query and regex matches, `URLRewrite` hostnames, more than two
 //! weighted backends, per-backend filters and `ExtensionRef` are not
 //! supported: such a match or rule is left out and the HTTPRoute's status
@@ -60,6 +67,8 @@ pub struct Snapshot {
     pub class: Option<Value>,
     pub gateways: Vec<Value>,
     pub routes: Vec<Value>,
+    /// GRPCRoutes; none where the cluster's Gateway API has no GRPCRoute.
+    pub grpc_routes: Vec<Value>,
     pub grants: Vec<Value>,
 }
 
@@ -79,6 +88,7 @@ impl Snapshot {
             class,
             gateways: none_if_missing(client.list(&format!("{API}/gateways")))?,
             routes: none_if_missing(client.list(&format!("{API}/httproutes")))?,
+            grpc_routes: none_if_missing(client.list(&format!("{API}/grpcroutes")))?,
             grants: none_if_missing(client.list(GRANTS))?,
         })
     }
@@ -116,6 +126,8 @@ pub struct Translation {
     pub gateways: BTreeMap<(String, String), GatewayStatus>,
     /// By namespace and name: generation and each of our parents' entry.
     pub routes_status: BTreeMap<(String, String), RouteStatus>,
+    /// The same for GRPCRoutes.
+    pub grpc_routes_status: BTreeMap<(String, String), RouteStatus>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -231,9 +243,9 @@ pub fn generated_name(parts: &[&str]) -> String {
     format!("{}.{hash}", &full[..55])
 }
 
-/// Whether a ReferenceGrant in `to_ns` lets HTTPRoutes of `from_ns` name
-/// Service `name` there.
-fn granted(grants: &[Value], from_ns: &str, to_ns: &str, name: &str) -> bool {
+/// Whether a ReferenceGrant in `to_ns` lets routes of this kind in
+/// `from_ns` name Service `name` there.
+fn granted(grants: &[Value], kind: &str, from_ns: &str, to_ns: &str, name: &str) -> bool {
     grants.iter().any(|g| {
         kube::ns_name(g).0 == to_ns
             && g.pointer("/spec/from")
@@ -241,7 +253,7 @@ fn granted(grants: &[Value], from_ns: &str, to_ns: &str, name: &str) -> bool {
                 .is_some_and(|f| {
                     f.iter().any(|f| {
                         s(f, "group") == GROUP
-                            && s(f, "kind") == "HTTPRoute"
+                            && s(f, "kind") == kind
                             && s(f, "namespace") == from_ns
                     })
                 })
@@ -296,9 +308,14 @@ pub fn translate(snap: &Snapshot, k: &KubernetesConfig, base: &Config) -> Transl
     candidate.routes.retain(|r| r.kubernetes.is_none());
     candidate.upstreams.retain(|u| u.kubernetes.is_none());
 
-    let mut routes: Vec<&Value> = snap.routes.iter().collect();
+    let mut routes: Vec<(&'static str, &Value)> = snap
+        .routes
+        .iter()
+        .map(|r| ("HTTPRoute", r))
+        .chain(snap.grpc_routes.iter().map(|r| ("GRPCRoute", r)))
+        .collect();
     // Older routes first, as the Gateway API asks for conflicts.
-    routes.sort_by(|a, b| {
+    routes.sort_by(|(_, a), (_, b)| {
         let key = |v: &Value| {
             (
                 kube::s(
@@ -312,7 +329,8 @@ pub fn translate(snap: &Snapshot, k: &KubernetesConfig, base: &Config) -> Transl
         };
         key(a).cmp(&key(b))
     });
-    for route in routes {
+    for (kind, route) in routes {
+        let grpc = kind == "GRPCRoute";
         let (rns, rname) = kube::ns_name(route);
         let spec = route.get("spec").unwrap_or(&Value::Null);
         let hostnames: Vec<String> = spec
@@ -413,7 +431,8 @@ pub fn translate(snap: &Snapshot, k: &KubernetesConfig, base: &Config) -> Transl
         let mut problems: Vec<String> = Vec::new();
         let mut refs_ok = true;
         let mut refs_reason = "ResolvedRefs";
-        let source = format!("HTTPRoute {rns}/{rname}");
+        let source = format!("{kind} {rns}/{rname}");
+        let rkind = RouteKind { kind, grpc };
         if !accepted_parents.is_empty() {
             let rules = spec.get("rules").and_then(Value::as_array);
             let default_rules = vec![json!({})];
@@ -427,7 +446,7 @@ pub fn translate(snap: &Snapshot, k: &KubernetesConfig, base: &Config) -> Transl
                     .into_iter()
                     .flatten()
                 {
-                    match backend(b, rns, &snap.grants, &source, &mut upstreams) {
+                    match backend(b, rns, &snap.grants, &source, rkind, &mut upstreams) {
                         Ok(Some(be)) => backends.push(be),
                         Ok(None) => {}
                         Err((reason, msg)) => {
@@ -453,7 +472,15 @@ pub fn translate(snap: &Snapshot, k: &KubernetesConfig, base: &Config) -> Transl
                     .into_iter()
                     .flatten()
                 {
-                    match filter(f, &mut shape, rns, &snap.grants, &source, &mut upstreams) {
+                    match filter(
+                        f,
+                        &mut shape,
+                        rns,
+                        &snap.grants,
+                        &source,
+                        rkind,
+                        &mut upstreams,
+                    ) {
                         Ok(Some(m)) => mirror = Some(m),
                         Ok(None) => {}
                         Err(msg) => {
@@ -500,20 +527,6 @@ pub fn translate(snap: &Snapshot, k: &KubernetesConfig, base: &Config) -> Transl
                 let matches = rule.get("matches").and_then(Value::as_array);
                 let default_match = vec![json!({})];
                 for (mi, m) in matches.unwrap_or(&default_match).iter().enumerate() {
-                    let path_type = m
-                        .pointer("/path/type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("PathPrefix");
-                    let path = m
-                        .pointer("/path/value")
-                        .and_then(Value::as_str)
-                        .unwrap_or("/");
-                    if !matches!(path_type, "PathPrefix" | "Exact") {
-                        problems.push(format!(
-                            "rule {ri} match {mi}: {path_type} paths are not supported"
-                        ));
-                        continue;
-                    }
                     let unsupported = ["headers", "queryParams"].into_iter().find(|f| {
                         m.get(*f)
                             .and_then(Value::as_array)
@@ -525,19 +538,45 @@ pub fn translate(snap: &Snapshot, k: &KubernetesConfig, base: &Config) -> Transl
                         ));
                         continue;
                     }
-                    let methods: Vec<&str> = m
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .into_iter()
-                        .collect();
+                    let (path, path_type, methods) = if grpc {
+                        match grpc_match(m) {
+                            Ok((path, exact)) => {
+                                (path, if exact { "Exact" } else { "PathPrefix" }, Vec::new())
+                            }
+                            Err(e) => {
+                                problems.push(format!("rule {ri} match {mi}: {e}"));
+                                continue;
+                            }
+                        }
+                    } else {
+                        let path_type = m
+                            .pointer("/path/type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("PathPrefix");
+                        let path = m
+                            .pointer("/path/value")
+                            .and_then(Value::as_str)
+                            .unwrap_or("/");
+                        if !matches!(path_type, "PathPrefix" | "Exact") {
+                            problems.push(format!(
+                                "rule {ri} match {mi}: {path_type} paths are not supported"
+                            ));
+                            continue;
+                        }
+                        let methods: Vec<&str> = m
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .into_iter()
+                            .collect();
+                        (path.to_string(), path_type, methods)
+                    };
                     for (hi, host) in hosts.iter().enumerate() {
-                        let name = generated_name(&[
-                            rns,
-                            rname,
-                            &ri.to_string(),
-                            &mi.to_string(),
-                            &hi.to_string(),
-                        ]);
+                        let (ri, mi, hi) = (ri.to_string(), mi.to_string(), hi.to_string());
+                        let mut parts = vec![rns, rname, &ri, &mi, &hi];
+                        if grpc {
+                            parts.insert(0, "grpc");
+                        }
+                        let name = generated_name(&parts);
                         let mut r = json!({
                             "name": name,
                             "path_prefix": path,
@@ -587,8 +626,12 @@ pub fn translate(snap: &Snapshot, k: &KubernetesConfig, base: &Config) -> Transl
                 }
             }
         }
-        out.routes_status
-            .insert((rns.to_string(), rname.to_string()), status);
+        let statuses = if grpc {
+            &mut out.grpc_routes_status
+        } else {
+            &mut out.routes_status
+        };
+        statuses.insert((rns.to_string(), rname.to_string()), status);
     }
 
     for gw in ours {
@@ -711,13 +754,18 @@ fn service_upstream(
     name: &str,
     port: u16,
     source: &str,
+    http2: bool,
     upstreams: &mut BTreeMap<String, UpstreamConfig>,
 ) -> String {
-    let uname = generated_name(&["svc", ns, name, &port.to_string()]);
+    // A Service a GRPCRoute names is spoken to over HTTP/2 (h2c), so it
+    // gets an upstream of its own.
+    let kind = if http2 { "grpc" } else { "svc" };
+    let uname = generated_name(&[kind, ns, name, &port.to_string()]);
     upstreams.entry(uname.clone()).or_insert_with(|| {
         serde_json::from_value(json!({
             "name": uname,
             "targets": [],
+            "http2": http2,
             // EndpointSlices list only ready pods: Kubernetes checks them.
             "health_check_interval_secs": 0,
             "discovery": {
@@ -756,17 +804,54 @@ fn backend(
     rns: &str,
     grants: &[Value],
     source: &str,
+    kind: RouteKind,
     upstreams: &mut BTreeMap<String, UpstreamConfig>,
 ) -> Result<Option<Backend>, (&'static str, String)> {
     let weight = b.get("weight").and_then(Value::as_u64).unwrap_or(1);
-    let (ns, name, port) = service_ref(b, rns, grants)?;
+    let (ns, name, port) = service_ref(b, rns, grants, kind.kind)?;
     if weight == 0 {
         return Ok(None);
     }
     Ok(Some(Backend {
-        upstream: service_upstream(&ns, &name, port, source, upstreams),
+        upstream: service_upstream(&ns, &name, port, source, kind.grpc, upstreams),
         weight,
     }))
+}
+
+/// Which kind of route is being read; GRPCRoutes' upstreams speak HTTP/2.
+#[derive(Clone, Copy)]
+struct RouteKind {
+    kind: &'static str,
+    grpc: bool,
+}
+
+/// A GRPCRoute match as a path: `/service/method` exactly, `/service/`
+/// as a prefix, or every path. Only `Exact` method matches.
+pub fn grpc_match(m: &Value) -> Result<(String, bool), String> {
+    let Some(method) = m.get("method") else {
+        return Ok(("/".into(), false));
+    };
+    let kind = method
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("Exact");
+    if kind != "Exact" {
+        return Err(format!("{kind} method matches are not supported"));
+    }
+    let valid = |v: &str| {
+        !v.is_empty()
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let service = method.get("service").and_then(Value::as_str).unwrap_or("");
+    let name = method.get("method").and_then(Value::as_str).unwrap_or("");
+    match (service.is_empty(), name.is_empty()) {
+        (true, true) => Ok(("/".into(), false)),
+        (false, true) if valid(service) => Ok((format!("/{service}/"), false)),
+        (false, false) if valid(service) && valid(name) => Ok((format!("/{service}/{name}"), true)),
+        (true, false) => Err("a method match without a service is not supported".into()),
+        _ => Err("the service or method name is not valid".into()),
+    }
 }
 
 /// A reference to a Service port: its namespace, name and port, checked.
@@ -774,6 +859,7 @@ fn service_ref(
     b: &Value,
     rns: &str,
     grants: &[Value],
+    route_kind: &str,
 ) -> Result<(String, String, u16), (&'static str, String)> {
     let group = s(b, "group");
     let kind = b.get("kind").and_then(Value::as_str).unwrap_or("Service");
@@ -785,7 +871,7 @@ fn service_ref(
         ));
     }
     let ns = b.get("namespace").and_then(Value::as_str).unwrap_or(rns);
-    if ns != rns && !granted(grants, rns, ns, name) {
+    if ns != rns && !granted(grants, route_kind, rns, ns, name) {
         return Err((
             "RefNotPermitted",
             format!("no ReferenceGrant in {ns} lets this route use Service {name}"),
@@ -828,9 +914,14 @@ fn filter(
     rns: &str,
     grants: &[Value],
     source: &str,
+    kind: RouteKind,
     upstreams: &mut BTreeMap<String, UpstreamConfig>,
 ) -> Result<Option<String>, String> {
-    match s(f, "type") {
+    let t = s(f, "type");
+    if kind.grpc && matches!(t, "RequestRedirect" | "URLRewrite") {
+        return Err(format!("{t} filters are not part of GRPCRoute"));
+    }
+    match t {
         "RequestHeaderModifier" => {
             shape["request_headers"] =
                 header_rules(f.get("requestHeaderModifier").unwrap_or(&Value::Null));
@@ -892,8 +983,10 @@ fn filter(
         "RequestMirror" => {
             let r = f.get("requestMirror").unwrap_or(&Value::Null);
             let b = r.get("backendRef").unwrap_or(&Value::Null);
-            let (ns, name, port) = service_ref(b, rns, grants).map_err(|e| e.1)?;
-            return Ok(Some(service_upstream(&ns, &name, port, source, upstreams)));
+            let (ns, name, port) = service_ref(b, rns, grants, kind.kind).map_err(|e| e.1)?;
+            return Ok(Some(service_upstream(
+                &ns, &name, port, source, kind.grpc, upstreams,
+            )));
         }
         t => return Err(format!("{t} filters are not supported")),
     }
@@ -1001,7 +1094,10 @@ pub fn status_patches(t: &Translation, snap: &Snapshot, controller: &str) -> Vec
                 json!({
                     "name": lname,
                     "attachedRoutes": n,
-                    "supportedKinds": [{"group": GROUP, "kind": "HTTPRoute"}],
+                    "supportedKinds": [
+                        {"group": GROUP, "kind": "HTTPRoute"},
+                        {"group": GROUP, "kind": "GRPCRoute"},
+                    ],
                     "conditions": conditions_json(lc, st.generation, old),
                 })
             })
@@ -1018,9 +1114,17 @@ pub fn status_patches(t: &Translation, snap: &Snapshot, controller: &str) -> Vec
             ));
         }
     }
-    for ((ns, name), st) in &t.routes_status {
-        let Some(route) = snap
-            .routes
+    let statuses = t
+        .routes_status
+        .iter()
+        .map(|s| (s, &snap.routes, "httproutes"))
+        .chain(
+            t.grpc_routes_status
+                .iter()
+                .map(|s| (s, &snap.grpc_routes, "grpcroutes")),
+        );
+    for (((ns, name), st), objects, plural) in statuses {
+        let Some(route) = objects
             .iter()
             .find(|r| kube::ns_name(r) == (ns.as_str(), name.as_str()))
         else {
@@ -1061,7 +1165,7 @@ pub fn status_patches(t: &Translation, snap: &Snapshot, controller: &str) -> Vec
         let new = Value::Array(parents);
         if changed(Some(&old), &new) {
             out.push((
-                format!("{API}/namespaces/{ns}/httproutes/{name}/status"),
+                format!("{API}/namespaces/{ns}/{plural}/{name}/status"),
                 json!({"status": {"parents": new}}),
             ));
         }
@@ -1089,7 +1193,7 @@ impl BackgroundService for GatewayController {
                 if cfg.routes.iter().any(|r| {
                     r.kubernetes
                         .as_deref()
-                        .is_some_and(|s| s.starts_with("HTTPRoute "))
+                        .is_some_and(|s| s.starts_with("HTTPRoute ") || s.starts_with("GRPCRoute "))
                 }) && let Err(e) = self.shared.apply_kubernetes(Vec::new(), Vec::new()).await
                 {
                     log::warn!("cannot remove the routes made from the Gateway API: {e}");

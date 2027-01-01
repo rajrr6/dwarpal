@@ -25,8 +25,8 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   400, so a route's key check can't be stepped around. Two routes whose
   prefixes differ only by case (`/Api` and `/api`) are refused in config.
 - **Kubernetes Gateway API and service discovery.** Dwarpal can be the
-  controller of a GatewayClass: HTTPRoutes attached to its Gateways become
-  routes, with their status written back. Upstreams can follow the ready
+  controller of a GatewayClass: HTTPRoutes and GRPCRoutes attached to its
+  Gateways become routes, with their status written back. Upstreams can follow the ready
   pods of a Kubernetes Service, the healthy instances of a Consul service,
   or DNS SRV records. See [docs/KUBERNETES.md](docs/KUBERNETES.md).
 - **Secrets from Vault and cloud key services.** Any setting that names an
@@ -74,7 +74,9 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
 - **gRPC**, on both engines: HTTP/2 to upstreams (cleartext h2c or TLS),
   trailers passed through, streams both ways at once, cleartext HTTP/2
   from clients (`h2c = true`), gRPC health checks, and the gateway's own
-  refusals sent as gRPC status codes. See [gRPC](#grpc).
+  refusals sent as gRPC status codes. Browsers call gRPC services through
+  it with gRPC-Web, and REST/JSON clients through JSON transcoding from a
+  descriptor set, `google.api.http` rules included. See [gRPC](#grpc).
 - **Automatic certificates** over ACME (Let's Encrypt or any ACME
   certificate authority), issued and renewed by themselves, and
   certificate files reloaded when they change, both with no restart, on
@@ -711,7 +713,7 @@ port = "80"              # the Service port, by number or name
 They are looked up again every `refresh_secs` (default 10); a lookup that
 fails or finds nothing keeps the last good answer. With `[kubernetes]
 gateway_class = "dwarpal"` the gateway also serves the **Gateway API**:
-HTTPRoutes attached to Gateways of that class become routes, made again
+HTTPRoutes and GRPCRoutes attached to Gateways of that class become routes, made again
 from the cluster on every change and never written to the config file. The
 Helm chart sets it all up with `kubernetes.enabled=true` and
 `kubernetes.gatewayClass=dwarpal`. The guide, with what maps to what, is
@@ -1046,10 +1048,113 @@ rate_limit = { requests_per_second = 50, burst = 100 }
   refusal stands for, and has `grpc_status` for every gRPC answer.
 - `health_check_grpc_service` makes the health check the standard gRPC
   one; a target passes when it answers `SERVING`.
-- gRPC-Web, reflection-based transcoding to JSON and Kubernetes
-  `GRPCRoute` are not supported yet. An HTTP/1.1 client can still reach an
-  `http2` upstream (the answer comes chunked, trailers included), but gRPC
-  clients speak HTTP/2.
+- An HTTP/1.1 client can still reach an `http2` upstream (the answer comes
+  chunked, trailers included), but gRPC clients speak HTTP/2.
+- Kubernetes `GRPCRoute`s become routes like HTTPRoutes do; see
+  [docs/KUBERNETES.md](docs/KUBERNETES.md).
+
+### gRPC-Web (browsers)
+
+Browsers can't read HTTP/2 trailers, so they call gRPC services with
+gRPC-Web (grpc-web, Connect's and Improbable's clients): the same
+messages, over HTTP/1.1 or HTTP/2, with the trailers sent as one last
+message in the body. `grpc_web = true` on a route turns such calls into
+plain gRPC for its `http2` upstream and the answers back, so the service
+needs no proxy of its own:
+
+```toml
+[[route]]
+name = "greeter"
+path_prefix = "/helloworld.Greeter/"
+upstream = "greeter"
+grpc_web = true
+cors = { allow_origins = ["https://app.example.com"],
+         allow_headers = ["content-type", "x-grpc-web", "x-user-agent", "grpc-timeout"],
+         expose_headers = ["grpc-status", "grpc-message"] }
+```
+
+- Both flavours: `application/grpc-web` (binary) and
+  `application/grpc-web-text` (base64 both ways, the request in one or
+  several padded pieces), with `+proto` or any other message format. The
+  answer comes back in the client's flavour.
+- The route still takes plain gRPC calls, which pass as they are.
+- The gateway's own refusals (a missing key, a rate limit) are
+  trailers-only answers a gRPC-Web client reads, in its flavour.
+- Server streaming works: messages go to the browser as they come.
+- For a page on another origin, list gRPC-Web's headers in the route's
+  `cors` as above.
+
+### JSON to gRPC
+
+`grpc_json` lets REST and JSON clients call gRPC methods. The gateway
+reads the services from a descriptor set, turns the JSON request into the
+method's message, makes the call over HTTP/2, and answers with the reply
+as JSON. Build the descriptor set with `protoc` (or `buf build -o`),
+imports included:
+
+```sh
+protoc -I. --include_imports --descriptor_set_out=greeter.pb greeter.proto
+```
+
+```toml
+[[route]]
+name = "greeter-json"
+path_prefix = "/v1/"
+upstream = "greeter"                 # http2 = true
+grpc_json = { descriptors = "greeter.pb" }
+```
+
+```proto
+service Greeter {
+  rpc SayHello(HelloRequest) returns (HelloReply) {
+    option (google.api.http) = {
+      get: "/v1/hello/{name}"
+      additional_bindings { post: "/v1/hello" body: "*" }
+    };
+  }
+}
+```
+
+```sh
+curl https://api.example.com/v1/hello/ana?lang=pt    # {"message":"Olá ana"}
+```
+
+- Every method answers at `POST /package.Service/Method` with its message
+  as the JSON body, and at the paths its `google.api.http` options name:
+  `get`, `put`, `post`, `delete`, `patch` and `custom` rules, path
+  variables (`{name}`, `{name=shelves/*}`, `{path=**}`, nested fields as
+  `{book.id}`), `:verb` suffixes, `body` (`"*"`, one field, or none),
+  `response_body` and `additional_bindings`. The most specific template
+  is tried first, against the path as the client sent it (`strip_prefix`
+  and `rewrite` don't apply). Path variables, then query parameters (`?tags=a&tags=b`,
+  `?note.stars=3`, for fields the body does not hold), fill the message.
+- JSON follows proto3's JSON mapping: field names in lowerCamelCase (the
+  proto names are taken too), 64-bit integers as strings, enums by name.
+  `emit_defaults = true` also writes fields at their defaults;
+  `proto_names = true` writes `display_name` instead of `displayName`.
+- A server-streaming method's replies come back as one JSON array, once
+  the stream ends. Client-streaming methods can't be called with JSON
+  (501).
+- A gRPC error becomes its HTTP status (`NOT_FOUND` 404, `INVALID_ARGUMENT`
+  400, `PERMISSION_DENIED` 403, `UNAUTHENTICATED` 401, `RESOURCE_EXHAUSTED`
+  429, `UNAVAILABLE` 503, `DEADLINE_EXCEEDED` 504, ...) with
+  `{"code": 5, "message": "..."}`. A path no method answers is 404, another
+  method on a known path 405 with `allow`, a body that doesn't fit the
+  message 400.
+- The client's headers go to the service as metadata, with what the
+  gateway adds to every request (`x-request-id`, the consumer header,
+  `x-forwarded-for`, trace context); the service's response metadata comes
+  back as headers, its trailers as `grpc-trailer-<name>`. Gzip-compressed
+  answers are read.
+- The gateway makes the call itself and answers once the whole reply is
+  in, so the HTTP status always matches the gRPC status. Sign-in, rate
+  limits, IP rules, policies, OpenAPI checks and CORS apply as on any
+  route; plugins' response hooks, the response cache, idempotency keys and
+  mirroring don't (the last three are refused in config). The whole call
+  must finish within the upstream's `read_timeout_secs`.
+- `descriptors_base64` holds the descriptor set in the config itself, so
+  every gateway of a fleet has it. `services = ["pkg.Greeter"]` limits the
+  route to some of the set's services.
 
 ## Configuration
 
@@ -1161,6 +1266,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `total_rate_limit` | one limit for the whole route, shared by every caller, on top of each caller's own; a caller it refuses keeps its own token |
 | | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer, or read past `server.trusted_proxies` |
 | | `project` | the project (module) the route belongs to, one of the `[[project]]` names; empty means none |
+| | `grpc_web` | turn gRPC-Web calls (browsers; binary and `-text`) into gRPC for the route's upstream, which must have `http2 = true`, and the answers back; plain gRPC calls pass as they are (default `false`). See [gRPC-Web](#grpc-web-browsers) |
+| | `grpc_json` | `{ descriptors = "api.pb" }` or `{ descriptors_base64 = "..." }`, with `services = []` (all), `max_body_bytes = 1048576`, `max_response_bytes = 16777216`, `emit_defaults = false`, `proto_names = false`: answer JSON calls by calling the gRPC methods of a descriptor set, at `POST /pkg.Service/Method` and at the paths of their `google.api.http` rules. The upstream must have `http2 = true`; not with `cache`, `idempotency` or `mirror`. See [JSON to gRPC](#json-to-grpc) |
 | | `cors` | browser cross-origin access: `allow_origins` (exact, `https://*.example.com`, or `"*"` without credentials), `allow_methods`, `allow_headers`, `expose_headers`, `allow_credentials`, `max_age_secs` (default `600`). Preflights are answered by the gateway before any sign-in, and the gateway's own errors (401, 429) carry the CORS headers so a browser's script can read them. The upstream's own `access-control-*` headers are replaced |
 | | `request_headers`, `response_headers` | `set = { name = "value" }`, `remove = [..]`, `rename = { old = "new" }`. Request values may use `$consumer`, `$client_ip`, `$request_id` and `$route`. Headers the gateway writes itself (the key, consumer, request id, forwarding, framing and `host`) can't be changed. A plugin on the same route runs after and wins |
 | | `rewrite` | `{ from = "regex", to = "/path/$1" }`: rewrites the path sent upstream (after `strip_prefix`); the query stays. A path that doesn't match goes as it is, and a result the router would refuse (such as `//`) gets 400 |

@@ -1,0 +1,50 @@
+// The test service for JSON transcoding (tests/grpc.rs and unit tests).
+// Rebuild echo.pb with:
+//   python3 -m grpc_tools.protoc -I. --include_imports \
+//     --descriptor_set_out=echo.pb echo.proto
+syntax = "proto3";
+
+package test;
+
+import "google/api/annotations.proto";
+
+service Echo {
+  // The backend sends the request message back.
+  rpc Unary(Msg) returns (Msg) {
+    option (google.api.http) = {
+      get: "/v1/echo/{name}"
+      additional_bindings { post: "/v1/echo" body: "*" }
+      additional_bindings { put: "/v1/{name=shelves/*}/note" body: "note" }
+      additional_bindings { get: "/v1/count/{count}:peek" response_body: "tags" }
+    };
+  }
+  // Each message the backend gets, sent back as it comes.
+  rpc Bidi(Msg) returns (stream Msg) {
+    option (google.api.http) = { post: "/v1/stream" body: "*" };
+  }
+  // No HTTP rule: reached as POST /test.Echo/Missing.
+  rpc Missing(Msg) returns (Msg);
+  rpc Upload(stream Msg) returns (Msg);
+}
+
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  KIND_BIG = 1;
+}
+
+message Note {
+  string text = 1;
+  int32 stars = 2;
+}
+
+message Msg {
+  string name = 1;
+  int64 count = 2;
+  bool flag = 3;
+  repeated string tags = 4;
+  Kind kind = 5;
+  Note note = 6;
+  double score = 7;
+  bytes blob = 8;
+  string display_name = 9;
+}
