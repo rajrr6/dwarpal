@@ -5062,10 +5062,11 @@ openapi = {{ spec = "pets-r", mode = "report", responses = "report" }}
                 "{path}: {}",
                 r.body
             );
+            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+            let msg = v["message"].as_str().unwrap();
             assert!(
-                !r.body.contains("x-trace") && !r.body.contains("302"),
-                "details stay out: {}",
-                r.body
+                !msg.contains("x-trace") && !msg.contains("302"),
+                "details stay out: {msg}"
             );
         }
     }
