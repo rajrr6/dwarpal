@@ -1254,6 +1254,8 @@ requests per second against NGINX's at 16, 64 and 256 connections: above
 0% means Dwarpal was faster. These are shared cloud machines, so a few
 percent either way is noise; a claim of beating NGINX waits for dedicated
 hardware. Scripts, configs and raw results are in [bench/](bench/README.md).
+Load tests (features on, capacity, spikes, reloads, failover, a long soak),
+each with a pass or fail, are in [bench/load/](bench/load/README.md).
 
 | Change | What was measured | 16 | 64 | 256 |
 |---|---|---:|---:|---:|

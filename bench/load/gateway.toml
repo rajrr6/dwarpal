@@ -1,0 +1,70 @@
+# Dwarpal for the load tests (bench/load/run.sh): the features most
+# gateways run with switched on, so the tests measure a realistic gateway,
+# not a bare proxy. The bare route is there to compare against.
+[server]
+listen = "127.0.0.1:8091"
+threads = 2
+access_log = true          # one JSON line per request; run.sh sends it to a file
+
+[admin]
+listen = "127.0.0.1:9901"
+# The token is loadtest-admin-not-a-secret, written here only for tests.
+token_sha256 = "9c0ab780a9d7fda0024e56ac6f751a57cc5a2ad88bc0477bc2d75e52427594af"
+
+[metrics]
+listen = "127.0.0.1:9465"
+
+[cache]
+max_bytes = 16777216
+
+# Two targets, so the failover test can stop one of them mid-run.
+[[upstream]]
+name = "backend"
+targets = ["127.0.0.1:9100", "127.0.0.1:9101"]
+health_check_interval_secs = 1
+health_check_path = "/health"
+retries = 1
+connect_timeout_ms = 200
+[upstream.circuit_breaker]
+failures = 3
+open_secs = 5
+
+# No features: the floor to compare the full route against.
+[[route]]
+name = "bare"
+path_prefix = "/bare"
+upstream = "backend"
+
+# API key, per-key and per-IP rate limits (set high, so they are checked on
+# every request but never refuse one), CORS, response headers, compression
+# and the access log.
+[[route]]
+name = "api"
+path_prefix = "/api"
+upstream = "backend"
+auth = "api_key"
+rate_limit = { requests_per_second = 1000000, burst = 1000000 }
+ip_rate_limit = { requests_per_second = 1000000, burst = 1000000 }
+cors = { allow_origins = ["https://app.example.com"] }
+response_headers = { set = { "x-served-by" = "dwarpal" }, remove = ["server"] }
+compress = { min_bytes = 512 }
+
+# A route-wide limit of 2,000 requests a second, to check that the limiter
+# lets through what it should under load, and no more.
+[[route]]
+name = "limited"
+path_prefix = "/limited"
+upstream = "backend"
+total_rate_limit = { requests_per_second = 2000, burst = 200 }
+
+# Response cache: after the first request, answers come from memory.
+[[route]]
+name = "cached"
+path_prefix = "/cached"
+upstream = "backend"
+cache = { ttl_secs = 60 }
+
+# The key is loadtest-key-not-a-secret, written here only for tests.
+[[api_key]]
+name = "loadtest"
+key_sha256 = "731b74765307bca52eae53728ee760af4088b52c033d5e8341c77977eb6c6b1f"

@@ -1,0 +1,3 @@
+dwarpal admin dashboard on http://127.0.0.1:9901/
+dwarpal metrics on http://127.0.0.1:9465/metrics
+dwarpal listening on 127.0.0.1:8091 (engine: core)
