@@ -41,6 +41,7 @@ pub mod ratelimit;
 pub mod redact;
 pub mod router;
 pub mod runtime;
+pub mod secrets;
 pub mod shaping;
 pub mod sharedlimit;
 pub mod signing;

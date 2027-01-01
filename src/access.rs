@@ -281,6 +281,8 @@ pub fn need(cfg: &Config, method: &str, segments: &[&str], body: &[u8]) -> Need 
         ("GET", ["me"]) | ("POST", ["logout"]) => Anywhere(Perm::Read),
         ("GET", ["audit"]) => Anywhere(Perm::Audit),
         ("GET", ["users"]) => Anywhere(Perm::Access),
+        // Where the gateway's secrets come from is gateway-wide.
+        ("GET", ["secrets"]) => Global(Perm::Read),
         ("PUT", ["users", _]) | ("DELETE", ["users", _]) => Anywhere(Perm::Access),
         ("GET", _) => Anywhere(Perm::Read),
 

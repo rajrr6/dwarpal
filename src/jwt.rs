@@ -316,7 +316,7 @@ impl Verifier {
                     .map_err(|e| io::Error::other(format!("cannot read {path}: {e}")))?;
                 Keys::Fixed(parse_jwks(&text)?)
             } else if let Some(path) = &c.hmac_secret_file {
-                let secret = std::fs::read(path)
+                let secret = crate::secrets::read_file(path)
                     .map_err(|e| io::Error::other(format!("cannot read {path}: {e}")))?;
                 let secret = secret.trim_ascii().to_vec();
                 if secret.len() < 32 {

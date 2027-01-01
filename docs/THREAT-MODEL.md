@@ -134,6 +134,10 @@ to the code they cover, weekly, and by hand. See [fuzz/README.md](../fuzz/README
   listener private.
 - **Trace ids are unique, not secret.** Don't use them for anything that
   needs to be unguessable.
+- **Secrets from `[secrets]` live in process memory** in plain form, as
+  environment variables do. Anyone who can read the gateway's memory or
+  attach a debugger as its user can read them. The identity the gateway
+  signs in to Vault or its cloud with should read only its own secrets.
 - **Usage counts in the portal reset on restart.**
 - **ACME HTTP-01 needs port 80** to reach the plain listener.
 

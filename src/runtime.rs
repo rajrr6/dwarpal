@@ -534,6 +534,15 @@ impl Shared {
         Ok(self.go_live(rt))
     }
 
+    /// Builds the live config again, unchanged, so every part reads its
+    /// secrets anew: after [`crate::secrets`] fetched changed values.
+    pub async fn rebuild(&self) -> Result<Arc<Runtime>, ApplyError> {
+        let _guard = self.write_lock.lock().await;
+        let cfg = self.current().cfg.clone();
+        let rt = self.prepare(cfg).await?;
+        Ok(self.go_live(rt))
+    }
+
     /// Re-reads the config file and applies it.
     pub async fn reload_from_file(&self) -> Result<Arc<Runtime>, ApplyError> {
         let _guard = self.write_lock.lock().await;
@@ -725,12 +734,34 @@ impl Shared {
                 "server.threads, server.work_stealing, server.engine and server.tls apply at start; restart the gateway to change them".into(),
             ));
         }
-        // Name lookups block, so they run on a blocking thread.
-        let (rt, fresh) =
-            tokio::task::spawn_blocking(move || Runtime::build_reusing(cfg, Some(&old)))
+        // New or changed [secrets]: fetch them before the build that reads
+        // them. If the build fails, the ones in use are put back.
+        let undo = if cfg.secrets != old.cfg.secrets {
+            let want = cfg.secrets.clone();
+            let p = tokio::task::spawn_blocking(move || crate::secrets::load(want.as_ref()))
                 .await
-                .map_err(|e| ApplyError::Io(format!("build failed: {e}")))?
-                .map_err(|e| ApplyError::Io(format!("cannot build the new config: {e}")))?;
+                .map_err(|e| ApplyError::Io(format!("secrets: {e}")))?
+                .map_err(ApplyError::Invalid)?;
+            Some(p)
+        } else {
+            None
+        };
+        // Name lookups block, so they run on a blocking thread.
+        let built = tokio::task::spawn_blocking(move || Runtime::build_reusing(cfg, Some(&old)))
+            .await
+            .map_err(|e| ApplyError::Io(format!("build failed: {e}")))
+            .and_then(|r| {
+                r.map_err(|e| ApplyError::Io(format!("cannot build the new config: {e}")))
+            });
+        let (rt, fresh) = match built {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(p) = undo {
+                    crate::secrets::restore(p);
+                }
+                return Err(e);
+            }
+        };
         // Check new upstreams before going live, so a dead target is skipped
         // from the first request. Unchanged upstreams keep their health.
         check_now(fresh).await;

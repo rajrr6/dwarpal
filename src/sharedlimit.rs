@@ -334,7 +334,7 @@ impl BackgroundService for StoreSync {
             return;
         };
         let password = (!cfg.password_env.is_empty())
-            .then(|| std::env::var(&cfg.password_env).ok())
+            .then(|| crate::secrets::var(&cfg.password_env))
             .flatten();
         if !cfg.password_env.is_empty() && password.is_none() {
             eprintln!(

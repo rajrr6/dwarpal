@@ -237,7 +237,7 @@ fn consul(d: &DiscoveryConfig) -> Result<Found, String> {
     let token = if d.token_env.is_empty() {
         String::new()
     } else {
-        std::env::var(&d.token_env).map_err(|_| format!("{} is not set", d.token_env))?
+        crate::secrets::var(&d.token_env).ok_or_else(|| format!("{} is not set", d.token_env))?
     };
     let mut headers = vec![("accept", "application/json")];
     if !token.is_empty() {

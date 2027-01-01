@@ -313,7 +313,7 @@ fn public_config(cfg: &Config) -> Value {
                     "upstream": p.upstream,
                     "models": p.models,
                     "key_env": p.key_env,
-                    "key_set": !p.key_env.is_empty() && std::env::var_os(&p.key_env).is_some(),
+                    "key_set": !p.key_env.is_empty() && crate::secrets::is_set(&p.key_env),
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "prices": l.prices,
@@ -890,6 +890,44 @@ impl AdminApp {
                             .collect::<Vec<_>>()
                     ),
                 )
+            }
+            ("GET", ["secrets"]) => json_response(200, crate::secrets::status_json()),
+            ("POST", ["secrets", "refresh"]) => {
+                if crate::secrets::loaded().is_none() {
+                    return error_response(
+                        409,
+                        "no_secrets",
+                        "the config has no [secrets] section; every variable comes from the environment",
+                    );
+                }
+                let changed = tokio::task::spawn_blocking(crate::secrets::refresh)
+                    .await
+                    .unwrap_or_default();
+                let rebuilt = if changed.is_empty() {
+                    Ok(())
+                } else {
+                    crate::secrets::log_rotation(&changed);
+                    self.shared.rebuild().await.map(|_| ())
+                };
+                audit(
+                    ip,
+                    "refresh_secrets",
+                    &changed.join(","),
+                    rebuilt.is_ok(),
+                    &rebuilt
+                        .as_ref()
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_default(),
+                );
+                match rebuilt {
+                    Ok(()) => {
+                        let mut v = crate::secrets::status_json();
+                        v["changed"] = json!(changed);
+                        json_response(200, v)
+                    }
+                    Err(e) => apply_error(e),
+                }
             }
             ("POST", ["reload"]) => {
                 let r = self.shared.reload_from_file().await;
@@ -2428,5 +2466,90 @@ routes = ["docs", "orders"]
             .handle(req("POST", "/api/reload", "", Some(TOKEN), "1.1.1.1"))
             .await;
         assert_eq!(r.status, 500, "no config file in this test");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn shows_and_refreshes_secrets_without_their_values() {
+        let _l = crate::secrets::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("dwarpal-admin-secrets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sign");
+        std::fs::write(&file, "first-signing-secret-0123456789abcdef").unwrap();
+        let cfg = Config::from_toml(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:1"
+[admin]
+listen = "127.0.0.1:2"
+token_sha256 = "{}"
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:9"]
+health_check_interval_secs = 0
+sign_secret_file = "secret:SIGN"
+[[route]]
+name = "r"
+path_prefix = "/"
+upstream = "u"
+[secrets]
+refresh_secs = 0
+[secrets.env]
+SIGN = "file:{}"
+"#,
+            auth::hash_key_hex(TOKEN),
+            file.display()
+        ))
+        .unwrap();
+        let before = crate::secrets::load(cfg.secrets.as_ref()).unwrap();
+        let shared = Arc::new(Shared::new(Runtime::build(cfg).unwrap(), None));
+        assert_eq!(
+            &**shared.current().signers["u"],
+            b"first-signing-secret-0123456789abcdef"
+        );
+        let a = AdminApp::new(Arc::clone(&shared));
+        let r = a
+            .handle(req("GET", "/api/secrets", "", Some(TOKEN), "1.1.1.1"))
+            .await;
+        assert_eq!(r.status, 200);
+        let v = body(&r);
+        assert_eq!(v["secrets"][0]["name"], "SIGN");
+        assert_eq!(v["secrets"][0]["kind"], "file");
+        assert!(!v.to_string().contains("first-signing"), "{v}");
+
+        std::fs::write(&file, "second-signing-secret-0123456789abcdef").unwrap();
+        let r = a
+            .handle(req(
+                "POST",
+                "/api/secrets/refresh",
+                "",
+                Some(TOKEN),
+                "1.1.1.1",
+            ))
+            .await;
+        assert_eq!(r.status, 200);
+        let v = body(&r);
+        assert_eq!(v["changed"], json!(["SIGN"]));
+        assert!(!v.to_string().contains("second-signing"), "{v}");
+        // The live config was built again with the new value.
+        assert_eq!(
+            &**shared.current().signers["u"],
+            b"second-signing-secret-0123456789abcdef"
+        );
+        crate::secrets::restore(before);
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = a
+            .handle(req(
+                "POST",
+                "/api/secrets/refresh",
+                "",
+                Some(TOKEN),
+                "1.1.1.1",
+            ))
+            .await;
+        assert_eq!(r.status, 409);
     }
 }
