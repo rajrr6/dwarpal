@@ -5400,3 +5400,37 @@ fn response_cache(engine: &str) {
     assert_eq!(enc(&plain), None, "{engine}");
     assert!(plain.body.starts_with("n-"), "{engine}: {}", plain.body);
 }
+
+/// A client that trickles a request head in a byte at a time is cut off
+/// once 20 s have passed since the head began (slowloris; bench/load/extra.py
+/// found such connections were kept for ever).
+#[test]
+fn core_cuts_off_a_request_head_that_trickles_in() {
+    use std::io::{Read, Write};
+    let gw = start_gateway("core", start_echo_backend(), free_port());
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", gw.port)).unwrap();
+    s.write_all(b"GET /a HTTP/1.1\r\nHost: a\r\n").unwrap();
+    let started = std::time::Instant::now();
+    let mut closed = false;
+    while started.elapsed() < Duration::from_secs(40) {
+        thread::sleep(Duration::from_secs(2));
+        if s.write_all(b"X").is_err() {
+            closed = true;
+            break;
+        }
+        s.set_nonblocking(true).unwrap();
+        let mut b = [0u8; 1];
+        let gone = match s.read(&mut b) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        };
+        s.set_nonblocking(false).unwrap();
+        if gone {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "the gateway kept a trickling request head open");
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(18), "closed too soon: {took:?}");
+}

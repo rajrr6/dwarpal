@@ -66,6 +66,23 @@ pub struct Router {
     routes: Vec<CompiledRoute>,
     /// False when no route matches on host, so lookups skip host work.
     uses_hosts: bool,
+    /// Positions in `routes`, in order, of the routes a path can match,
+    /// by the path's first segment (lower-cased): a route whose prefix
+    /// starts with `/seg` can only match a path whose first segment is
+    /// `seg`. Routes on `/` (and any other) are in every list and in
+    /// `anywhere`. With many routes this saves trying each in turn:
+    /// 2,000 routes cost a third of the throughput before
+    /// (bench/load/extra.py).
+    by_segment: std::collections::HashMap<String, Vec<usize>>,
+    anywhere: Vec<usize>,
+}
+
+/// The first segment of a path or prefix, lower-cased: `api` for
+/// `/api/v1`. `None` for `/` or anything not starting with `/`.
+fn first_segment(p: &str) -> Option<String> {
+    let rest = p.strip_prefix('/')?;
+    let seg = rest.split('/').next().unwrap_or("");
+    (!seg.is_empty()).then(|| seg.to_ascii_lowercase())
 }
 
 impl Router {
@@ -97,9 +114,25 @@ impl Router {
                 .then(a.index.cmp(&b.index))
         });
         let uses_hosts = compiled.iter().any(|r| r.host != HostMatch::Any);
+        let mut by_segment: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut anywhere = Vec::new();
+        for (pos, r) in compiled.iter().enumerate() {
+            match first_segment(&r.prefix) {
+                Some(seg) => by_segment.entry(seg).or_default().push(pos),
+                None => anywhere.push(pos),
+            }
+        }
+        // Each list gets the routes that match anywhere, in their place.
+        for list in by_segment.values_mut() {
+            list.extend(&anywhere);
+            list.sort_unstable();
+        }
         Router {
             routes: compiled,
             uses_hosts,
+            by_segment,
+            anywhere,
         }
     }
 
@@ -116,7 +149,10 @@ impl Router {
             }
         };
         let mut path_matched = false;
-        for r in &self.routes {
+        let candidates = first_segment(path)
+            .and_then(|seg| self.by_segment.get(&seg))
+            .unwrap_or(&self.anywhere);
+        for r in candidates.iter().map(|&i| &self.routes[i]) {
             let path_ok = if r.exact {
                 path.eq_ignore_ascii_case(&r.prefix)
             } else {
@@ -292,6 +328,27 @@ mod tests {
             grpc_json: None,
             kubernetes: None,
         }
+    }
+
+    #[test]
+    fn many_routes_match_as_one_by_one_would() {
+        let mut routes = vec![route("root", "/", None, &[])];
+        for i in 0..500 {
+            routes.push(route(&format!("r{i}"), &format!("/R{i}/"), None, &[]));
+        }
+        routes.push(route("deep", "/r7/deep", None, &[]));
+        routes.push(route("host", "/", Some("api.example.com"), &[]));
+        let r = Router::new(&routes);
+        assert_eq!(r.find("", "GET", "/r7"), RouteMatch::Found(8));
+        assert_eq!(r.find("", "GET", "/R7/x"), RouteMatch::Found(8));
+        assert_eq!(r.find("", "GET", "/r7/deep/x"), RouteMatch::Found(501));
+        assert_eq!(r.find("", "GET", "/r499/"), RouteMatch::Found(500));
+        assert_eq!(r.find("", "GET", "/r500"), RouteMatch::Found(0));
+        assert_eq!(r.find("", "GET", "/"), RouteMatch::Found(0));
+        assert_eq!(
+            r.find("api.example.com", "GET", "/r7"),
+            RouteMatch::Found(502)
+        );
     }
 
     #[test]
