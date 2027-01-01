@@ -530,6 +530,14 @@ impl H2Recv {
         );
         let mut has_length = false;
         let web = self.web.as_ref().map(|(a, ct)| (a.web, ct.as_str()));
+        // A gRPC answer has its status in trailers, which only a chunked
+        // body can carry on, so its length is dropped: NGINX serving a
+        // file as a gRPC answer sends both, and the trailers were lost.
+        let grpc = resp
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"))
+            && !resp.body().is_end_stream();
         if let Some((w, ct)) = web {
             let _ = write!(
                 out,
@@ -542,6 +550,9 @@ impl H2Recv {
                 continue;
             }
             if name == http::header::CONTENT_LENGTH {
+                if grpc {
+                    continue;
+                }
                 has_length = true;
             }
             if hop_by_hop(name.as_str().as_bytes()) || name == http::header::TRANSFER_ENCODING {

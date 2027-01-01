@@ -41,8 +41,22 @@
 //! out, or returns an action that is not valid fails closed (500) unless the
 //! plugin's config says `fail_open`.
 //!
-//! A call that outlives its time limit is not stopped: it runs on until its
-//! fuel is spent. So the gateway runs at most [`max_running`] calls at once,
+//! # Where calls run
+//!
+//! A call first runs on the thread serving the connection, with at most
+//! [`INLINE_FUEL`] of fuel for all the route's plugins together, which
+//! takes well under a millisecond. Most
+//! plugins (header checks and changes) end within that, and handing them
+//! to another thread cost ten times the plugin's own work: about 40 us a
+//! call against 3 us for the example plugin, so plugins ran at 37% of bare
+//! speed (bench/load/extra.py). A call that needs more is run again, from
+//! the start and with all its fuel, on the blocking thread pool. That gives
+//! the same answer, since a plugin has no imports and a fresh instance: it
+//! sees nothing but its input. Counts and logs are kept only for the run
+//! that gave the answer.
+//!
+//! A call on the pool that outlives its time limit is not stopped: it runs
+//! on until its fuel is spent. So the gateway runs at most [`max_running`] calls at once,
 //! counting those. A call past that waits for one to end, within its time
 //! limit, and fails as a timed-out one does if none ends in time. (It used
 //! to fail at once: with 64 clients and 16 slots, 2% of requests got 500
@@ -94,21 +108,24 @@ pub struct OwnedRequest {
 }
 
 impl OwnedRequest {
-    fn run(&self, plugins: &Plugins) -> RequestAction {
+    fn run(&self, plugins: &Plugins, slice: Option<u64>) -> Option<RequestAction> {
         let headers: Vec<(&str, &str)> = self
             .headers
             .iter()
             .map(|(n, v)| (n.as_str(), v.as_str()))
             .collect();
-        plugins.on_request(&RequestView {
-            method: &self.method,
-            path: &self.path,
-            query: self.query.as_deref(),
-            headers: &headers,
-            route: &self.route,
-            consumer: self.consumer.as_deref(),
-            client_ip: &self.client_ip,
-        })
+        plugins.request_chain(
+            &RequestView {
+                method: &self.method,
+                path: &self.path,
+                query: self.query.as_deref(),
+                headers: &headers,
+                route: &self.route,
+                consumer: self.consumer.as_deref(),
+                client_ip: &self.client_ip,
+            },
+            slice,
+        )
     }
 }
 
@@ -122,18 +139,21 @@ pub struct OwnedResponse {
 }
 
 impl OwnedResponse {
-    fn run(&self, plugins: &Plugins) -> ResponseAction {
+    fn run(&self, plugins: &Plugins, slice: Option<u64>) -> Option<ResponseAction> {
         let headers: Vec<(&str, &str)> = self
             .headers
             .iter()
             .map(|(n, v)| (n.as_str(), v.as_str()))
             .collect();
-        plugins.on_response(&ResponseView {
-            route: &self.route,
-            consumer: self.consumer.as_deref(),
-            status: self.status,
-            headers: &headers,
-        })
+        plugins.response_chain(
+            &ResponseView {
+                route: &self.route,
+                consumer: self.consumer.as_deref(),
+                status: self.status,
+                headers: &headers,
+            },
+            slice,
+        )
     }
 }
 
@@ -281,7 +301,53 @@ fn check_removals(h: Vec<String>) -> Result<Vec<String>, String> {
     h.into_iter().map(|n| check_header(&n, None)).collect()
 }
 
-/// The 500 a failed request plugin answers with.
+/// Fuel the plugins on one request or response may use between them on
+/// the thread serving connections, before the call moves to the blocking
+/// pool (see the module docs). A tight loop spends it in 0.13 ms here, and
+/// growing memory by 6 MiB (about as much fuel) takes 0.26 ms.
+pub const INLINE_FUEL: u64 = 100_000;
+
+/// Why one plugin call gave no action.
+enum CallError {
+    /// It used up the inline fuel, with more of its own left: run it again
+    /// on the pool.
+    OutOfSlice,
+    /// It failed: trapped, ran out of its own fuel or memory, or broke the
+    /// ABI.
+    Failed(String),
+}
+
+impl From<String> for CallError {
+    fn from(e: String) -> Self {
+        CallError::Failed(e)
+    }
+}
+
+impl From<&str> for CallError {
+    fn from(e: &str) -> Self {
+        CallError::Failed(e.to_string())
+    }
+}
+
+/// What one chain of calls leaves to count and log once its answer stands.
+#[derive(Default)]
+struct Tally<'a> {
+    calls: Vec<&'a Plugin>,
+    failures: Vec<(&'a Plugin, String)>,
+}
+
+impl Tally<'_> {
+    fn commit(self, on: &str) {
+        for p in self.calls {
+            p.calls.fetch_add(1, Ordering::Relaxed);
+        }
+        for (p, e) in self.failures {
+            p.failures.fetch_add(1, Ordering::Relaxed);
+            eprintln!("dwarpal: plugin '{}' failed on a {on}: {e}", p.name);
+        }
+    }
+}
+
 /// Plugin calls running now, the ones past their time limit included.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
@@ -441,7 +507,27 @@ impl Plugins {
     }
 
     /// Runs one hook of one plugin on `input`; returns its action text.
-    fn call(&self, p: &Plugin, hook: &str, input: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    ///
+    /// With `slice`, the fuel left for the chain this call is in on the
+    /// thread serving connections: the call gets at most that, what it
+    /// uses is taken off, and one that runs out of it (with more of its own)
+    /// is `OutOfSlice`.
+    fn call(
+        &self,
+        p: &Plugin,
+        hook: &str,
+        input: &[u8],
+        slice: Option<&mut u64>,
+    ) -> Result<Option<Vec<u8>>, CallError> {
+        let fuel = slice.as_deref().map_or(p.fuel, |&s| s.min(p.fuel));
+        let capped = fuel < p.fuel;
+        let trap = |what: String, e: wasmi::Error| {
+            if capped && e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) {
+                CallError::OutOfSlice
+            } else {
+                CallError::Failed(format!("{what}: {e}"))
+            }
+        };
         let limits = StoreLimitsBuilder::new()
             .memory_size(p.max_memory)
             .memories(1)
@@ -451,11 +537,26 @@ impl Plugins {
             .build();
         let mut store = Store::new(&self.engine, CallState { limits });
         store.limiter(|s| &mut s.limits);
-        store.set_fuel(p.fuel).map_err(|e| e.to_string())?;
+        store.set_fuel(fuel).map_err(|e| e.to_string())?;
+        let out = self.run_hook(&mut store, p, hook, input, &trap);
+        if let Some(left) = slice {
+            *left -= fuel - store.get_fuel().unwrap_or(0);
+        }
+        out
+    }
+
+    fn run_hook(
+        &self,
+        mut store: &mut Store<CallState>,
+        p: &Plugin,
+        hook: &str,
+        input: &[u8],
+        trap: &dyn Fn(String, wasmi::Error) -> CallError,
+    ) -> Result<Option<Vec<u8>>, CallError> {
         let linker = Linker::<CallState>::new(&self.engine);
         let instance = linker
             .instantiate_and_start(&mut store, &p.module)
-            .map_err(|e| format!("cannot start: {e}"))?;
+            .map_err(|e| trap("cannot start".into(), e))?;
         let memory = instance
             .get_memory(&store, "memory")
             .ok_or("no memory export")?;
@@ -469,21 +570,21 @@ impl Plugins {
         let len = i32::try_from(input.len()).map_err(|_| "input too large")?;
         let ptr = alloc
             .call(&mut store, len)
-            .map_err(|e| format!("dwarpal_alloc: {e}"))?;
+            .map_err(|e| trap("dwarpal_alloc".into(), e))?;
         memory
             .write(&mut store, ptr as u32 as usize, input)
             .map_err(|_| "dwarpal_alloc gave an address outside memory")?;
         let packed = hook_fn
             .call(&mut store, (ptr, len))
-            .map_err(|e| format!("{hook}: {e}"))? as u64;
+            .map_err(|e| trap(hook.into(), e))? as u64;
         if packed == 0 {
             return Ok(None);
         }
         let (out_ptr, out_len) = ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize);
         if out_len > MAX_ACTION {
-            return Err(format!(
+            return Err(CallError::Failed(format!(
                 "action is {out_len} bytes; the most is {MAX_ACTION}"
-            ));
+            )));
         }
         let mut out = vec![0; out_len];
         memory
@@ -527,8 +628,9 @@ impl Plugins {
         })
     }
 
-    /// As `on_request`, on a thread of the blocking pool, so the thread
-    /// serving connections never runs plugin code. A call that takes longer
+    /// As `on_request`, on the calling thread while that takes no more than
+    /// [`INLINE_FUEL`], else on a thread of the blocking pool, so the thread
+    /// serving connections never runs long plugin code. A call that takes longer
     /// than the route's plugins allow counts as failed: it fails closed
     /// unless every plugin on the route fails open.
     pub async fn on_request_away(self: Arc<Self>, req: OwnedRequest) -> RequestAction {
@@ -537,6 +639,9 @@ impl Plugins {
             // No plugin on this route has this hook.
             return RequestAction::default();
         }
+        if let Some(action) = req.run(&self, Some(INLINE_FUEL)) {
+            return action;
+        }
         let route = req.route.clone();
         let me = Arc::clone(&self);
         let deadline = tokio::time::Instant::now() + within;
@@ -544,7 +649,7 @@ impl Plugins {
             Some(slot) => {
                 let job = tokio::task::spawn_blocking(move || {
                     let _slot = slot;
-                    req.run(&me)
+                    req.run(&me, None).expect("no fuel slice on the pool")
                 });
                 match tokio::time::timeout_at(deadline, job).await {
                     Ok(Ok(action)) => Ok(action),
@@ -571,12 +676,16 @@ impl Plugins {
         }
     }
 
-    /// As `on_response`, on a thread of the blocking pool.
+    /// As `on_response`, inline or on the blocking pool as
+    /// `on_request_away` does.
     pub async fn on_response_away(self: Arc<Self>, resp: OwnedResponse) -> ResponseAction {
         let (within, open) = self.budget(&resp.route, false);
         if within.is_zero() {
             // No plugin on this route has this hook.
             return ResponseAction::default();
+        }
+        if let Some(action) = resp.run(&self, Some(INLINE_FUEL)) {
+            return action;
         }
         let route = resp.route.clone();
         let me = Arc::clone(&self);
@@ -585,7 +694,7 @@ impl Plugins {
             Some(slot) => {
                 let job = tokio::task::spawn_blocking(move || {
                     let _slot = slot;
-                    resp.run(&me)
+                    resp.run(&me, None).expect("no fuel slice on the pool")
                 });
                 match tokio::time::timeout_at(deadline, job).await {
                     Ok(Ok(action)) => Ok(action),
@@ -612,10 +721,23 @@ impl Plugins {
     /// the request as the ones before it left it; one that answers stops
     /// the rest.
     pub fn on_request(&self, view: &RequestView<'_>) -> RequestAction {
+        self.request_chain(view, None)
+            .expect("no fuel slice, so never out of it")
+    }
+
+    /// As `on_request`; with `slice`, `None` when a call used up that much
+    /// fuel and the chain must run again without it. Nothing is counted
+    /// then.
+    fn request_chain(
+        &self,
+        view: &RequestView<'_>,
+        mut slice: Option<u64>,
+    ) -> Option<RequestAction> {
         let mut action = RequestAction::default();
         if !self.applies_to(view.route) {
-            return action;
+            return Some(action);
         }
+        let mut tally = Tally::default();
         let mut headers: Vec<(String, String)> = view
             .headers
             .iter()
@@ -637,22 +759,23 @@ impl Plugins {
                 "client_ip": view.client_ip,
             })
             .to_string();
-            p.calls.fetch_add(1, Ordering::Relaxed);
             let result = self
-                .call(p, "dwarpal_on_request", input.as_bytes())
-                .and_then(|out| parse_request_action(out.as_deref()));
+                .call(p, "dwarpal_on_request", input.as_bytes(), slice.as_mut())
+                .and_then(|out| Ok(parse_request_action(out.as_deref())?));
+            tally.calls.push(p);
             let step = match result {
                 Ok(step) => step,
-                Err(e) => {
-                    p.failures.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("dwarpal: plugin '{}' failed on a request: {e}", p.name);
+                Err(CallError::OutOfSlice) => return None,
+                Err(CallError::Failed(e)) => {
+                    tally.failures.push((p, e));
                     if p.fail_open {
                         continue;
                     }
-                    return RequestAction {
+                    tally.commit("request");
+                    return Some(RequestAction {
                         respond: Some(failure()),
                         ..RequestAction::default()
-                    };
+                    });
                 }
             };
             for name in &step.remove_headers {
@@ -672,19 +795,32 @@ impl Plugins {
             }
             if step.respond.is_some() {
                 action.respond = step.respond;
-                return action;
+                tally.commit("request");
+                return Some(action);
             }
         }
-        action
+        tally.commit("request");
+        Some(action)
     }
 
     /// Runs every plugin on the response's route, in reverse config order,
     /// so the first plugin is outermost on both sides.
     pub fn on_response(&self, view: &ResponseView<'_>) -> ResponseAction {
+        self.response_chain(view, None)
+            .expect("no fuel slice, so never out of it")
+    }
+
+    /// As `on_response`, with a fuel slice as `request_chain` has.
+    fn response_chain(
+        &self,
+        view: &ResponseView<'_>,
+        mut slice: Option<u64>,
+    ) -> Option<ResponseAction> {
         let mut action = ResponseAction::default();
         if !self.applies_to(view.route) {
-            return action;
+            return Some(action);
         }
+        let mut tally = Tally::default();
         let mut headers: Vec<(String, String)> = view
             .headers
             .iter()
@@ -703,22 +839,23 @@ impl Plugins {
                 "headers": headers,
             })
             .to_string();
-            p.calls.fetch_add(1, Ordering::Relaxed);
             let result = self
-                .call(p, "dwarpal_on_response", input.as_bytes())
-                .and_then(|out| parse_response_action(out.as_deref()));
+                .call(p, "dwarpal_on_response", input.as_bytes(), slice.as_mut())
+                .and_then(|out| Ok(parse_response_action(out.as_deref())?));
+            tally.calls.push(p);
             let (set, remove) = match result {
                 Ok(step) => step,
-                Err(e) => {
-                    p.failures.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("dwarpal: plugin '{}' failed on a response: {e}", p.name);
+                Err(CallError::OutOfSlice) => return None,
+                Err(CallError::Failed(e)) => {
+                    tally.failures.push((p, e));
                     if p.fail_open {
                         continue;
                     }
-                    return ResponseAction {
+                    tally.commit("response");
+                    return Some(ResponseAction {
                         fail: true,
                         ..ResponseAction::default()
-                    };
+                    });
                 }
             };
             for name in remove {
@@ -733,7 +870,8 @@ impl Plugins {
                 action.set_headers.push((name, value));
             }
         }
-        action
+        tally.commit("response");
+        Some(action)
     }
 }
 
@@ -1121,6 +1259,127 @@ mod tests {
             assert!(a.respond.is_none());
         }
         assert_eq!(p.summary().1, 0);
+    }
+
+    /// A request hook that spends `work` (a loop of `spin` turns, then
+    /// `grow` pages of memory) before it sets `x-done: 1`.
+    fn slow(spin: u32, grow: u32) -> String {
+        let action = r#"{"set_headers":[["x-done","1"]]}"#;
+        format!(
+            r#"(module
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{}")
+  (func (export "dwarpal_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "dwarpal_on_request") (param i32 i32) (result i64) (local $i i32)
+    (local.set $i (i32.const {spin}))
+    (block $out (loop $l
+      (br_if $out (i32.eqz (local.get $i)))
+      (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+      (br $l)))
+    (if (i32.eq (memory.grow (i32.const {grow})) (i32.const -1)) (then unreachable))
+    (i64.const {})))"#,
+            action.replace('"', "\\\""),
+            action.len()
+        )
+    }
+
+    fn owned(route: &str) -> OwnedRequest {
+        OwnedRequest {
+            method: "GET".into(),
+            path: "/orders".into(),
+            route: route.into(),
+            client_ip: "127.0.0.1".into(),
+            ..OwnedRequest::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_past_the_inline_fuel_run_again_on_the_pool() {
+        let quick = fixed(Some(r#"{"set_headers":[["x-quick","1"]]}"#), None);
+        let mut big = cfg("grows", &[], false);
+        big.fuel = 10_000_000;
+        big.max_memory_mb = 16;
+        let mut long = cfg("spins", &[], false);
+        long.fuel = 10_000_000;
+        let p = Arc::new(
+            load(&[
+                (cfg("quick", &[], false), quick),
+                (long, slow(1_000_000, 0)),
+                // 12.5 MiB of memory costs 200,000 fuel: past the inline
+                // fuel, which must not read as the memory cap (memory.grow
+                // giving -1).
+                (big, slow(0, 200)),
+            ])
+            .unwrap(),
+        );
+        // Too much for the thread serving connections...
+        assert!(
+            p.request_chain(&request("any", &[]), Some(INLINE_FUEL))
+                .is_none()
+        );
+        assert!(
+            p.plugins
+                .iter()
+                .all(|p| p.calls.load(Ordering::Relaxed) == 0)
+        );
+        // ...so it runs on the pool and gets the same answer.
+        let a = Arc::clone(&p).on_request_away(owned("any")).await;
+        assert!(a.respond.is_none(), "{a:?}");
+        assert_eq!(
+            a.set_headers,
+            [
+                ("x-quick".into(), "1".into()),
+                ("x-done".into(), "1".into())
+            ]
+        );
+        let (info, timeouts) = p.summary();
+        assert_eq!(timeouts, 0);
+        for i in info {
+            assert_eq!(
+                (i.name.as_str(), i.calls, i.failures),
+                (i.name.as_str(), 1, 0)
+            );
+        }
+
+        // The inline fuel is for the whole chain: each of these fits in
+        // it alone, but not all four together.
+        let one = |n| (cfg(n, &[], false), slow(12_000, 0));
+        let p = Arc::new(load(&[one("a")]).unwrap());
+        let mut left = INLINE_FUEL;
+        assert!(
+            p.call(&p.plugins[0], "dwarpal_on_request", b"{}", Some(&mut left))
+                .is_ok()
+        );
+        let used = INLINE_FUEL - left;
+        assert!(used > INLINE_FUEL / 4 && used < INLINE_FUEL / 2, "{used}");
+        assert!(
+            p.request_chain(&request("any", &[]), Some(INLINE_FUEL))
+                .is_some()
+        );
+        let p = Arc::new(load(&[one("a"), one("b"), one("c"), one("d")]).unwrap());
+        assert!(
+            p.request_chain(&request("any", &[]), Some(INLINE_FUEL))
+                .is_none()
+        );
+        let a = Arc::clone(&p).on_request_away(owned("any")).await;
+        assert_eq!(a.set_headers, [("x-done".into(), "1".into())]);
+
+        // A short call stays inline and is counted once.
+        let p = Arc::new(load(&[(cfg("short", &[], false), slow(100, 1))]).unwrap());
+        assert!(
+            p.request_chain(&request("any", &[]), Some(INLINE_FUEL))
+                .is_some()
+        );
+        let a = Arc::clone(&p).on_request_away(owned("any")).await;
+        assert_eq!(a.set_headers, [("x-done".into(), "1".into())]);
+        assert_eq!(p.summary().0[0].calls, 2);
+
+        // One that runs out of its own fuel still fails, once.
+        let p = Arc::new(load(&[(cfg("spins", &[], false), slow(u32::MAX, 0))]).unwrap());
+        let a = Arc::clone(&p).on_request_away(owned("any")).await;
+        assert_eq!(a.respond.map(|r| r.status), Some(500));
+        let i = &p.summary().0[0];
+        assert_eq!((i.calls, i.failures), (1, 1));
     }
 
     #[test]

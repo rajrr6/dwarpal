@@ -940,9 +940,12 @@ timeout_ms = 1000       # longest wait for one call; past it the call has failed
 - A call that traps, runs out of fuel or memory, takes longer than
   `timeout_ms`, or returns an action that is not valid fails closed with 500
   unless `fail_open = true`.
-- Calls run on a pool of threads of their own, never on the threads that
-  serve connections, so a slow plugin holds only the request it is working
-  on.
+- A call starts on the thread serving the connection, with a small slice
+  of fuel (100,000 for all the route's plugins together, well under a
+  millisecond). Most plugins end within it. One that needs more runs again
+  from the start on a pool of threads of its own, so a slow plugin holds
+  only the request it is working on. Since a plugin sees nothing but its
+  input, the second run gives the same answer.
 - Plugins may not touch framing or connection headers (`content-length`,
   `transfer-encoding`, `host`, …), and a path they set must be a plain,
   canonical path.

@@ -286,6 +286,35 @@ plugin). 2027-01-01, same 4 vCPU cloud container, single runs of 10 s.
 - gRPC carries the cost of HTTP/2 on both sides and of framing each
   answer's trailers.
 
+**Later the same day: plugins and gRPC.** Results in
+`results/2027-01-01-cloud-4vcpu-plugins-grpc/`.
+
+| | Before | After |
+|---|---:|---:|
+| WebAssembly plugin (security-headers) | 37,065/s, 42% of nothing on, 236 MiB | 91,927/s, 79%, 40 MiB |
+| gRPC, h2load, 10 calls at once per connection | 63,600/s (3 runs) | 71,800/s (3 runs); NGINX alone: 72,130/s |
+
+- **Plugins**: the plugin itself took 3 us a call, but handing the call to
+  the blocking pool and back took 40 us. A call now starts on the serving
+  thread with a slice of fuel (`plugins::INLINE_FUEL`, 100,000 for the
+  route's plugins together, at most about 0.3 ms); only one that needs more
+  runs again on the pool. The pool's threads were also most of the memory.
+- **gRPC was not being measured**: the route's prefix `/grpc.` never
+  matched `/grpc.Echo/Say` (prefixes match whole path segments), so the
+  41% was the gateway answering "no route" (HTTP 200, `grpc-status: 12`),
+  and the NGINX stand-in answered POST with 405. Both are fixed here.
+- That showed a real bug: when an HTTP/2 upstream sent a gRPC answer with a
+  `content-length` (NGINX serving a file does), the core engine framed it
+  by length and dropped the trailers, so the client never got
+  `grpc-status`. A gRPC answer is now always chunked. Test:
+  `tests/grpc.rs` (`/test.Echo/Sized`).
+- The oha row (about 45-50k/s) is oha's own HTTP/2 client limit on one
+  CPU; h2load is the fair measure. Through the gateway, gRPC now runs level
+  with NGINX answering the calls itself (the upstream, on one CPU, is the
+  limit here). The gateway's CPU went to copying each call's large task
+  state when it was spawned and finished (7% in perf); that state is now
+  boxed: +13%.
+
 ### Several gateways
 
 Site main: gateways main1 and main2 with one Redis; site dr: gateway dr1
