@@ -317,3 +317,12 @@ td button + button { margin-left: 6px; }
 .meter > span.warn { background: var(--warn); }
 .meter > span.bad { background: var(--bad); }
 .slo-chart svg { border: none; box-shadow: none; }
+
+/* History integrity check */
+.notice.chain { margin: 0 0 16px; }
+.notice.chain.good { border-left-color: var(--good); }
+.notice.chain.warnbox { border-left-color: var(--warn); }
+.notice.chain.badbox { border-left-color: var(--bad); background: var(--bad-soft); }
+.notice.chain.badbox strong { color: var(--bad); }
+.notice.chain .hash { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; color: var(--fg); }
+.notice.chain .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
