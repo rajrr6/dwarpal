@@ -284,6 +284,7 @@
     delete_alert_rule: "Deleted alert rule", test_alert: "Sent test alert", put_attack_detection: "Changed attack detection",
     delete_attack_detection: "Turned off attack detection", block_ip: "Blocked address", unblock_ip: "Unblocked address",
     put_user: "Saved user", delete_user: "Removed user", reload: "Reloaded config",
+    start: "Gateway started", redeem: "Redeemed portal invite", rotate: "Rotated portal key",
   };
   let who = "";
 
@@ -308,7 +309,7 @@
     const tw = make("div", null, "table-wrap scroll");
     const t = make("table");
     const head = make("tr");
-    for (const h of ["Time (UTC)", "Who", "What", "On", "Result", "Detail"]) head.appendChild(make("th", h));
+    for (const h of ["#", "Time (UTC)", "Who", "What", "On", "Result", "Detail"]) head.appendChild(make("th", h));
     const thead = make("thead");
     thead.appendChild(head);
     const tbody = make("tbody");
@@ -317,15 +318,90 @@
     const rows = log.filter((e) => (!who || e.user === who) &&
       (!state.project || (e.projects || []).includes(state.project)));
     fill(tbody, rows, (tr, e) => {
+      const n = cell(tr, e.seq || "", "muted small");
+      if (e.hash) n.title = "hash " + e.hash + "\nprev " + e.prev;
       cell(tr, e.ts.slice(0, 19).replace("T", " "));
-      cell(tr, e.user || "unknown", e.user ? "" : "muted");
+      cell(tr, e.user || (e.action === "start" ? "gateway" : "unknown"), e.user ? "" : "muted");
       cell(tr, ACTIONS[e.action] || e.action);
       cell(tr, e.target);
       cell(tr, e.ok ? "done" : "failed", e.ok ? "ok" : "bad");
       cell(tr, e.detail, "muted small");
     });
     const empty = rows.length ? null : make("p", "Nothing yet.", "muted");
-    body.replaceChildren(filters, tw, ...(empty ? [empty] : []));
+    const check = make("div", null, "notice chain");
+    body.replaceChildren(check, filters, tw, ...(empty ? [empty] : []));
+    integrity(check);
+  }
+
+  // The hash chain behind the history: whether every entry still links to
+  // the one before it, and where the chain ends. Only for people who see
+  // every project, since the chain holds all of them.
+  async function integrity(box) {
+    if (!(state.me && state.me.permissions.all.includes("audit"))) {
+      box.className = "notice chain";
+      box.replaceChildren(make("strong", "Tamper-evident history"),
+        make("p", "Each entry is chained to the one before it. Checking the whole chain needs the Auditor role or higher on all projects."));
+      return;
+    }
+    box.replaceChildren(make("p", "Checking the history…", "muted"));
+    let v;
+    try { v = await api("GET", "audit/verify"); } catch (e) { box.replaceChildren(make("p", e.message, "error")); return; }
+    const r = v.report;
+    const cap = (t) => (t ? t[0].toUpperCase() + t.slice(1) : "");
+    const title = make("strong");
+    const lines = [];
+    if (r.status === "intact") {
+      box.className = "notice chain good";
+      title.textContent = "History intact: " + r.entries.toLocaleString() + " entries check out";
+      lines.push(r.from_start ? "Every entry since the first one links to the one before it, and the file ends where the gateway last wrote."
+        : "Every entry from number " + r.first_seq + " links to the one before it. Older entries are in a rotated file or were dropped from memory.");
+    } else if (r.status === "unverified") {
+      box.className = "notice chain warnbox";
+      title.textContent = "History can't be checked";
+      lines.push(cap(r.problem) + ".");
+    } else {
+      box.className = "notice chain badbox";
+      title.textContent = "History was tampered with";
+      lines.push(cap(r.problem) + (r.broken_line ? " (line " + r.broken_line + ")" : "") + ".");
+      lines.push("Compare with the copy in the gateway's standard output logs, which are kept elsewhere.");
+    }
+    if (v.at_start && v.at_start.status !== "intact" && v.at_start.problem !== r.problem) lines.push("At start the file was " + v.at_start.status + ": " + v.at_start.problem);
+    if (r.unchained) lines.push(r.unchained + " older lines are from before the chain was turned on and aren't protected.");
+    const how = [v.file ? "kept in a file" : "kept in memory only (set admin.audit_file to keep it across restarts)",
+      v.keyed ? "hashes keyed with secret " + v.key_id : "plain SHA-256 (set admin.audit_key_env so a rewritten file can't pass)"];
+    lines.push("Storage: " + how.join("; ") + ".");
+    const head = make("p", null, "small");
+    head.append("Latest entry " + v.seq + ", hash ");
+    const code = make("span", v.head.slice(0, 16) + "…", "hash");
+    code.title = v.head;
+    head.append(code, ". Write it down somewhere else to prove later that nothing after it was cut off.");
+    const actions = make("div", null, "actions");
+    const again = make("button", "Check again", "secondary");
+    again.addEventListener("click", () => integrity(box));
+    const copy = make("button", "Copy hash", "secondary");
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(v.head); toast("Copied the latest hash."); } catch (_) { toast("Could not copy.", true); }
+    });
+    const dl = make("button", "Download history", "secondary");
+    dl.addEventListener("click", download);
+    actions.append(again, copy, dl);
+    box.replaceChildren(title, ...lines.map((t) => make("p", t)), head, actions);
+  }
+
+  async function download() {
+    try {
+      const res = await fetch("/api/audit/export", { headers: { authorization: "Bearer " + state.token } });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const url = URL.createObjectURL(await res.blob());
+      const a = make("a");
+      a.href = url;
+      a.download = "dwarpal-history-" + new Date().toISOString().slice(0, 10) + ".jsonl";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast("Downloaded. Check it with: dwarpal audit verify --file " + a.download);
+    } catch (e) { toast(e.message, true); }
   }
 
   window.dwarpalPages = window.dwarpalPages || {};

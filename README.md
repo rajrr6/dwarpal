@@ -207,7 +207,7 @@ with its `sha256` line (see the commented-out section in the example), and open
 | Reliability | each reliability target's error budget left, share of good requests, burn rates over 5 min to 3 days, when the budget runs out at the last hour's rate and a chart of the budget over the window; add, edit and delete targets; the last 100 warnings with how their email went |
 | Settings | version, config file path, reload from file, metrics, tracing, the rate-limit store and every certificate with its names and dates |
 | Users | who may use the dashboard, with a role on all projects or per project; add, change and remove people |
-| History | who changed what, including sign-ins and refused changes, filterable by person |
+| History | who changed what, including sign-ins and refused changes, filterable by person; a check that the history is intact (hash chain), its latest hash and a download |
 
 ### Users, roles and sign-in
 
@@ -306,6 +306,53 @@ Security notes:
   `allow_remote = true` in `[admin]` to accept plain HTTP behind a trusted
   private network or a TLS proxy.
 
+### Tamper-evident history
+
+Every entry in the change history (a change, a sign-in, a refused change,
+a portal invite redeemed, a gateway start) is numbered and carries the
+hash of the entry before it and its own hash. Changing, deleting,
+reordering or inserting a line anywhere breaks the chain from there on,
+and the History tab, `GET /api/audit/verify` and `dwarpal audit verify`
+say which entry.
+
+```toml
+[admin]
+audit_file = "/var/lib/dwarpal/audit.jsonl"   # keep it across restarts
+audit_key_env = "DWARPAL_AUDIT_KEY"           # 32+ byte secret: HMAC instead of plain SHA-256
+```
+
+- **Plain SHA-256** catches edits by anyone who doesn't bother to
+  recompute the hashes. **With `audit_key_env`** each hash is an
+  HMAC-SHA256 with a secret the gateway holds, so someone who can write
+  the file still can't make a changed history check out. Keep the secret
+  in a secret store, not on the same disk.
+- **Lines cut off the end, or the file swapped whole**, are caught while
+  the gateway runs: it remembers the last entry it wrote and compares.
+  After a restart, compare with a hash you wrote down (the History tab
+  shows the latest and copies it) using `--head`, or with the copy of
+  every entry that goes to standard output: each `admin_audit` and
+  `portal_audit` line there carries the same `seq` and `hash`, and a log
+  collector keeps it off the machine.
+- Only people with the Auditor role or higher **on all projects** can
+  check or download the whole chain, since it holds every project's
+  entries; project users still see their projects' history.
+- Lines from before this feature are counted as unchained and aren't
+  protected; the chain starts after them. To rotate the file, move it
+  away and restart: the new file starts a new chain. When you change the
+  key, rotate the file too and keep the old one with its old key.
+
+Check a copy offline (exit 0 intact, 1 broken, 3 signed with a key it
+wasn't given):
+
+```sh
+DWARPAL_AUDIT_KEY=... dwarpal audit verify --config gateway.toml
+dwarpal audit verify --file audit.jsonl --key-env DWARPAL_AUDIT_KEY --head 1fc6775a...
+```
+
+An entry's hash is SHA-256 (or HMAC-SHA256) of the line's JSON object
+without its `hash` field, keys in sorted order, as the gateway wrote it,
+so any language can check it.
+
 ### Admin API
 
 | Method and path | Does |
@@ -340,7 +387,9 @@ Security notes:
 | `GET /api/secrets` / `POST /api/secrets/refresh` | where each `[secrets.env]` entry comes from, its version, last fetch and error (never values) / fetch them all now and apply any change (Owner) |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
 | `GET /api/users` / `PUT /api/users/{email}` / `DELETE` | list / add or change (`{"name"?, "role"?, "projects"?}`) / remove dashboard users |
-| `GET /api/audit` | who changed what, newest first (Auditor, Security, Admin and Owner). Kept in memory (the last 2,000) and printed to stdout; set `[admin] audit_file = "/var/lib/dwarpal/audit.jsonl"` to also append each entry to a file (owner-only) that is read back at start, so history outlives a restart |
+| `GET /api/audit` | who changed what, newest first (Auditor, Security, Admin and Owner). Kept in memory (the last 2,000) and printed to stdout; set `[admin] audit_file = "/var/lib/dwarpal/audit.jsonl"` to also append each entry to a file (owner-only) that is read back at start, so history outlives a restart. Each entry has `seq`, `prev` and `hash` (see Tamper-evident history) |
+| `GET /api/audit/verify` | checks the whole hash chain now: `report.status` is `intact`, `broken` or `unverified`, with the entry and line of the first problem, plus the latest `seq` and `head` hash and how the history is kept (Auditor or higher on all projects) |
+| `GET /api/audit/export` | the whole history as written, one JSON object per line, for `dwarpal audit verify` (Auditor or higher on all projects) |
 | `POST /api/logout` | end a sign-in session |
 
 A call the caller's role doesn't allow gets `403` with the permission it
@@ -965,6 +1014,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
+| | `audit_file` | append the change history to this file (owner-only), read back at start |
+| | `audit_key_env` | environment variable with a secret of 32 bytes or more; the history's hashes become HMACs with it (see Tamper-evident history) |
 | `[[admin.user]]` | `email`, `name`, `role`, `projects`, `token_sha256` | people who may use the dashboard, with a role on all projects and/or per project (see Users, roles and sign-in) |
 | `[admin.sso]` | `label`, `issuer`, `client_id`, `client_secret_file`, `redirect_url`, `allowed_domains`, `trust_unverified_email` | sign-in through an OpenID Connect provider such as Google |
 | `[admin.tls]` | `cert_file`, `key_file` | serve the admin API and dashboard over HTTPS with these PEM files, reloaded when they change |

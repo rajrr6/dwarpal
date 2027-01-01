@@ -37,6 +37,9 @@ USAGE:
     dwarpal secrets check --config <file>
                                        Fetch each [secrets.env] entry and show where
                                        it came from (never its value)
+    dwarpal audit verify [--config <file>] [--file <history.jsonl>] [--head <hash>]
+                                       Check the change history's hash chain; the key
+                                       comes from admin.audit_key_env or --key-env <var>
 ";
 
 /// Pingora TLS settings that take their certificate from `certs`, which
@@ -91,6 +94,7 @@ fn main() -> ExitCode {
         }
         Some("cluster") => cluster_command(&args),
         Some("secrets") => secrets_command(&args),
+        Some("audit") => audit_command(&args),
         Some("hash-key") => {
             let mut key = String::new();
             if std::io::stdin().read_to_string(&mut key).is_err() {
@@ -121,6 +125,91 @@ fn main() -> ExitCode {
             eprint!("{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// `dwarpal audit verify`: checks a history file offline, for example a
+/// copy taken off the machine. Exits 0 when intact, 1 when broken, 3 when
+/// entries are signed with a key it wasn't given.
+fn audit_command(args: &[String]) -> ExitCode {
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    if args.get(1).map(String::as_str) != Some("verify") {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let admin = match config_path(args) {
+        Some(p) => match Config::from_file(&p) {
+            // The key may come from Vault or a cloud key service.
+            Ok(cfg) if cfg.secrets.is_some() => {
+                if let Err(e) = dwarpal::secrets::load(cfg.secrets.as_ref()) {
+                    eprintln!("dwarpal: {e}");
+                    return ExitCode::from(3);
+                }
+                cfg.admin
+            }
+            Ok(cfg) => cfg.admin,
+            Err(e) => {
+                eprintln!("dwarpal: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    let Some(file) = flag("--file").or_else(|| admin.as_ref().and_then(|a| a.audit_file.clone()))
+    else {
+        eprintln!("dwarpal: give --file, or --config with admin.audit_file set");
+        return ExitCode::from(2);
+    };
+    let key_env =
+        flag("--key-env").or_else(|| admin.as_ref().and_then(|a| a.audit_key_env.clone()));
+    let key = match key_env.as_deref().map(dwarpal::audit::ChainKey::from_env) {
+        Some(Ok(k)) => Some(k),
+        Some(Err(e)) => {
+            eprintln!("dwarpal: {e}");
+            return ExitCode::from(2);
+        }
+        None => None,
+    };
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("dwarpal: cannot read {file}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let head = flag("--head");
+    let r = dwarpal::audit::verify(text.lines(), key.as_ref(), head.as_deref());
+    println!("history: {}", r.status);
+    println!(
+        "entries: {} chained, {} from before the chain",
+        r.entries, r.unchained
+    );
+    if let (Some(a), Some(b)) = (r.first_seq, r.last_seq) {
+        let start = if r.from_start {
+            "the start"
+        } else {
+            "a rotated file"
+        };
+        println!("range:   {a} to {b}, from {start}");
+    }
+    if let Some(h) = &r.head {
+        println!("head:    {h}");
+    }
+    if let Some(k) = &r.key_id {
+        println!("key:     {k}");
+    }
+    if let Some(p) = &r.problem {
+        println!("problem: {p}");
+    }
+    match r.status {
+        "intact" => ExitCode::SUCCESS,
+        "unverified" => ExitCode::from(3),
+        _ => ExitCode::from(1),
     }
 }
 

@@ -656,6 +656,52 @@ async fn the_audit_history_names_who_did_what() {
     );
 }
 
+#[tokio::test]
+async fn the_history_is_a_hash_chain_all_project_auditors_can_check() {
+    let a = app();
+    let r = call(
+        &a,
+        &tok("ed"),
+        "PUT",
+        "/api/routes/chained",
+        route("chained", "pay-up", "pay"),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let log = json_of(&call(&a, &tok("aud"), "GET", "/api/audit", Value::Null).await);
+    let newest = &log.as_array().unwrap()[0];
+    assert!(newest["seq"].as_u64().unwrap() >= 1);
+    assert_eq!(newest["hash"].as_str().unwrap().len(), 64);
+    assert_eq!(newest["prev"].as_str().unwrap().len(), 64);
+
+    let v = json_of(&call(&a, &tok("aud"), "GET", "/api/audit/verify", Value::Null).await);
+    assert_eq!(v["report"]["status"], "intact", "{v}");
+    assert!(v["report"]["entries"].as_u64().unwrap() >= 1);
+    assert_eq!(v["file"], false);
+
+    let r = call(&a, &tok("aud"), "GET", "/api/audit/export", Value::Null).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.content_type, "application/x-ndjson");
+    let text = String::from_utf8(r.body).unwrap();
+    assert_eq!(
+        dwarpal::audit::verify(text.lines(), None, None).status,
+        "intact"
+    );
+
+    // A project Admin sees their projects' history but not the whole
+    // chain, which holds every project's entries.
+    for path in ["/api/audit/verify", "/api/audit/export"] {
+        assert_eq!(
+            call(&a, &tok("pam"), "GET", path, Value::Null).await.status,
+            403
+        );
+        assert_eq!(
+            call(&a, &tok("vic"), "GET", path, Value::Null).await.status,
+            403
+        );
+    }
+}
+
 // ---- sign-in through a stand-in OpenID Connect provider ------------------
 
 /// A tiny OIDC provider: discovery, keys and a token endpoint that hands
