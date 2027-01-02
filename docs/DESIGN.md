@@ -316,6 +316,82 @@ each piece through a flushed brotli or gzip encoder and sends it chunked
 compression module, gzip only (its brotli stream is never finished), and
 the same decision turns it off again for an answer it shouldn't touch.
 
+### Body and query transforms
+
+A route's `request_transform` and `response_transform` are compiled once
+per config into a `transform::Transform` (`src/transform.rs`): paths
+parsed into steps, values turned into the module's own JSON type, and the
+`$header.` and `$query.` names the rules use listed, so a request keeps
+only those. A route without transform blocks has `None` there and pays
+nothing: no body is held, no extra header is looked at. Counters live in a
+map by route name, fetched when the config is built, so they survive
+reloads and a request only bumps an atomic.
+
+The JSON type keeps an object's keys in order and a number's text as
+written (serde_json without `preserve_order` and `arbitrary_precision`
+would sort keys and round big numbers), with a depth limit of 128. An
+object that repeats a key is refused as not valid: a path follows one
+copy, and an upstream that keeps the last (as serde_json does) would read
+another, so a `remove` or `set` could miss what the upstream sees. Rules
+run remove, rename, set, add; a rename checks first that its new path can
+be reached, so a value is never dropped.
+
+A parsed body takes many times its text (a 32-byte node for 2 bytes of
+`[0,0,...]`, three times over while a vector doubles), so the parser
+charges a request body's nodes and strings to the gateway-wide body
+budget (`signing::reserve_body`, 256 MiB, shared with `sign_body`,
+idempotency and OpenAPI bodies) in 256 KiB steps as it builds; when the
+budget is full the request gets 503. Answers are not charged. A budget
+that clients can fill (slow uploads reserve room before they are read)
+must never switch an answer's rules off, and refusing would not work
+either: Pingora has sent the head before the body is parsed. So an
+answer is always held and transformed, bounded per answer by its
+`max_bytes` (at most `max_body_bytes`). Whether it passes unchanged
+depends only on the answer itself: not JSON, compressed, too large,
+invalid. Two copies a transformed request makes are not charged either,
+each bounded by the request cap: the client's body, kept for the
+idempotency fingerprint, and the rewritten body.
+
+Idempotency keys are fingerprinted on the client's body and target, before
+the transform (core keeps the target from before the query rules and a
+copy of the body; Pingora keeps a copy of the body and already uses the
+client's URI), since a rule may put in a value that differs per request
+such as `$request_id`; the signature still covers the rewritten request.
+The engines already differed here, and still do: core fingerprints the
+target after `strip_prefix` and `rewrite` (as it did before transforms),
+Pingora the client's URI. Both are stable across retries.
+
+Requests: right after request header rules (so after sign-in, the OpenAPI
+check and plugins), the query rules rewrite the upstream target's query,
+after `strip_prefix` and `rewrite`. A JSON request body makes the request
+one the gateway holds whole. The core engine reads it in `body_gate`, the
+same place `sign_body`, idempotency and OpenAPI bodies are read, with the
+transform's cap joining theirs, and writes the head again with the new
+length; signing and the idempotency fingerprint see the rewritten body.
+Pingora reads it in `request_filter` with replay buffering on (so at most
+64 KiB, the replay buffer), keeps the result in `read_body` for signing
+and idempotency, and `request_body_filter` sends it in place of the
+client's at the end of the body, with `content-length` set in
+`upstream_request_filter`.
+
+Answers: the decision is made on the head (status, type, coding, length).
+The core engine reads the body into its upstream buffer after the head
+without taking it (`hold_body`), so an answer that grows past the cap, or
+isn't valid JSON, is then sent from that buffer as if nothing had
+happened. A rewritten one gets a new head in the buffer (new length, no
+chunking, weak ETag), parsed again, so the OpenAPI answer check, the
+cache recorder, idempotency, compression and HTTP/1.1, HTTP/2 and HTTP/3
+writers all carry on unchanged with the new answer. Pingora decides in
+`upstream_response_filter`, drops `content-length` (the head goes before
+the body) and holds the pieces in `upstream_response_body_filter`, before
+the cache, idempotency and OpenAPI taps there and before the compression
+module, releasing what it holds as it is once it passes the cap. Pingora
+hands an HTTP/2 upstream's body on without an end mark when trailers
+follow, so a held answer could be lost there; config refuses a
+`response_transform` to an `http2` upstream on that engine. Routes with a
+response transform drop `accept-encoding` upstream so answers come back
+unencoded; compressed ones are passed on and counted.
+
 ### Health checks
 
 Each upstream with `health_check_interval_secs` above 0 is checked in the

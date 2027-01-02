@@ -2289,6 +2289,46 @@ key_env = "SURELY_NOT_SET_KEY"
         );
         assert_eq!(a.shared.current().cfg.routes.len(), 2);
 
+        // Body and query transforms go in and come back like the other
+        // route settings; bad ones are refused and change nothing.
+        let tx = r#"{"name":"tx","path_prefix":"/tx","upstream":"v",
+            "request_transform":{"query":{"set":{"a":"1"}},"json":{"remove":["card.cvv"]}},
+            "response_transform":{"max_bytes":100,"json":{"rename":{"id":"order_id"},"set":{"n":[1,{"k":true}]}}}}"#;
+        assert_eq!(
+            a.handle(req("PUT", "/api/routes/tx", tx, Some(TOKEN), "1.1.1.1"))
+                .await
+                .status,
+            200
+        );
+        let c = body(
+            &a.handle(req("GET", "/api/config", "", Some(TOKEN), "1.1.1.1"))
+                .await,
+        );
+        let got = c["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "tx")
+            .cloned()
+            .unwrap();
+        assert_eq!(got["request_transform"]["json"]["remove"][0], "card.cvv");
+        assert_eq!(got["request_transform"]["query"]["set"]["a"], "1");
+        assert_eq!(got["response_transform"]["max_bytes"], 100);
+        assert_eq!(got["response_transform"]["json"]["set"]["n"][1]["k"], true);
+        assert!(a.shared.current().transforms[2].is_some());
+        let bad = r#"{"name":"tx","path_prefix":"/tx","upstream":"v","request_transform":{"json":{"remove":["a..b"]}}}"#;
+        let r = a
+            .handle(req("PUT", "/api/routes/tx", bad, Some(TOKEN), "1.1.1.1"))
+            .await;
+        assert_eq!(r.status, 400);
+        assert!(body(&r)["message"].as_str().unwrap().contains("'a..b'"));
+        assert_eq!(
+            a.handle(req("DELETE", "/api/routes/tx", "", Some(TOKEN), "1.1.1.1"))
+                .await
+                .status,
+            200
+        );
+
         // Name in the URL and body must agree.
         assert_eq!(
             a.handle(req("PUT", "/api/routes/x", route, Some(TOKEN), "1.1.1.1"))

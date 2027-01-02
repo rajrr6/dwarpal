@@ -70,6 +70,8 @@ pub struct Runtime {
     /// Each route's request shaping, by route index; `None` for a route
     /// without any.
     pub shapes: Vec<Option<crate::shaping::Shape>>,
+    /// Each route's query and JSON body transforms (`None`: it has none).
+    pub transforms: Vec<Option<crate::transform::Transform>>,
     /// Each route's OpenAPI check, by route index; `None` for a route
     /// without one.
     pub openapi: Vec<Option<crate::openapi::Validator>>,
@@ -196,6 +198,12 @@ impl Runtime {
             .map(crate::shaping::Shape::build)
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
+        let transforms = cfg
+            .routes
+            .iter()
+            .map(crate::transform::Transform::build)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)?;
         let crate::openapi::Built {
             specs: openapi_specs,
             routes: openapi,
@@ -246,6 +254,7 @@ impl Runtime {
             log_sinks,
             ip_rules,
             shapes,
+            transforms,
             openapi,
             openapi_specs,
             grpc_json,

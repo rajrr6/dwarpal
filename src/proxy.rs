@@ -124,6 +124,18 @@ pub struct Ctx {
     web_bridge: bool,
     web_text: Option<crate::grpc::TextDecoder>,
     web_answer: Option<crate::grpc::WebAnswer>,
+    /// The variables of the route's transforms, set when it has any.
+    xform_env: Option<crate::transform::Env>,
+    /// The query string the route's transform sends upstream.
+    xform_query: Option<String>,
+    /// The request body the route's JSON transform made, sent in place of
+    /// the client's.
+    xform_body: Option<Bytes>,
+    /// The client's body, before the route's JSON transform, when the
+    /// route matches idempotency keys on it.
+    xform_client_body: Option<Vec<u8>>,
+    /// The answer being held whole for the route's JSON transform.
+    xform_hold: Option<Vec<u8>>,
 }
 
 impl Ctx {
@@ -585,6 +597,99 @@ impl Gateway {
         Ok(false)
     }
 
+    /// Works out the route's query transform, and reads a JSON body whole
+    /// and rewrites it, for `request_body_filter` to send in place of the
+    /// client's. `true`: it was answered (413 or 400).
+    async fn transform_request(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        t: &crate::transform::Transform,
+    ) -> Result<bool> {
+        // An HTTP/2 request may have a body without a length.
+        let has_body = !session.is_body_empty();
+        let req = session.req_header();
+        let header = |n: &str| req.headers.get(n).and_then(|v| v.to_str().ok());
+        let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
+        let route = ctx.route().map_or("", |r| r.name.as_str());
+        let env = t.env(
+            &crate::shaping::Vars {
+                consumer: ctx.consumer.as_deref(),
+                client_ip: &ip,
+                request_id: &ctx.request_id,
+                route,
+            },
+            header,
+            req.uri.query(),
+        );
+        if t.has_query() {
+            ctx.xform_query = Some(t.query(req.uri.query(), &env));
+        }
+        let content_length = header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
+        let wanted = has_body && t.request_wanted(header("content-type"));
+        ctx.xform_env = Some(env);
+        if !wanted {
+            return Ok(false);
+        }
+        // Pingora sends a body read here from its replay buffer, which
+        // holds at most this much.
+        let max = t.request_max().min(PINGORA_LLM_BODY);
+        let too_large = |ctx: &mut Ctx| {
+            t.request_too_big();
+            ctx.outcome = "body_too_large";
+            format!("the request body is larger than {max} bytes")
+        };
+        if content_length.is_some_and(|n| n > max as u64) {
+            let message = too_large(ctx);
+            session.set_keepalive(None);
+            return self
+                .respond_json(session, ctx, 413, "body_too_large", &message, &[])
+                .await;
+        }
+        session.enable_retry_buffering();
+        let mut body = ctx.read_body.take().unwrap_or_default();
+        while let Some(chunk) = session.read_request_body().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > max {
+                let message = too_large(ctx);
+                session.set_keepalive(None);
+                return self
+                    .respond_json(session, ctx, 413, "body_too_large", &message, &[])
+                    .await;
+            }
+        }
+        let env = ctx.xform_env.as_ref().expect("set above");
+        match t.request_body(&body, env) {
+            Ok(new) => {
+                ctx.xform_body = Some(Bytes::from(new.clone()));
+                // What reads the body whole next (signing, idempotency)
+                // reads the rewritten one; an idempotency key is matched on
+                // the client's own, as a rule may put in a value that
+                // differs each time, such as `$request_id`.
+                if ctx.route().is_some_and(|r| r.idempotency.is_some()) {
+                    ctx.xform_client_body = Some(body);
+                }
+                ctx.read_body = Some(new);
+                Ok(false)
+            }
+            Err(crate::transform::BodyError::Invalid(message)) => {
+                self.respond_json(session, ctx, 400, "invalid_json", &message, &[])
+                    .await
+            }
+            Err(crate::transform::BodyError::Busy) => {
+                self.respond_json(
+                    session,
+                    ctx,
+                    503,
+                    "busy",
+                    "too many large requests are in progress; try again shortly",
+                    &[("retry-after", "1".to_string())],
+                )
+                .await
+            }
+        }
+    }
+
     /// Looks a `GET` up in the response cache: `Ok(true)` when it was
     /// answered from it.
     async fn cache_lookup(
@@ -695,7 +800,13 @@ impl Gateway {
         }
         let req = session.req_header();
         let target = req.uri.path_and_query().map_or("/", |p| p.as_str());
-        let fp = crate::idempotency::fingerprint(req.method.as_str(), target, &body);
+        // The client's body, before the route's transform.
+        let client_body = ctx.xform_client_body.take();
+        let fp = crate::idempotency::fingerprint(
+            req.method.as_str(),
+            target,
+            client_body.as_deref().unwrap_or(&body),
+        );
         let route = ctx.route().map_or("", |r| r.name.as_str());
         let scope = match (&ctx.consumer, &ctx.consumer_auth) {
             (Some(c), Some(how)) => format!("{route}|{how}:{c}"),
@@ -946,6 +1057,11 @@ impl ProxyHttp for Gateway {
             web_text: None,
             web_answer: None,
             logged_status: None,
+            xform_env: None,
+            xform_query: None,
+            xform_body: None,
+            xform_hold: None,
+            xform_client_body: None,
         }
     }
 
@@ -1678,6 +1794,14 @@ impl ProxyHttp for Gateway {
         {
             return Ok(true);
         }
+        // The route's query and JSON body transforms, after sign-in, the
+        // OpenAPI check and plugins. Routes without any skip this.
+        if let Some(t) = rt.transforms[index].as_ref()
+            && !session.is_upgrade_req()
+            && self.transform_request(session, ctx, t).await?
+        {
+            return Ok(true);
+        }
         if let Some(c) = &route.canary
             && crate::fastcore::upstream_available(&rt, &c.upstream)
         {
@@ -1879,6 +2003,13 @@ impl ProxyHttp for Gateway {
         }
         if let Some(new) = &ctx.llm_body {
             *body = end_of_stream.then(|| new.clone());
+        } else if let Some(new) = &ctx.xform_body {
+            // An empty piece is not sent: `None` would end the body early.
+            *body = Some(if end_of_stream {
+                new.clone()
+            } else {
+                Bytes::new()
+            });
         }
         if let Some(d) = &mut ctx.web_text {
             let decoded = match body.as_ref() {
@@ -1940,6 +2071,18 @@ impl ProxyHttp for Gateway {
             };
             let uri = pq.parse().map_err(|_| {
                 Error::explain(HTTPStatus(400), "rewritten path is not a valid URI")
+            })?;
+            upstream_request.set_uri(uri);
+        }
+        if let Some(q) = &ctx.xform_query {
+            let path = upstream_request.uri.path();
+            let pq = if q.is_empty() {
+                path.to_string()
+            } else {
+                format!("{path}?{q}")
+            };
+            let uri = pq.parse().map_err(|_| {
+                Error::explain(HTTPStatus(400), "transformed query is not a valid URI")
             })?;
             upstream_request.set_uri(uri);
         }
@@ -2056,9 +2199,22 @@ impl ProxyHttp for Gateway {
         };
         upstream_request.insert_header("x-forwarded-proto", proto)?;
         upstream_request.remove_header(crate::signing::HEADER);
-        if let Some(n) = ctx.signed_body_len {
+        if let Some(n) = ctx
+            .xform_body
+            .as_ref()
+            .map(Bytes::len)
+            .or(ctx.signed_body_len)
+        {
             upstream_request.remove_header("transfer-encoding");
             upstream_request.insert_header("content-length", n.to_string())?;
+        }
+        // An answer the route's transform rewrites must come back unencoded.
+        if ctx
+            .route
+            .and_then(|i| ctx.rt.transforms[i].as_ref())
+            .is_some_and(|t| t.has_response_json())
+        {
+            upstream_request.remove_header("accept-encoding");
         }
         let mut host = request_host(session.req_header()).to_string();
         if ctx.llm.is_some() {
@@ -2158,12 +2314,37 @@ impl ProxyHttp for Gateway {
 
     async fn upstream_response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
         ctx.answered = true;
         ctx.record_target(Some(upstream_response.status.as_u16()));
+        // The route's JSON transform holds the answer whole: it goes out
+        // without a length (chunked to HTTP/1.1), and before the cache, the
+        // OpenAPI check and compression see it.
+        if let Some(t) = ctx.route.and_then(|i| ctx.rt.transforms[i].as_ref())
+            && ctx.xform_env.is_some()
+            && !session.is_upgrade_req()
+            && session.req_header().method != http::Method::HEAD
+        {
+            let h = &upstream_response.headers;
+            let find = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
+            let length = find("content-length").and_then(|v| v.trim().parse::<u64>().ok());
+            if t.response_wanted(
+                upstream_response.status.as_u16(),
+                find("content-type"),
+                find("content-encoding"),
+                length,
+            ) {
+                ctx.xform_hold = Some(Vec::new());
+                let weak = find("etag").and_then(crate::transform::weak_etag);
+                upstream_response.remove_header("content-length");
+                if let Some(e) = weak {
+                    upstream_response.insert_header("etag", e)?;
+                }
+            }
+        }
         if let Some(v) = upstream_response.headers.get("grpc-status") {
             ctx.grpc_status = crate::grpc::parse_status(v.as_bytes());
         }
@@ -2246,9 +2427,28 @@ impl ProxyHttp for Gateway {
         &self,
         _session: &mut Session,
         body: &mut Option<Bytes>,
-        _end_of_stream: bool,
+        end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<Option<std::time::Duration>> {
+        if let Some(held) = &mut ctx.xform_hold {
+            if let Some(b) = body.take() {
+                held.extend_from_slice(&b);
+            }
+            let t = ctx
+                .route
+                .and_then(|i| ctx.rt.transforms[i].as_ref())
+                .expect("held for a route with a transform");
+            if held.len() > t.response_max() {
+                // Too large: what is held goes on as it is, and the rest
+                // streams.
+                t.response_too_big();
+                *body = ctx.xform_hold.take().map(Bytes::from);
+            } else if end_of_stream {
+                let held = ctx.xform_hold.take().unwrap_or_default();
+                let env = ctx.xform_env.as_ref().expect("set with the hold");
+                *body = Some(Bytes::from(t.response_body(&held, env).unwrap_or(held)));
+            }
+        }
         if let (Some(r), Some(b)) = (&mut ctx.idem, body.as_ref()) {
             r.feed(b);
         }
