@@ -5949,11 +5949,6 @@ async fn transform_answer<R: AsyncRead + Unpin>(
     ) {
         return Ok(None);
     }
-    // Room for the held body in the gateway-wide body budget, until the
-    // rewritten one replaces it.
-    let Some(_permit) = x.t.hold_permit(framing.length()) else {
-        return Ok(None);
-    };
     let Some((body, end)) =
         hold_body(src, ubuf, resp.len, framing, x.t.response_max(), read_in).await?
     else {

@@ -134,10 +134,8 @@ pub struct Ctx {
     /// The client's body, before the route's JSON transform, when the
     /// route matches idempotency keys on it.
     xform_client_body: Option<Vec<u8>>,
-    /// The answer being held whole for the route's JSON transform, and its
-    /// room in the gateway-wide body budget.
+    /// The answer being held whole for the route's JSON transform.
     xform_hold: Option<Vec<u8>>,
-    xform_permit: Option<crate::signing::BodyPermit>,
 }
 
 impl Ctx {
@@ -1064,7 +1062,6 @@ impl ProxyHttp for Gateway {
             xform_body: None,
             xform_hold: None,
             xform_client_body: None,
-            xform_permit: None,
         }
     }
 
@@ -2339,10 +2336,8 @@ impl ProxyHttp for Gateway {
                 find("content-type"),
                 find("content-encoding"),
                 length,
-            ) && let Some(permit) = t.hold_permit(length)
-            {
+            ) {
                 ctx.xform_hold = Some(Vec::new());
-                ctx.xform_permit = Some(permit);
                 let weak = find("etag").and_then(crate::transform::weak_etag);
                 upstream_response.remove_header("content-length");
                 if let Some(e) = weak {
@@ -2448,12 +2443,10 @@ impl ProxyHttp for Gateway {
                 // streams.
                 t.response_too_big();
                 *body = ctx.xform_hold.take().map(Bytes::from);
-                ctx.xform_permit = None;
             } else if end_of_stream {
                 let held = ctx.xform_hold.take().unwrap_or_default();
                 let env = ctx.xform_env.as_ref().expect("set with the hold");
                 *body = Some(Bytes::from(t.response_body(&held, env).unwrap_or(held)));
-                ctx.xform_permit = None;
             }
         }
         if let (Some(r), Some(b)) = (&mut ctx.idem, body.as_ref()) {

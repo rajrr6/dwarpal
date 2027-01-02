@@ -586,3 +586,16 @@ fn response_cap_is_bounded_by_the_route() {
         "{e}"
     );
 }
+
+#[test]
+fn a_long_repeated_key_is_shown_short() {
+    let k = "k".repeat(10_000);
+    let e = Json::parse(format!(r#"{{"{k}":1,"{k}":2}}"#).as_bytes()).unwrap_err();
+    assert!(e.len() < 200, "{e}");
+    assert!(
+        e.contains(&format!("\"{}...\" is repeated", "k".repeat(64))),
+        "{e}"
+    );
+    let e = Json::parse("{\"ü\":1,\"ü\":2}".as_bytes()).unwrap_err();
+    assert!(e.contains("\"ü\" is repeated"), "{e}");
+}

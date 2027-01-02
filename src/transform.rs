@@ -618,7 +618,16 @@ impl Parser<'_> {
             m.iter().map(|(k, _)| k).find(|k| !seen.insert(k.as_str()))
         };
         match dup {
-            Some(k) => Err(self.err(&format!("the key \"{k}\" is repeated in an object ending"))),
+            Some(k) => {
+                // The key as the client sent it may be long: its start.
+                let mut shown: String = k.chars().take(64).collect();
+                if shown.len() < k.len() {
+                    shown.push_str("...");
+                }
+                Err(self.err(&format!(
+                    "the key \"{shown}\" is repeated in an object ending"
+                )))
+            }
             None => Ok(()),
         }
     }
@@ -1149,7 +1158,6 @@ pub struct Counters {
     pub response_compressed: AtomicU64,
     pub response_too_big: AtomicU64,
     pub response_invalid_json: AtomicU64,
-    pub response_busy: AtomicU64,
 }
 
 fn counters_for(route: &str) -> Arc<Counters> {
@@ -1365,36 +1373,23 @@ impl Transform {
     }
 
     /// The transformed answer, or `None` (counted) when it is not valid
-    /// JSON or the body budget is full, and it goes as it is.
+    /// JSON and goes as it is.
     pub fn response_body(&self, body: &[u8], env: &Env) -> Option<Vec<u8>> {
         let ops = self.response.as_ref()?;
-        match Json::parse_in(body, Some(Budget::default())) {
-            Ok((mut v, _budget)) => {
+        // Not charged to the body budget: a full budget must never let an
+        // answer out without its rules. Each one is bounded by
+        // `max_bytes` (at most `max_body_bytes`) instead.
+        match Json::parse_in(body, None) {
+            Ok((mut v, _)) => {
                 ops.apply(&mut v, env);
                 self.counters.response_applied.fetch_add(1, Relaxed);
                 Some(v.to_vec())
             }
-            Err(BodyError::Busy) => {
-                self.counters.response_busy.fetch_add(1, Relaxed);
-                None
-            }
-            Err(BodyError::Invalid(_)) => {
+            Err(_) => {
                 self.counters.response_invalid_json.fetch_add(1, Relaxed);
                 None
             }
         }
-    }
-
-    /// Room in the body budget for an answer held whole: its length when
-    /// known, else the cap. `None` (counted as busy) when there is none,
-    /// and the answer goes as it is.
-    pub fn hold_permit(&self, length: Option<u64>) -> Option<crate::signing::BodyPermit> {
-        let n = length.map_or(self.response_max, cap).min(self.response_max);
-        let p = crate::signing::reserve_body(n);
-        if p.is_none() {
-            self.counters.response_busy.fetch_add(1, Relaxed);
-        }
-        p
     }
 }
 
@@ -1584,7 +1579,7 @@ pub fn render_metrics(out: &mut String, routes: &[RouteConfig], transforms: &[Op
     head(
         out,
         "dwarpal_transform_skipped_total",
-        "Bodies a route's JSON transform passed on unchanged: not JSON, compressed, larger than max_bytes, or while the gateway-wide body budget was full (answers only; such requests are refused and counted in errors).",
+        "Bodies a route's JSON transform passed on unchanged: not JSON, compressed, or larger than max_bytes (answers only; such requests are refused and counted in errors).",
     );
     for (route, t) in &with {
         let c = t.counters();
@@ -1596,7 +1591,6 @@ pub fn render_metrics(out: &mut String, routes: &[RouteConfig], transforms: &[Op
             rows.push(("response", "not_json", &c.response_not_json));
             rows.push(("response", "compressed", &c.response_compressed));
             rows.push(("response", "too_big", &c.response_too_big));
-            rows.push(("response", "busy", &c.response_busy));
         }
         for (dir, reason, n) in rows {
             let _ = writeln!(

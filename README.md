@@ -1144,11 +1144,13 @@ json = { remove = ["internal", "owner.email"], rename = { "id" = "order_id" }, s
   ignores. An answer is held only when it is JSON and uncompressed (no
   `content-encoding` other than `identity`), up to `max_bytes` (at most
   `max_body_bytes` too); one past it, or not valid JSON, goes on
-  unchanged, never broken. Held bodies and their parsed form (up to
-  about 48 times the text, for an array of small numbers) count against
+  unchanged, never broken. Whether an answer is transformed depends only
+  on the answer, never on load. A request body's parsed form (up to
+  about 48 times the text, for an array of small numbers) counts against
   the gateway-wide 256 MiB budget that `sign_body` and idempotency bodies
-  share: when it is full a request gets 503 with `retry-after: 1`, and
-  an answer goes as it is. On routes with a `response_transform` the
+  share; when it is full the request gets 503 with `retry-after: 1`. An
+  answer is always transformed: its memory is bounded by `max_bytes`
+  instead. On routes with a `response_transform` the
   gateway asks the upstream for an uncompressed answer (it drops
   `accept-encoding`); add `compress` to the route to compress for
   clients. A rewritten answer's strong ETag turns weak. The core engine
@@ -1170,7 +1172,7 @@ json = { remove = ["internal", "owner.email"], rename = { "id" = "order_id" }, s
   order and numbers exactly as written; the rewritten JSON is compact.
 - **Metrics**, per route: `dwarpal_transform_applied_total{direction}`,
   `dwarpal_transform_skipped_total{direction,reason}` with `not_json`,
-  `compressed`, `too_big` and `busy` (answers passed on), and
+  `compressed` and `too_big` (answers passed on), and
   `dwarpal_transform_errors_total{direction,reason}` with `invalid_json`
   and, for requests refused, `too_big` (413) and `busy` (503).
 - In the dashboard, the route form's **Query and JSON body transforms**

@@ -338,17 +338,28 @@ be reached, so a value is never dropped.
 
 A parsed body takes many times its text (a 32-byte node for 2 bytes of
 `[0,0,...]`, three times over while a vector doubles), so the parser
-charges each node and string to the gateway-wide body budget
-(`signing::reserve_body`, 256 MiB, shared with `sign_body`, idempotency
-and OpenAPI bodies) in 256 KiB steps as it builds; when the budget is
-full a request gets 503 and an answer passes as it is. A held answer
-reserves its length (or the cap) there too while it is held.
+charges a request body's nodes and strings to the gateway-wide body
+budget (`signing::reserve_body`, 256 MiB, shared with `sign_body`,
+idempotency and OpenAPI bodies) in 256 KiB steps as it builds; when the
+budget is full the request gets 503. Answers are not charged. A budget
+that clients can fill (slow uploads reserve room before they are read)
+must never switch an answer's rules off, and refusing would not work
+either: Pingora has sent the head before the body is parsed. So an
+answer is always held and transformed, bounded per answer by its
+`max_bytes` (at most `max_body_bytes`). Whether it passes unchanged
+depends only on the answer itself: not JSON, compressed, too large,
+invalid. Two copies a transformed request makes are not charged either,
+each bounded by the request cap: the client's body, kept for the
+idempotency fingerprint, and the rewritten body.
 
 Idempotency keys are fingerprinted on the client's body and target, before
 the transform (core keeps the target from before the query rules and a
 copy of the body; Pingora keeps a copy of the body and already uses the
 client's URI), since a rule may put in a value that differs per request
 such as `$request_id`; the signature still covers the rewritten request.
+The engines already differed here, and still do: core fingerprints the
+target after `strip_prefix` and `rewrite` (as it did before transforms),
+Pingora the client's URI. Both are stable across retries.
 
 Requests: right after request header rules (so after sign-in, the OpenAPI
 check and plugins), the query rules rewrite the upstream target's query,
