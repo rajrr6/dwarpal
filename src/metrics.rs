@@ -287,6 +287,7 @@ pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64
     }
 
     render_ext_auth(&mut out, &rt.ext_auth);
+    crate::transform::render_metrics(&mut out, &rt.cfg.routes, &rt.transforms);
 
     header(
         &mut out,

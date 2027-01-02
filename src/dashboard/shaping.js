@@ -1,13 +1,14 @@
 "use strict";
 // Request shaping settings in the route form: CORS, header rules, path
-// rewrite, redirects, body size limit and compression. app.js calls
+// rewrite, redirects, body size limit, compression, and the query and JSON
+// body transforms (as JSON text). app.js calls
 // window.dwarpalShaping when a route is edited, saved or listed; the
 // settings go in the same PUT /api/routes/<name> as the rest of the route,
 // so whoever may edit routes may edit these.
 
 (() => {
   const KEYS = ["cors", "request_headers", "response_headers", "rewrite", "redirect",
-    "https_only", "max_body_bytes", "compress"];
+    "https_only", "max_body_bytes", "compress", "request_transform", "response_transform"];
 
   const html = `
 <details class="shaping">
@@ -44,6 +45,10 @@
     <label>Largest request body, KB (empty = no limit)<input name="max_body_kb" type="number" min="1" step="any"></label>
     <label class="check"><input name="compress" type="checkbox"> Compress answers (brotli or gzip)</label>
     <label>Compress answers from, bytes<input name="compress_min" type="number" min="1" placeholder="1024"></label>
+
+    <h4>Query and JSON body transforms</h4>
+    <label>Request transform, JSON (empty = none)<textarea name="request_transform" rows="4" spellcheck="false" placeholder='{"query": {"remove": ["debug"]}, "json": {"set": {"meta.caller": "$consumer"}, "remove": ["card.cvv"]}}'></textarea></label>
+    <label>Response transform, JSON (empty = none)<textarea name="response_transform" rows="4" spellcheck="false" placeholder='{"json": {"remove": ["internal"], "rename": {"id": "order_id"}}}'></textarea></label>
   </div>
 </details>`;
 
@@ -97,6 +102,7 @@
     if (r.https_only) s.push("HTTPS only");
     if (r.max_body_bytes) s.push("body ≤ " + kb(r.max_body_bytes));
     if (r.compress) s.push("compressed");
+    if (r.request_transform || r.response_transform) s.push("transforms");
     return s.join(", ");
   }
   const kb = (n) => (n >= 1048576 ? +(n / 1048576).toFixed(1) + " MB" : +(n / 1024).toFixed(1) + " KB");
@@ -118,6 +124,9 @@
     f("max_body_kb").value = r.max_body_bytes ? +(r.max_body_bytes / 1024).toFixed(3) : "";
     f("compress").checked = !!r.compress;
     f("compress_min").value = r.compress ? r.compress.min_bytes : "";
+    for (const k of ["request_transform", "response_transform"]) {
+      f(k).value = r[k] ? JSON.stringify(r[k], null, 2) : "";
+    }
     const s = summary(r);
     box.querySelector("[data-shape-summary]").textContent = s ? "· " + s : "";
     box.open = !!s;
@@ -154,6 +163,19 @@
       route.compress = { ...prev };
       const min = f("compress_min").value.trim();
       if (min !== "") route.compress.min_bytes = Number(min); else delete route.compress.min_bytes;
+    }
+    // The gateway checks the rules themselves when the route is saved.
+    for (const k of ["request_transform", "response_transform"]) {
+      const text = f(k).value.trim();
+      if (!text) continue;
+      let v;
+      try { v = JSON.parse(text); } catch (e) { v = undefined; }
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        const msg = k.replace("_", " ") + " must be a JSON object, such as {\"json\": {\"remove\": [\"secret\"]}}";
+        if (typeof toast === "function") toast(msg, true);
+        throw new Error(msg);
+      }
+      route[k] = v;
     }
     return route;
   }
