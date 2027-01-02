@@ -329,9 +329,26 @@ reloads and a request only bumps an atomic.
 
 The JSON type keeps an object's keys in order and a number's text as
 written (serde_json without `preserve_order` and `arbitrary_precision`
-would sort keys and round big numbers), with a depth limit of 128. Rules
+would sort keys and round big numbers), with a depth limit of 128. An
+object that repeats a key is refused as not valid: a path follows one
+copy, and an upstream that keeps the last (as serde_json does) would read
+another, so a `remove` or `set` could miss what the upstream sees. Rules
 run remove, rename, set, add; a rename checks first that its new path can
 be reached, so a value is never dropped.
+
+A parsed body takes many times its text (a 32-byte node for 2 bytes of
+`[0,0,...]`, three times over while a vector doubles), so the parser
+charges each node and string to the gateway-wide body budget
+(`signing::reserve_body`, 256 MiB, shared with `sign_body`, idempotency
+and OpenAPI bodies) in 256 KiB steps as it builds; when the budget is
+full a request gets 503 and an answer passes as it is. A held answer
+reserves its length (or the cap) there too while it is held.
+
+Idempotency keys are fingerprinted on the client's body and target, before
+the transform (core keeps the target from before the query rules and a
+copy of the body; Pingora keeps a copy of the body and already uses the
+client's URI), since a rule may put in a value that differs per request
+such as `$request_id`; the signature still covers the rewritten request.
 
 Requests: right after request header rules (so after sign-in, the OpenAPI
 check and plugins), the query rules rewrite the upstream target's query,

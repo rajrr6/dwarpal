@@ -259,20 +259,96 @@ pub enum Json {
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    /// Memory the parsed value may take, reserved from the gateway-wide
+    /// body budget as it grows; `None` for config values and tests.
+    budget: Option<Budget>,
+}
+
+/// Room held in the gateway-wide body budget (shared with `sign_body`,
+/// idempotency and OpenAPI bodies) for a body being transformed: the parsed
+/// value is many times the size of its text (a node is 32 bytes, for as
+/// little as 2 bytes of `[0,0,...]`: up to about 48 times while arrays
+/// grow), so it is charged as it is built.
+#[derive(Default)]
+pub struct Budget {
+    permits: Vec<crate::signing::BodyPermit>,
+    used: usize,
+    held: usize,
+    /// The budget ran out: the body is not transformed.
+    pub busy: bool,
+}
+
+/// How much room is taken from the budget at a time.
+const BUDGET_STEP: usize = 256 * 1024;
+
+impl Budget {
+    /// Charges `n` bytes; `false` when the budget has no more room.
+    pub fn charge(&mut self, n: usize) -> bool {
+        self.used = self.used.saturating_add(n);
+        while self.used > self.held {
+            let step = BUDGET_STEP.max(self.used - self.held);
+            match crate::signing::reserve_body(step) {
+                Some(p) => {
+                    self.permits.push(p);
+                    self.held += step;
+                }
+                None => {
+                    self.busy = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Why a body was not transformed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BodyError {
+    /// Not valid JSON (or a key repeated in one object); the reason.
+    Invalid(String),
+    /// The gateway-wide body budget is full.
+    Busy,
 }
 
 impl Json {
-    /// Parses a whole JSON text (RFC 8259); a leading BOM is skipped.
+    /// Parses a whole JSON text (RFC 8259); a leading BOM is skipped. A
+    /// key repeated in one object is refused: readers disagree about which
+    /// copy counts, so a rule could change one while the upstream reads
+    /// the other.
     pub fn parse(bytes: &[u8]) -> Result<Json, String> {
+        Json::parse_in(bytes, None)
+            .map(|(v, _)| v)
+            .map_err(|e| match e {
+                BodyError::Invalid(m) => m,
+                BodyError::Busy => "busy".into(),
+            })
+    }
+
+    /// As `parse`, charging the value's memory to `budget`, which is
+    /// handed back to hold until the value is dropped.
+    pub fn parse_in(
+        bytes: &[u8],
+        budget: Option<Budget>,
+    ) -> Result<(Json, Option<Budget>), BodyError> {
         let b = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-        let mut p = Parser { b, i: 0 };
-        p.ws();
-        let v = p.value(0)?;
-        p.ws();
-        if p.i != b.len() {
-            return Err(p.err("unexpected text after the value"));
+        let mut p = Parser { b, i: 0, budget };
+        let done = (|| {
+            // The rewritten text, about the size of this one.
+            p.charge(b.len())?;
+            p.ws();
+            let v = p.value(0)?;
+            p.ws();
+            if p.i != b.len() {
+                return Err(p.err("unexpected text after the value"));
+            }
+            Ok(v)
+        })();
+        match done {
+            Ok(v) => Ok((v, p.budget)),
+            Err(_) if p.budget.as_ref().is_some_and(|b| b.busy) => Err(BodyError::Busy),
+            Err(m) => Err(BodyError::Invalid(m)),
         }
-        Ok(v)
     }
 
     /// The compact JSON text.
@@ -521,6 +597,32 @@ impl Parser<'_> {
         format!("{what} at byte {}", self.i)
     }
 
+    fn charge(&mut self, n: usize) -> Result<(), String> {
+        if let Some(b) = &mut self.budget
+            && !b.charge(n)
+        {
+            return Err("busy".into());
+        }
+        Ok(())
+    }
+
+    /// Refuses an object that repeats a key.
+    fn unique(&self, m: &[(String, Json)]) -> Result<(), String> {
+        let dup = if m.len() <= 16 {
+            m.iter()
+                .enumerate()
+                .find(|(i, (k, _))| m[..*i].iter().any(|(o, _)| o == k))
+                .map(|(_, (k, _))| k)
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(m.len());
+            m.iter().map(|(k, _)| k).find(|k| !seen.insert(k.as_str()))
+        };
+        match dup {
+            Some(k) => Err(self.err(&format!("the key \"{k}\" is repeated in an object ending"))),
+            None => Ok(()),
+        }
+    }
+
     fn ws(&mut self) {
         while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.b.get(self.i) {
             self.i += 1;
@@ -540,6 +642,9 @@ impl Parser<'_> {
         if depth > MAX_DEPTH {
             return Err(self.err("nested too deep"));
         }
+        // The node, three times over: a vector that doubles holds its old
+        // and new buffers at once while it grows.
+        self.charge(3 * std::mem::size_of::<Json>())?;
         match self.b.get(self.i) {
             None => Err(self.err("unexpected end")),
             Some(b'{') => {
@@ -555,6 +660,7 @@ impl Parser<'_> {
                     if self.b.get(self.i) != Some(&b'"') {
                         return Err(self.err("expected a key"));
                     }
+                    self.charge(3 * std::mem::size_of::<String>())?;
                     let k = self.string()?;
                     self.ws();
                     if self.b.get(self.i) != Some(&b':') {
@@ -569,6 +675,7 @@ impl Parser<'_> {
                         Some(b',') => self.i += 1,
                         Some(b'}') => {
                             self.i += 1;
+                            self.unique(&m)?;
                             return Ok(Json::Obj(m));
                         }
                         _ => return Err(self.err("expected ',' or '}'")),
@@ -641,6 +748,7 @@ impl Parser<'_> {
                 return Err(self.err("bad number"));
             }
         }
+        self.charge(self.i - start)?;
         // All ASCII, checked above.
         Ok(Json::Num(
             String::from_utf8_lossy(&self.b[start..self.i]).into_owned(),
@@ -676,6 +784,7 @@ impl Parser<'_> {
                 None => return Err(self.err("unclosed string")),
                 Some(b'"') => {
                     self.i += 1;
+                    self.charge(out.len())?;
                     return String::from_utf8(out).map_err(|_| self.err("a string is not UTF-8"));
                 }
                 Some(b'\\') => {
@@ -1034,11 +1143,13 @@ pub struct Counters {
     pub request_not_json: AtomicU64,
     pub request_invalid_json: AtomicU64,
     pub request_too_big: AtomicU64,
+    pub request_busy: AtomicU64,
     pub response_applied: AtomicU64,
     pub response_not_json: AtomicU64,
     pub response_compressed: AtomicU64,
     pub response_too_big: AtomicU64,
     pub response_invalid_json: AtomicU64,
+    pub response_busy: AtomicU64,
 }
 
 fn counters_for(route: &str) -> Arc<Counters> {
@@ -1093,7 +1204,10 @@ impl Transform {
             .and_then(|t| t.max_bytes)
             .unwrap_or(DEFAULT_MAX_BYTES)
             .min(r.max_body_bytes.unwrap_or(u64::MAX));
-        let response_max = resp.and_then(|t| t.max_bytes).unwrap_or(DEFAULT_MAX_BYTES);
+        let response_max = resp
+            .and_then(|t| t.max_bytes)
+            .unwrap_or(DEFAULT_MAX_BYTES)
+            .min(r.max_body_bytes.unwrap_or(u64::MAX));
         Ok(Some(Transform {
             query,
             request,
@@ -1186,20 +1300,27 @@ impl Transform {
         self.counters.request_too_big.fetch_add(1, Relaxed);
     }
 
-    /// The transformed request body, or why the body is not valid JSON.
-    pub fn request_body(&self, body: &[u8], env: &Env) -> Result<Vec<u8>, String> {
+    /// The transformed request body, or why it isn't: not valid JSON
+    /// (the message says where), or the body budget is full.
+    pub fn request_body(&self, body: &[u8], env: &Env) -> Result<Vec<u8>, BodyError> {
         let Some(ops) = &self.request else {
             return Ok(body.to_vec());
         };
-        match Json::parse(body) {
-            Ok(mut v) => {
+        match Json::parse_in(body, Some(Budget::default())) {
+            Ok((mut v, _budget)) => {
                 ops.apply(&mut v, env);
                 self.counters.request_applied.fetch_add(1, Relaxed);
                 Ok(v.to_vec())
             }
-            Err(e) => {
+            Err(BodyError::Busy) => {
+                self.counters.request_busy.fetch_add(1, Relaxed);
+                Err(BodyError::Busy)
+            }
+            Err(BodyError::Invalid(e)) => {
                 self.counters.request_invalid_json.fetch_add(1, Relaxed);
-                Err(format!("the request body is not valid JSON: {e}"))
+                Err(BodyError::Invalid(format!(
+                    "the request body is not valid JSON: {e}"
+                )))
             }
         }
     }
@@ -1244,20 +1365,36 @@ impl Transform {
     }
 
     /// The transformed answer, or `None` (counted) when it is not valid
-    /// JSON and goes as it is.
+    /// JSON or the body budget is full, and it goes as it is.
     pub fn response_body(&self, body: &[u8], env: &Env) -> Option<Vec<u8>> {
         let ops = self.response.as_ref()?;
-        match Json::parse(body) {
-            Ok(mut v) => {
+        match Json::parse_in(body, Some(Budget::default())) {
+            Ok((mut v, _budget)) => {
                 ops.apply(&mut v, env);
                 self.counters.response_applied.fetch_add(1, Relaxed);
                 Some(v.to_vec())
             }
-            Err(_) => {
+            Err(BodyError::Busy) => {
+                self.counters.response_busy.fetch_add(1, Relaxed);
+                None
+            }
+            Err(BodyError::Invalid(_)) => {
                 self.counters.response_invalid_json.fetch_add(1, Relaxed);
                 None
             }
         }
+    }
+
+    /// Room in the body budget for an answer held whole: its length when
+    /// known, else the cap. `None` (counted as busy) when there is none,
+    /// and the answer goes as it is.
+    pub fn hold_permit(&self, length: Option<u64>) -> Option<crate::signing::BodyPermit> {
+        let n = length.map_or(self.response_max, cap).min(self.response_max);
+        let p = crate::signing::reserve_body(n);
+        if p.is_none() {
+            self.counters.response_busy.fetch_add(1, Relaxed);
+        }
+        p
     }
 }
 
@@ -1388,6 +1525,13 @@ pub fn check(r: &RouteConfig) -> Result<(), String> {
     }
     if let Some(t) = resp {
         check_max(t.max_bytes, "response_transform")?;
+        if let (Some(m), Some(route)) = (t.max_bytes, r.max_body_bytes)
+            && m > route
+        {
+            return Err(format!(
+                "response_transform.max_bytes ({m}) is larger than the route's max_body_bytes ({route})"
+            ));
+        }
         match t.json.as_ref().filter(|j| !j.is_empty()) {
             Some(j) => check_json(j, "response_transform.json")?,
             None => return Err("response_transform has no json rules".into()),
@@ -1440,7 +1584,7 @@ pub fn render_metrics(out: &mut String, routes: &[RouteConfig], transforms: &[Op
     head(
         out,
         "dwarpal_transform_skipped_total",
-        "Bodies a route's JSON transform passed on unchanged: not JSON, compressed, or larger than max_bytes (answers only; a larger request gets 413, counted in errors).",
+        "Bodies a route's JSON transform passed on unchanged: not JSON, compressed, larger than max_bytes, or while the gateway-wide body budget was full (answers only; such requests are refused and counted in errors).",
     );
     for (route, t) in &with {
         let c = t.counters();
@@ -1452,6 +1596,7 @@ pub fn render_metrics(out: &mut String, routes: &[RouteConfig], transforms: &[Op
             rows.push(("response", "not_json", &c.response_not_json));
             rows.push(("response", "compressed", &c.response_compressed));
             rows.push(("response", "too_big", &c.response_too_big));
+            rows.push(("response", "busy", &c.response_busy));
         }
         for (dir, reason, n) in rows {
             let _ = writeln!(
@@ -1465,7 +1610,7 @@ pub fn render_metrics(out: &mut String, routes: &[RouteConfig], transforms: &[Op
     head(
         out,
         "dwarpal_transform_errors_total",
-        "Bodies a route's JSON transform could not rewrite: not valid JSON (a request gets 400, an answer passes unchanged), or a request body over max_bytes (413).",
+        "Bodies a route's JSON transform could not rewrite: not valid JSON or a repeated key (a request gets 400, an answer passes unchanged), a request body over max_bytes (413), or a request while the gateway-wide body budget was full (503).",
     );
     for (route, t) in &with {
         let c = t.counters();
@@ -1473,6 +1618,7 @@ pub fn render_metrics(out: &mut String, routes: &[RouteConfig], transforms: &[Op
         if t.has_request_json() {
             rows.push(("request", "invalid_json", &c.request_invalid_json));
             rows.push(("request", "too_big", &c.request_too_big));
+            rows.push(("request", "busy", &c.request_busy));
         }
         if t.has_response_json() {
             rows.push(("response", "invalid_json", &c.response_invalid_json));

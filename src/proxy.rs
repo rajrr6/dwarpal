@@ -131,8 +131,13 @@ pub struct Ctx {
     /// The request body the route's JSON transform made, sent in place of
     /// the client's.
     xform_body: Option<Bytes>,
-    /// The answer being held whole for the route's JSON transform.
+    /// The client's body, before the route's JSON transform, when the
+    /// route matches idempotency keys on it.
+    xform_client_body: Option<Vec<u8>>,
+    /// The answer being held whole for the route's JSON transform, and its
+    /// room in the gateway-wide body budget.
     xform_hold: Option<Vec<u8>>,
+    xform_permit: Option<crate::signing::BodyPermit>,
 }
 
 impl Ctx {
@@ -660,13 +665,29 @@ impl Gateway {
             Ok(new) => {
                 ctx.xform_body = Some(Bytes::from(new.clone()));
                 // What reads the body whole next (signing, idempotency)
-                // reads the rewritten one.
+                // reads the rewritten one; an idempotency key is matched on
+                // the client's own, as a rule may put in a value that
+                // differs each time, such as `$request_id`.
+                if ctx.route().is_some_and(|r| r.idempotency.is_some()) {
+                    ctx.xform_client_body = Some(body);
+                }
                 ctx.read_body = Some(new);
                 Ok(false)
             }
-            Err(message) => {
+            Err(crate::transform::BodyError::Invalid(message)) => {
                 self.respond_json(session, ctx, 400, "invalid_json", &message, &[])
                     .await
+            }
+            Err(crate::transform::BodyError::Busy) => {
+                self.respond_json(
+                    session,
+                    ctx,
+                    503,
+                    "busy",
+                    "too many large requests are in progress; try again shortly",
+                    &[("retry-after", "1".to_string())],
+                )
+                .await
             }
         }
     }
@@ -781,7 +802,13 @@ impl Gateway {
         }
         let req = session.req_header();
         let target = req.uri.path_and_query().map_or("/", |p| p.as_str());
-        let fp = crate::idempotency::fingerprint(req.method.as_str(), target, &body);
+        // The client's body, before the route's transform.
+        let client_body = ctx.xform_client_body.take();
+        let fp = crate::idempotency::fingerprint(
+            req.method.as_str(),
+            target,
+            client_body.as_deref().unwrap_or(&body),
+        );
         let route = ctx.route().map_or("", |r| r.name.as_str());
         let scope = match (&ctx.consumer, &ctx.consumer_auth) {
             (Some(c), Some(how)) => format!("{route}|{how}:{c}"),
@@ -1036,6 +1063,8 @@ impl ProxyHttp for Gateway {
             xform_query: None,
             xform_body: None,
             xform_hold: None,
+            xform_client_body: None,
+            xform_permit: None,
         }
     }
 
@@ -2304,13 +2333,16 @@ impl ProxyHttp for Gateway {
         {
             let h = &upstream_response.headers;
             let find = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
+            let length = find("content-length").and_then(|v| v.trim().parse::<u64>().ok());
             if t.response_wanted(
                 upstream_response.status.as_u16(),
                 find("content-type"),
                 find("content-encoding"),
-                find("content-length").and_then(|v| v.trim().parse::<u64>().ok()),
-            ) {
+                length,
+            ) && let Some(permit) = t.hold_permit(length)
+            {
                 ctx.xform_hold = Some(Vec::new());
+                ctx.xform_permit = Some(permit);
                 let weak = find("etag").and_then(crate::transform::weak_etag);
                 upstream_response.remove_header("content-length");
                 if let Some(e) = weak {
@@ -2416,10 +2448,12 @@ impl ProxyHttp for Gateway {
                 // streams.
                 t.response_too_big();
                 *body = ctx.xform_hold.take().map(Bytes::from);
+                ctx.xform_permit = None;
             } else if end_of_stream {
                 let held = ctx.xform_hold.take().unwrap_or_default();
                 let env = ctx.xform_env.as_ref().expect("set with the hold");
                 *body = Some(Bytes::from(t.response_body(&held, env).unwrap_or(held)));
+                ctx.xform_permit = None;
             }
         }
         if let (Some(r), Some(b)) = (&mut ctx.idem, body.as_ref()) {

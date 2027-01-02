@@ -7611,3 +7611,154 @@ path_prefix = "/r"
     assert!(ok, "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn core_transforms_with_signing_and_idempotency() {
+    transforms_with_signing_and_idempotency("core");
+}
+
+#[test]
+fn pingora_transforms_with_signing_and_idempotency() {
+    transforms_with_signing_and_idempotency("pingora");
+}
+
+fn transforms_with_signing_and_idempotency(engine: &str) {
+    let dir = std::env::temp_dir().join(format!("dwarpal-txsign-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = b"transform-secret-transform-secret-42";
+    std::fs::write(dir.join("sign"), secret).unwrap();
+    let backend = start_transform_backend();
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "tx"
+targets = ["127.0.0.1:{backend}"]
+health_check_interval_secs = 0
+
+[[upstream]]
+name = "txsigned"
+targets = ["127.0.0.1:{backend}"]
+health_check_interval_secs = 0
+sign_secret_file = "{sign}"
+sign_body = true
+
+[[route]]
+name = "txsign"
+path_prefix = "/txsign"
+upstream = "txsigned"
+
+[route.request_transform]
+query = {{ add = {{ "via" = "gw" }} }}
+json = {{ set = {{ "trace" = "$request_id" }}, remove = ["secret"] }}
+
+[[route]]
+name = "txidem"
+path_prefix = "/txidem"
+upstream = "tx"
+idempotency = {{}}
+
+[route.request_transform]
+query = {{ add = {{ "rid" = "$request_id" }} }}
+json = {{ set = {{ "trace" = "$request_id" }} }}
+"#,
+        sign = dir.join("sign").display()
+    );
+    let gw = start_gateway_with(engine, backend, free_port(), &extra);
+    let json = ("content-type", "application/json");
+
+    // What is signed is what the upstream gets: the rewritten query and
+    // body, with its digest and length.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/txsign/echo?a=1",
+        &[json],
+        r#"{"amount":5,"secret":"x"}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{engine}: {}", r.body);
+    let text = plain_body(&r);
+    let (head, sent) = text.split_once("\r\n\r\n").unwrap();
+    let rid = seen_header(head, "x-request-id").unwrap();
+    assert_eq!(
+        sent,
+        format!(r#"{{"amount":5,"trace":"{rid}"}}"#),
+        "{engine}"
+    );
+    let target = head.split(' ').nth(1).unwrap();
+    assert_eq!(target, "/txsign/echo?a=1&via=gw", "{engine}");
+    assert_eq!(
+        seen_header(head, "content-length"),
+        Some(sent.len().to_string()),
+        "{engine}"
+    );
+    let digest = seen_header(head, "content-digest").expect("a content-digest");
+    assert_eq!(
+        digest,
+        dwarpal::signing::content_digest(sent.as_bytes()),
+        "{engine}"
+    );
+    let sig = seen_header(head, "x-dwarpal-signature").unwrap();
+    let t: i64 = sig[2..].split(',').next().unwrap().parse().unwrap();
+    let nonce = sig.split(',').find_map(|p| p.strip_prefix("n=")).unwrap();
+    let want = dwarpal::signing::sign_parts(
+        secret,
+        t,
+        nonce,
+        "POST",
+        target,
+        &seen_header(head, "host").unwrap(),
+        &rid,
+        "",
+        Some(&digest),
+    );
+    assert_eq!(sig, want, "{engine}");
+
+    // An idempotency key is matched on the client's request, before the
+    // transform puts this request's id in: a retry is answered from the
+    // first, not refused as a different request.
+    let post = |key: &str, body: &str| {
+        request_with_body(
+            gw.port,
+            "POST",
+            "/txidem/echo?x=1",
+            &[json, ("idempotency-key", key)],
+            body,
+        )
+        .unwrap()
+    };
+    let first = post("k1", r#"{"n":1}"#);
+    assert_eq!(first.status, 200, "{engine}: {}", first.body);
+    assert_eq!(first.header("idempotent-replayed"), None, "{engine}");
+    let (up_body, _) = echoed_body(&first);
+    assert!(
+        up_body.starts_with(r#"{"n":1,"trace":""#),
+        "{engine}: {up_body}"
+    );
+    assert!(plain_body(&first).contains("?x=1&rid="), "{engine}");
+    let again = post("k1", r#"{"n":1}"#);
+    assert_eq!(again.status, 200, "{engine}: {}", again.body);
+    assert_eq!(
+        again.header("idempotent-replayed"),
+        Some("true"),
+        "{engine}"
+    );
+    assert_eq!(plain_body(&again), plain_body(&first), "{engine}");
+    // Another body under the same key is still refused.
+    let other = post("k1", r#"{"n":2}"#);
+    assert_eq!(other.status, 422, "{engine}: {}", other.body);
+
+    // A repeated key is refused, so no rule can miss the copy an upstream
+    // reads.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/txsign/echo",
+        &[json],
+        r#"{"secret":"a","x":{},"secret":"b"}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 400, "{engine}: {}", r.body);
+    assert!(r.body.contains("is repeated"), "{engine}: {}", r.body);
+    let _ = std::fs::remove_dir_all(&dir);
+}

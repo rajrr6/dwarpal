@@ -1102,7 +1102,7 @@ remove = ["card.cvv", "items[0].secret"]
 rename = { "old.path" = "new.path", '["a.b"]' = "ab" }
 
 [route.response_transform]
-max_bytes = 1048576
+max_bytes = 1048576                         # default 1 MiB, never more than max_body_bytes
 json = { remove = ["internal", "owner.email"], rename = { "id" = "order_id" }, set = { "api" = { version = 2 } } }
 ```
 
@@ -1116,7 +1116,10 @@ json = { remove = ["internal", "owner.email"], rename = { "id" = "order_id" }, s
   drops it (later array items move up); `json.rename` moves it, replacing
   what is at the new path. A path through a value that isn't an object
   or array (`"a.b"` when `a` is a string) is left alone, as is an array
-  index past the end (one right at the end appends).
+  index past the end (one right at the end appends). Config refuses a
+  rename into itself or its parent, two renames to one path, and chained
+  renames; a rename onto a path that `set`, `add` or the body itself
+  already has is allowed, and replaces that value.
 - **Paths** use dots and simple array indexes: `a.b.c`, `items[0].secret`,
   `[2]` for the body's own array. A key with a dot, bracket or quote goes
   in brackets and quotes: `["a.b"]`, `x["y[0]"].z` (`\"` and `\\` inside).
@@ -1135,10 +1138,17 @@ json = { remove = ["internal", "owner.email"], rename = { "id" = "order_id" }, s
   `max_body_bytes`; on the Pingora engine also at most 64 KiB, which it
   can replay to the upstream), then sent with its new `content-length`
   and no chunking. Past the cap it gets 413; if it is not valid JSON, 400
-  with `"error": "invalid_json"` and where it went wrong. An answer is
-  held only when it is JSON and uncompressed (no `content-encoding` other
-  than `identity`); one past `max_bytes`, or not valid JSON, goes on
-  unchanged, never broken. On routes with a `response_transform` the
+  with `"error": "invalid_json"` and where it went wrong. A key repeated
+  in one object counts as not valid: readers disagree about which copy
+  counts, so a rule could otherwise strip or set the copy the upstream
+  ignores. An answer is held only when it is JSON and uncompressed (no
+  `content-encoding` other than `identity`), up to `max_bytes` (at most
+  `max_body_bytes` too); one past it, or not valid JSON, goes on
+  unchanged, never broken. Held bodies and their parsed form (up to
+  about 48 times the text, for an array of small numbers) count against
+  the gateway-wide 256 MiB budget that `sign_body` and idempotency bodies
+  share: when it is full a request gets 503 with `retry-after: 1`, and
+  an answer goes as it is. On routes with a `response_transform` the
   gateway asks the upstream for an uncompressed answer (it drops
   `accept-encoding`); add `compress` to the route to compress for
   clients. A rewritten answer's strong ETag turns weak. The core engine
@@ -1147,8 +1157,10 @@ json = { remove = ["internal", "owner.email"], rename = { "id" = "order_id" }, s
 - **Order with other features**: the request transform runs after
   sign-in, rate limits, the OpenAPI check, plugins and header rules, so
   what the OpenAPI spec checks is the client's body, and what the
-  upstream gets (and `sign_body` signs and idempotency keys) is the
-  rewritten one. The query transform runs after `rewrite`. The response
+  upstream gets (and `sign_body` signs) is the rewritten one. An
+  idempotency key is matched on the client's own body and target, before
+  the transform, so a rule that puts in `$request_id` doesn't make every
+  retry look like a different request. The query transform runs after `rewrite`. The response
   transform runs before the response cache keeps an answer (it keeps the
   rewritten one), before the OpenAPI check of answers and before
   compression.
@@ -1158,9 +1170,9 @@ json = { remove = ["internal", "owner.email"], rename = { "id" = "order_id" }, s
   order and numbers exactly as written; the rewritten JSON is compact.
 - **Metrics**, per route: `dwarpal_transform_applied_total{direction}`,
   `dwarpal_transform_skipped_total{direction,reason}` with `not_json`,
-  `compressed` and `too_big` (answers passed on), and
+  `compressed`, `too_big` and `busy` (answers passed on), and
   `dwarpal_transform_errors_total{direction,reason}` with `invalid_json`
-  and, for requests refused with 413, `too_big`.
+  and, for requests refused, `too_big` (413) and `busy` (503).
 - In the dashboard, the route form's **Query and JSON body transforms**
   fields take each block as JSON, the way `PUT /api/routes/<name>`
   does.
@@ -1516,8 +1528,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `https_only` | redirect plain HTTP requests to the same URL over HTTPS with 308, which keeps the method and body |
 | | `compress` | `{ min_bytes = 1024, types = [] }`: compress answers for clients that accept it, brotli or gzip on the core engine (gzip on Pingora). Only uncompressed bodies of the listed types (default text, JSON, JavaScript, XML, SVG, `+json`, `+xml`) at least `min_bytes` long, never a `206`, a `no-transform` answer or an HTTP/1.0 client. The body goes chunked, `vary: accept-encoding` is added and a strong ETag turns weak. Each piece is flushed, so streamed answers still stream |
 | | `max_body_bytes` | largest request body the route takes; past it, 413. A chunked body is counted before any of it goes upstream (the core engine reads it whole, up to the limit) |
-| | `request_transform` | `{ query = { set, add, remove, rename }, json = { set, add, remove, rename }, max_bytes = 1048576 }`: query parameters and JSON body fields changed on the way to the upstream, in the order remove, rename, set, add. JSON paths like `a.b`, `items[0].id`, `["a.b"]`; string values take `$consumer`, `$client_ip`, `$request_id`, `$route`, `$header.<name>`, `$query.<name>`. Only `application/json` and `+json` bodies, held whole up to `max_bytes` (at most `max_body_bytes`; 64 KiB on Pingora): past it 413, invalid JSON 400. Not on gRPC, redirect, LLM or MCP routes. See [Body and query transforms](#body-and-query-transforms) |
-| | `response_transform` | `{ json = { set, add, remove, rename }, max_bytes = 1048576 }`: JSON fields changed in answers, before the cache keeps them and before compression. Only uncompressed JSON answers up to `max_bytes`; others, and invalid JSON, go as they are. The upstream is asked for an uncompressed answer. On Pingora, not with an `http2` upstream |
+| | `request_transform` | `{ query = { set, add, remove, rename }, json = { set, add, remove, rename }, max_bytes = 1048576 }`: query parameters and JSON body fields changed on the way to the upstream, in the order remove, rename, set, add. JSON paths like `a.b`, `items[0].id`, `["a.b"]`; string values take `$consumer`, `$client_ip`, `$request_id`, `$route`, `$header.<name>`, `$query.<name>`. Only `application/json` and `+json` bodies, held whole up to `max_bytes` (at most `max_body_bytes`; 64 KiB on Pingora): past it 413, invalid JSON (a repeated key included) 400. Idempotency keys match the client's body, before the transform. Not on gRPC, redirect, LLM or MCP routes. See [Body and query transforms](#body-and-query-transforms) |
+| | `response_transform` | `{ json = { set, add, remove, rename }, max_bytes = 1048576 }`: JSON fields changed in answers, before the cache keeps them and before compression. Only uncompressed JSON answers up to `max_bytes` (at most `max_body_bytes`); others, and invalid JSON (a repeated key included), go as they are. The upstream is asked for an uncompressed answer. On Pingora, not with an `http2` upstream |
 | `[secrets]` | `refresh_secs`, `vault`, `aws`, `gcp`, `azure`, `env` | where variables named by `*_env` settings come from, and `secret:NAME` for file settings: see [docs/SECRETS.md](docs/SECRETS.md). Belongs to each machine |
 | `[[project]]` | `name`, `description` | a project, such as one module of a product: a group of routes the dashboard tracks and configures on its own or together with the others. A project that still has routes can't be deleted from the dashboard API |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |

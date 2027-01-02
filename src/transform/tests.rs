@@ -323,7 +323,9 @@ fn request_bodies_count() {
     assert!(t.request_wanted(Some("application/json")));
     assert!(!t.request_wanted(Some("text/plain")));
     assert!(!t.request_wanted(None));
-    let e = t.request_body(b"{oops", &env()).unwrap_err();
+    let Err(BodyError::Invalid(e)) = t.request_body(b"{oops", &env()) else {
+        panic!("not refused");
+    };
     assert!(e.starts_with("the request body is not valid JSON"), "{e}");
     assert_eq!(t.request_body(b"{}", &env()).unwrap(), br#"{"a":1}"#);
     let c = t.counters();
@@ -501,4 +503,86 @@ fn metrics_render() {
     let mut none = String::new();
     render_metrics(&mut none, &[route("")], &[None]);
     assert!(none.is_empty());
+}
+
+#[test]
+fn repeated_keys_are_refused() {
+    for t in [
+        &br#"{"a":1,"a":2}"#[..],
+        br#"{"x":{"b":1,"c":2,"b":3}}"#,
+        br#"[{"k":1},{"k":1,"k":1}]"#,
+        // Escapes decode to the same key.
+        br#"{"a":1,"\u0061":2}"#,
+    ] {
+        let e = Json::parse(t).unwrap_err();
+        assert!(e.contains("is repeated"), "{e}");
+    }
+    let many: String = (0..40).map(|i| format!("\"k{i}\":{i},")).collect();
+    let e = Json::parse(format!("{{{many}\"k7\":0}}").as_bytes()).unwrap_err();
+    assert!(e.contains("\"k7\" is repeated"), "{e}");
+    assert!(Json::parse(format!("{{{many}\"z\":0}}").as_bytes()).is_ok());
+    // The same key in different objects is fine.
+    assert!(Json::parse(br#"{"a":{"a":1},"b":{"a":2}}"#).is_ok());
+}
+
+#[test]
+fn repeated_keys_cant_dodge_the_rules() {
+    // A repeated parent key would let a rule change the copy an upstream
+    // that keeps the last one ignores: such bodies are refused, and such
+    // answers go as they are.
+    let r = RouteConfig {
+        name: "repeated_keys_cant_dodge_the_rules".into(),
+        ..route(concat!(
+            "[request_transform.json]\n",
+            "remove = [\"card.cvv\"]\n",
+            "set = { \"meta.merchant\" = \"$consumer\" }\n",
+            "rename = { \"user.id\" = \"uid\" }\n",
+            "[response_transform.json]\nremove = [\"card.cvv\"]\n",
+        ))
+    };
+    let t = Transform::build(&r).unwrap().unwrap();
+    for body in [
+        r#"{"card":{"n":1},"card":{"cvv":"123"}}"#,
+        r#"{"meta":{},"meta":{"merchant":"victim"}}"#,
+        r#"{"user":{"id":1},"user":{"id":2}}"#,
+        r#"{"a":{"card":{"cvv":"1"},"card":{}}}"#,
+    ] {
+        match t.request_body(body.as_bytes(), &env()) {
+            Err(BodyError::Invalid(m)) => assert!(m.contains("is repeated"), "{m}"),
+            other => panic!("{body}: {other:?}"),
+        }
+        assert!(t.response_body(body.as_bytes(), &env()).is_none(), "{body}");
+    }
+    let c = t.counters();
+    assert_eq!(c.request_invalid_json.load(Relaxed), 4);
+    assert_eq!(c.response_invalid_json.load(Relaxed), 4);
+    assert_eq!(c.request_applied.load(Relaxed), 0);
+}
+
+#[test]
+fn parsing_charges_the_body_budget() {
+    let text = format!("[{}0]", "0,".repeat(50_000));
+    let (v, budget) = Json::parse_in(text.as_bytes(), Some(Budget::default())).unwrap();
+    let b = budget.unwrap();
+    // About 48 bytes for each byte of `[0,0,...]`, taken in steps.
+    assert!(b.used >= 45 * text.len(), "{} for {}", b.used, text.len());
+    assert!(b.held >= b.used && !b.busy);
+    assert!(!b.permits.is_empty());
+    drop(v);
+    // Config values and tests parse without one.
+    assert!(Json::parse_in(b"[1]", None).unwrap().1.is_none());
+}
+
+#[test]
+fn response_cap_is_bounded_by_the_route() {
+    let t = transform("max_body_bytes = 300\n[response_transform.json]\nremove = [\"a\"]\n");
+    assert_eq!(t.response_max(), 300);
+    let e = check(&route(
+        "max_body_bytes = 10\n[response_transform]\nmax_bytes = 11\njson = { remove = [\"a\"] }\n",
+    ))
+    .unwrap_err();
+    assert!(
+        e.contains("response_transform.max_bytes (11) is larger than the route's max_body_bytes"),
+        "{e}"
+    );
 }

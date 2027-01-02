@@ -2165,7 +2165,9 @@ async fn prepare<'r>(
             find_header,
             query,
         );
+        let mut client_target = None;
         if t.has_query() {
+            client_target = Some(upstream_target.to_string());
             let (p, q) = match upstream_target.split_once('?') {
                 Some((p, q)) => (p, Some(q)),
                 None => (upstream_target.as_ref(), None),
@@ -2180,8 +2182,13 @@ async fn prepare<'r>(
         }
         let body = framing != Framing::None && t.request_wanted(find_header("content-type"));
         let answer = t.has_response_json() && method != b"HEAD";
-        if body || answer {
-            xform = Some(Box::new(Xform { t, env, body }));
+        if body || answer || client_target.is_some() {
+            xform = Some(Box::new(Xform {
+                t,
+                env,
+                body,
+                client_target,
+            }));
         }
     }
     // An answer the route's transform rewrites must come back unencoded.
@@ -2950,6 +2957,9 @@ struct Xform<'r> {
     t: &'r crate::transform::Transform,
     env: crate::transform::Env,
     body: bool,
+    /// The target before the query rules, which an idempotency key is
+    /// matched on.
+    client_target: Option<String>,
 }
 
 /// A JSON request matched to a gRPC method; its body is read whole first.
@@ -3550,19 +3560,31 @@ async fn body_gate<R: AsyncRead + Unpin>(
         });
     }
     // The route's JSON transform, after the OpenAPI check: what goes
-    // upstream (and is signed, and keyed for idempotency) is its result.
-    let body = match transform {
-        Some(x) => {
-            x.t.request_body(&body, &x.env)
-                .map_err(|message| Answer::Refused {
-                    status: 400,
-                    error: "invalid_json",
-                    message,
-                    extra: Vec::new(),
-                    reuse: false,
-                })?
-        }
+    // upstream (and is signed) is its result. An idempotency key is matched
+    // on the client's own body, as a rule may put a value in that differs
+    // each time, such as `$request_id`.
+    let client_body = transform.filter(|_| idem.is_some()).map(|_| body.clone());
+    let body = match transform.map(|x| x.t.request_body(&body, &x.env)) {
         None => body,
+        Some(Ok(b)) => b,
+        Some(Err(crate::transform::BodyError::Invalid(message))) => {
+            return Err(Answer::Refused {
+                status: 400,
+                error: "invalid_json",
+                message,
+                extra: Vec::new(),
+                reuse: false,
+            });
+        }
+        Some(Err(crate::transform::BodyError::Busy)) => {
+            return Err(Answer::Refused {
+                status: 503,
+                error: "busy",
+                message: "too many large requests are in progress; try again shortly".into(),
+                extra: vec![("retry-after", "1".into())],
+                reuse: false,
+            });
+        }
     };
     write_whole_head(
         c,
@@ -3583,10 +3605,15 @@ async fn body_gate<R: AsyncRead + Unpin>(
     let (Some(i), Some(key)) = (idem, f.idem_key.as_deref()) else {
         return Ok((permit, None));
     };
-    // The request as the upstream gets it: method, path and query, body.
+    // The request as the upstream gets it: method, path and query, body,
+    // before the route's transform.
     let line = c.out.split(|&b| b == b'\r').next().unwrap_or(b"");
-    let target = String::from_utf8_lossy(line.split(|&b| b == b' ').nth(1).unwrap_or(b"/"));
-    let fp = crate::idempotency::fingerprint(method, &target, &body);
+    let target = match f.xform.as_ref().and_then(|x| x.client_target.as_deref()) {
+        Some(t) => std::borrow::Cow::Borrowed(t),
+        None => String::from_utf8_lossy(line.split(|&b| b == b' ').nth(1).unwrap_or(b"/")),
+    };
+    let fp =
+        crate::idempotency::fingerprint(method, &target, client_body.as_deref().unwrap_or(&body));
     let scope = idem_scope(&route.name, log, &f.idem_client);
     idem_begin(shared, &scope, key, fp, i)
         .await
@@ -5922,6 +5949,11 @@ async fn transform_answer<R: AsyncRead + Unpin>(
     ) {
         return Ok(None);
     }
+    // Room for the held body in the gateway-wide body budget, until the
+    // rewritten one replaces it.
+    let Some(_permit) = x.t.hold_permit(framing.length()) else {
+        return Ok(None);
+    };
     let Some((body, end)) =
         hold_body(src, ubuf, resp.len, framing, x.t.response_max(), read_in).await?
     else {
