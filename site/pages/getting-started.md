@@ -99,7 +99,7 @@ curl -i http://127.0.0.1:8080/private/                        # 401, no key
 curl -i -H 'x-api-key: <the key>' http://127.0.0.1:8080/private/  # 200
 for i in $(seq 6); do
   curl -s -o /dev/null -w '%{http_code} ' -H 'x-api-key: <the key>' http://127.0.0.1:8080/private/
-done; echo                                                    # 200 200 200 429 ...
+done; echo                                                    # 200 200 429 ...
 ```
 
 The service never sees the key. It gets `X-Consumer-Name: my-app` instead,

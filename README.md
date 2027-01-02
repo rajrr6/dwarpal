@@ -451,8 +451,9 @@ so any language can check it.
 | `PUT /api/openapi/{name}` / `DELETE` | save a spec in the config (`{"spec"?, "base_path"?, "max_body_bytes"?, "reject_unknown_query"?, "import"?: {"upstream", "layout"?, "project"?, "validate"?, "responses"?, "auth"?}}`), with `import` making its routes and replacing an earlier import's / remove one no route checks against |
 | `GET /api/maintenance` | `[maintenance]` as it stands: `enabled`, `routes`, `status`, `body`, `retry_after_secs`, `allow_ips`, and the bypass header's name with `value_set` (never its file) |
 | `POST /api/maintenance` | turn maintenance mode on or off: `{"enabled", "routes"?, "status"?, "body"?, "content_type"?, "retry_after_secs"?, "allow_ips"?}`; fields left out stay, `""` or `0` clears one. Saved to the config file and written to the history as `maintenance_on` or `maintenance_off`. Owner and Admin on all projects. The bypass header is set in the config file only |
-| `GET /api/attacks` / `PUT` / `DELETE` | attack detection: its settings, what it found and who is blocked / turn it on with new settings (`{"signatures", "brute_force", "scan", "flood", "window_secs", "ignore_ips", "email_every_secs", "repeat_minutes"}`) / turn it off everywhere |
-| `GET /api/cluster` / `POST /api/cluster/promote` | this gateway's fleet: site, role, stores and the other gateways / make this site the primary, with `{"site"}` naming this site (see [docs/DISASTER-RECOVERY.md](docs/DISASTER-RECOVERY.md)) |
+| `GET /api/attacks` / `PUT` / `DELETE` | attack detection: its settings, what it found and who is blocked / turn it on with new settings (`{"signatures"?, "brute_force"?, "scan"?, "flood"?, "window_secs"?, "ignore_ips"?, "email_every_secs"?, "repeat_minutes"?}`) / turn it off everywhere (changes: Owner, Admin or Security) |
+| `POST /api/attacks/blocks` / `DELETE /api/attacks/blocks/{ip}` | block an address by hand: `{"ip", "minutes"?, "reason"?}` (default 60 minutes) / lift a block (Owner, Admin or Security) |
+| `GET /api/cluster` / `POST /api/cluster/promote` | this gateway's fleet: site, role, stores and the other gateways / make this site the primary, with `{"site"}` naming this site (Owner; see [docs/DISASTER-RECOVERY.md](docs/DISASTER-RECOVERY.md)) |
 | `POST /api/reload` | re-read the config file |
 | `GET /api/secrets` / `POST /api/secrets/refresh` | where each `[secrets.env]` entry comes from, its version, last fetch and error (never values) / fetch them all now and apply any change (Owner) |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
@@ -1080,7 +1081,7 @@ timeout_ms = 1000       # longest wait for one call; past it the call has failed
 - A call starts on the thread serving the connection, with a small slice
   of fuel (100,000 for all the route's plugins together, well under a
   millisecond). Most plugins end within it. One that needs more runs again
-  from the start on a pool of threads of its own, so a slow plugin holds
+  from the start on the blocking thread pool, so a slow plugin holds
   only the request it is working on. Since a plugin sees nothing but its
   input, the second run gives the same answer.
 - Plugins may not touch framing or connection headers (`content-length`,
@@ -1466,7 +1467,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[[llm.price]]` | `model`, `input`, `output`, `cached_input` | what a model costs, in US dollars per million tokens |
 | `[[mcp.route]]` | `route`, `allow_tools`, `deny_tools`, `keys`, `calls_per_minute` | tool rules and call limits for a route in front of an MCP server |
 | `[[plugin]]` | `name`, `file`, `routes` | a WebAssembly plugin, run on these routes (default: all) |
-| | `fail_open`, `fuel`, `max_memory_mb`, `timeout_ms` | what to do when it fails (default: answer 500), and its work, memory and time limits per call (default 10,000,000, 16 MiB and 1000 ms). A call starts on the serving thread with a small slice of fuel; one that needs more runs again on a thread pool of its own, so a slow plugin holds only its own request (see [WebAssembly plugins](#webassembly-plugins)) |
+| | `fail_open`, `fuel`, `max_memory_mb`, `timeout_ms` | what to do when it fails (default: answer 500), and its work, memory and time limits per call (default 10,000,000, 16 MiB and 1000 ms). A call starts on the serving thread with a small slice of fuel; one that needs more runs again on the blocking thread pool, so a slow plugin holds only its own request (see [WebAssembly plugins](#webassembly-plugins)) |
 | `[portal]` | `listen` | developer portal (optional); `listen` must be loopback unless `[portal.tls]` is set |
 | | `public_url`, `gateway_url`, `title` | the portal's own address (for invite links), the gateway's address (for examples), the page title |
 | | `allow_remote` | allow a non-loopback portal address over plain HTTP (default `false`) |
@@ -1683,8 +1684,8 @@ allow_groups = ["admins"]         # only consumers in one of these
 deny_groups = ["suspended"]       # checked first
 ```
 
-`groups` works on `[[api_key]]`, `[[basic_auth_user]]`, `[[client_cert]]`
-and `[[jwt_issuer]]`; `groups_claim` on `[[jwt_issuer]]` and
+`groups` works on `[[api_key]]`, `[[basic_auth_user]]`, `[[hmac_credential]]`,
+`[[client_cert]]` and `[[jwt_issuer]]`; `groups_claim` on `[[jwt_issuer]]` and
 `[[oauth_introspection]]`. After the consumer signs in, and after its `routes`
 are checked, a consumer in any `deny_groups` group gets `403` ("this
 consumer is in a group this route denies"), and with `allow_groups` set,
@@ -2153,7 +2154,7 @@ a `message` and the `request_id`:
 | 405 | `method_not_allowed` | path matches, method doesn't |
 | 401 | `unauthorized` | key, token, client certificate, password or signature missing or wrong (for tokens, with `WWW-Authenticate: Bearer error="invalid_token"`; for Basic, with `WWW-Authenticate: Basic realm="<realm>", charset="UTF-8"`; for HMAC, with a `Signature` challenge) |
 | 403 | `forbidden` | key, token, certificate or user valid but not allowed on this route, or in no group the route allows (or in one it denies) |
-| 503 | `busy` | with `auth = "basic"`: too many passwords being checked at once; see `Retry-After` |
+| 503 | `busy` | too many passwords or signatures being checked at once (`auth = "basic"` or `"hmac"`), or too many large bodies held whole at once (signing, transforms, LLM routes); see `Retry-After` |
 | 429 | `rate_limited` | over the limit; see `Retry-After` and `RateLimit-Reset` (seconds until the bucket is full) |
 | 413 | `body_too_large` | request body past the route's limit |
 | 502 | `upstream_error` | the upstream failed or could not be reached |

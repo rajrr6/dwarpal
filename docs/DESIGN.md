@@ -186,7 +186,8 @@ connection on. The proxy's certificate is loaded once, and
     refuses it there.
   - **DNS-01**, the only one that can get wildcards: `src/dns.rs` adds
     `_acme-challenge` TXT records through Cloudflare's, Route 53's or
-    DigitalOcean's API or the operator's own program, waits `propagation_secs`, and removes them
+    DigitalOcean's API or the operator's own program, waits
+    `propagation_secs`, and removes them
     when the order ends, however it ends. `tests/acme/pebble.sh` checks
   the whole flow against Pebble, Let's Encrypt's test server, in CI, for
   each challenge (DNS-01 with a wildcard, through Pebble's test DNS
@@ -545,8 +546,8 @@ HTTP/1.1). The rest of the core keeps writing and reading HTTP/1.1, and
 added), the body, as HTTP/1.1 framed it, goes out as DATA frames as fast as
 the upstream's flow control allows, and the answer reads back as an
 HTTP/1.1 response: as is when it has a length, otherwise chunked with the
-HTTP/2 trailers as the chunked trailer section. A gRPC answer is always
-chunked, its length dropped, since only a chunked body carries the
+HTTP/2 trailers as the chunked trailer section. A gRPC answer with a body is
+always chunked, its length dropped, since only a chunked body carries the
 trailers that hold `grpc-status`. An HTTP/1.1 client gets
 that response as it is; for HTTP/2 and HTTP/3 clients the chunked trailers
 become trailers again. So all the response handling (plugins, shaping,
