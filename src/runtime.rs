@@ -40,6 +40,11 @@ pub struct Runtime {
     pub jwt: crate::jwt::Verifier,
     /// Clients known by certificate, for `auth = "mtls"` routes.
     pub client_certs: crate::auth::CertStore,
+    /// Users and passwords for `auth = "basic"` routes. Shared with the
+    /// previous runtime while the users are unchanged, so a reload (DNS
+    /// refresh, key edit, certificate renewal, cluster sync) keeps the
+    /// cache of checked passwords.
+    pub basic: Arc<crate::auth::BasicStore>,
     /// Every `[[ext_auth]]` service, in config order.
     pub ext_auth: Vec<Arc<crate::extauth::Service>>,
     /// Each route's ext_auth service, by route index; `None` for a route
@@ -245,6 +250,12 @@ impl Runtime {
             keys: KeyStore::new(&cfg.api_keys),
             jwt: crate::jwt::Verifier::new(&cfg.jwt_issuers)?,
             client_certs: crate::auth::CertStore::new(&cfg.client_certs),
+            basic: previous
+                .filter(|p| p.cfg.basic_auth_users == cfg.basic_auth_users)
+                .map_or_else(
+                    || Arc::new(crate::auth::BasicStore::new(&cfg.basic_auth_users)),
+                    |p| Arc::clone(&p.basic),
+                ),
             signers,
             balancers,
             cfg,
@@ -1042,6 +1053,68 @@ upstream = "u"
         let mut b = [0u8; 8];
         getrandom::fill(&mut b).unwrap();
         std::env::temp_dir().join(format!("dwarpal-{tag}-{}.toml", hex::encode(b)))
+    }
+
+    #[tokio::test]
+    async fn basic_password_cache_survives_reloads_until_users_change() {
+        use base64::Engine as _;
+        let mut c = cfg("127.0.0.1:1", "/a");
+        c.routes[0].auth = crate::config::AuthMode::Basic;
+        let hash = |pw: &str| {
+            crate::auth::hash_password_with(pw, b"0123456789abcdef", crate::auth::MIN_ITERATIONS)
+        };
+        c.basic_auth_users.push(crate::config::BasicAuthUserConfig {
+            name: "ann".into(),
+            password_hash: hash("pw"),
+            routes: Vec::new(),
+            rate_limit: None,
+            groups: Vec::new(),
+        });
+        c.validate().unwrap();
+        let header = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("ann:pw")
+        );
+        let first = Runtime::build(c.clone()).unwrap();
+        assert!(
+            first
+                .basic
+                .authenticate(Some(header.as_bytes()))
+                .await
+                .is_ok()
+        );
+        assert_eq!(first.basic.cached(), 1);
+
+        // Another change (a route's prefix here; DNS, keys or certificates
+        // alike) keeps the store and its cache.
+        let mut other = c.clone();
+        other.routes[0].path_prefix = "/b".into();
+        let (second, _) = Runtime::build_reusing(other, Some(&first)).unwrap();
+        assert!(Arc::ptr_eq(&first.basic, &second.basic));
+        assert_eq!(second.basic.cached(), 1);
+        let (renewed, _) =
+            Runtime::build_renewing(c.clone(), Some(&second), &HashSet::from(["u".to_string()]))
+                .unwrap();
+        assert_eq!(renewed.basic.cached(), 1);
+
+        // A changed hash starts afresh, so the old password stops at once.
+        let mut changed = c.clone();
+        changed.basic_auth_users[0].password_hash = hash("new-pw");
+        let (third, _) = Runtime::build_reusing(changed, Some(&renewed)).unwrap();
+        assert!(!Arc::ptr_eq(&renewed.basic, &third.basic));
+        assert_eq!(third.basic.cached(), 0);
+        assert!(
+            third
+                .basic
+                .authenticate(Some(header.as_bytes()))
+                .await
+                .is_err()
+        );
+        // So does a change to a user's scope or groups.
+        let mut scoped = c.clone();
+        scoped.basic_auth_users[0].groups = vec!["staff".into()];
+        let (fourth, _) = Runtime::build_reusing(scoped, Some(&first)).unwrap();
+        assert_eq!(fourth.basic.cached(), 0);
     }
 
     #[tokio::test]

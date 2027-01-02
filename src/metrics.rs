@@ -56,6 +56,33 @@ fn render_attacks(out: &mut String, totals: &[(crate::attacks::Attack, u64)]) {
     }
 }
 
+/// Adds Basic sign-ins by result, when Basic users are configured, and
+/// requests refused by consumer groups.
+fn render_auth(out: &mut String, basic: bool) {
+    if basic {
+        header(
+            out,
+            "dwarpal_basic_auth_total",
+            "counter",
+            "HTTP Basic sign-ins by result: cached, verified (slow hash run), wrong, missing, malformed or busy.",
+        );
+        for (result, n) in crate::auth::basic_auth_counts() {
+            let _ = writeln!(out, "dwarpal_basic_auth_total{{result=\"{result}\"}} {n}");
+        }
+    }
+    header(
+        out,
+        "dwarpal_group_denied_total",
+        "counter",
+        "Requests refused by a route's allow_groups or deny_groups.",
+    );
+    let _ = writeln!(
+        out,
+        "dwarpal_group_denied_total {}",
+        crate::auth::group_denied_total()
+    );
+}
+
 /// Adds whether each alert rule is firing. Nothing without rules.
 fn render_alerts(out: &mut String, rules: &[(String, bool)]) {
     if rules.is_empty() {
@@ -211,7 +238,7 @@ pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64
         ),
         (
             "dwarpal_auth_failed_total",
-            "Requests refused for a missing, wrong or out-of-scope API key.",
+            "Requests refused for a missing, wrong or out-of-scope API key, token, certificate or password, or by a route's consumer groups.",
             |r| r.auth_failed,
         ),
         (
@@ -278,6 +305,7 @@ pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64
             );
         }
     }
+    render_auth(&mut out, !rt.basic.is_empty());
     if let Some((exported, failed, dropped)) = crate::otel::counts() {
         header(
             &mut out,

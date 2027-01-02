@@ -749,6 +749,44 @@ fn new_key_prints_a_key_and_its_hash() {
     assert_eq!(field("sha256:"), dwarpal::auth::hash_key_hex(&key));
 }
 
+#[test]
+fn hash_password_prints_a_hash_that_checks_out() {
+    let run = |args: &[&str], stdin: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dwarpal"))
+            .arg("hash-password")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run(&["--iterations", "10000"], "pa:ss word\n");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let hash = dwarpal::auth::PasswordHash::parse(text.trim()).unwrap();
+    assert_eq!(hash.iterations(), 10_000);
+    // The newline is not part of the password.
+    assert!(hash.verify(b"pa:ss word"));
+    assert!(!hash.verify(b"pa:ss word\n"));
+    // Two runs, two salts.
+    let again = run(&["--iterations", "10000"], "pa:ss word\n");
+    assert_ne!(String::from_utf8(again.stdout).unwrap(), text);
+    assert!(!run(&[], "").status.success());
+    assert!(!run(&["--iterations", "5"], "pw").status.success());
+}
+
 /// Answers each request with the raw bytes of its body, after waiting
 /// `delay`. The counter goes up as each request arrives in full.
 fn start_body_backend(delay: Duration) -> (u16, Arc<AtomicUsize>) {
@@ -2153,11 +2191,21 @@ path_prefix = "/me"
 upstream = "signed"
 auth = "jwt"
 
+[[route]]
+name = "ops"
+path_prefix = "/ops"
+upstream = "echo"
+auth = "jwt"
+allow_groups = ["ops"]
+deny_groups = ["interns"]
+
 [[jwt_issuer]]
 name = "idp"
 issuer = "https://idp.example"
 audience = ["dwarpal-test"]
 hmac_secret_file = "{jwt}"
+groups = ["employees"]
+groups_claim = "roles"
 "#,
         sign = dir.join("sign").display(),
         jwt = dir.join("jwt").display()
@@ -2263,6 +2311,32 @@ hmac_secret_file = "{jwt}"
     // Routes on other upstreams carry no signature.
     let r = request(gw.port, "GET", "/public/x", &[]).unwrap();
     assert!(echoed(&r.body, "x-dwarpal-signature").is_empty());
+
+    // Groups from the token's `roles` claim, on top of the issuer's.
+    let with_roles = |roles: serde_json::Value| {
+        let mut c = claims("user-7", now + 300, "dwarpal-test");
+        c["roles"] = roles;
+        let auth = format!("Bearer {}", hs256(jwt_secret, c));
+        request(gw.port, "GET", "/ops", &[("authorization", &auth)]).unwrap()
+    };
+    let r = with_roles(serde_json::json!(["ops", "dev"]));
+    assert_eq!(r.status, 200, "{}", r.body);
+    // The bearer token goes on as before: only Basic passwords are kept back.
+    assert_eq!(echoed(&r.body, "authorization").len(), 1, "{}", r.body);
+    let r = with_roles(serde_json::json!("ops interns"));
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(
+        r.body.contains("in a group this route denies"),
+        "{}",
+        r.body
+    );
+    let r = with_roles(serde_json::json!([]));
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(
+        r.body.contains("in no group this route allows"),
+        "{}",
+        r.body
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2365,9 +2439,17 @@ path_prefix = "/payments"
 upstream = "echo"
 auth = "mtls"
 
+[[route]]
+name = "ledger"
+path_prefix = "/ledger"
+upstream = "echo"
+auth = "mtls"
+allow_groups = ["auditors"]
+
 [[client_cert]]
 name = "bank-a"
 cert_sha256 = "{bank_print}"
+groups = ["banks"]
 
 [[client_cert]]
 name = "rogue"
@@ -2383,6 +2465,14 @@ cert_sha256 = "{rogue_print}"
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
     assert_eq!(echoed(&text, "x-consumer-name"), ["bank-a"], "{text}");
     assert_eq!(echoed(&text, "x-consumer-auth"), ["mtls"], "{text}");
+    // A route for another consumer group refuses it.
+    let text = https_request_as(
+        gw.tls_port,
+        b"GET /ledger HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        Some((&bank_cert, &bank_key)),
+    );
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(text.contains("in no group this route allows"), "{text}");
     // No certificate, or one the CA signed but the config does not list.
     let text = https_request_as(gw.tls_port, req, None);
     assert!(text.starts_with("HTTP/1.1 401"), "{text}");
@@ -5691,6 +5781,14 @@ timeout_ms = 300
         r.body
     );
     assert!(echoed(&r.body, "x-secret").is_empty(), "{}", r.body);
+    // Only `basic` routes keep the Authorization header back: on an `ext`
+    // route the client's own goes on to the upstream, as before.
+    assert_eq!(
+        echoed(&r.body, "authorization"),
+        ["Bearer good"],
+        "{}",
+        r.body
+    );
     let head = seen.lock().unwrap().last().unwrap().clone();
     assert!(
         head.starts_with("GET /check/ext/orders HTTP/1.1\r\n"),
@@ -6187,4 +6285,227 @@ address = "127.0.0.1:{dead}"
             .status,
         200
     );
+}
+
+/// `Authorization: Basic` for `user:password`.
+fn basic(user: &str, password: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    )
+}
+
+#[test]
+fn basic_auth_and_consumer_groups_core() {
+    basic_auth_and_consumer_groups("core");
+}
+
+#[test]
+fn basic_auth_and_consumer_groups_pingora() {
+    basic_auth_and_consumer_groups("pingora");
+}
+
+fn basic_auth_and_consumer_groups(engine: &str) {
+    // The fewest iterations allowed, so the debug build's tests stay fast.
+    let hash = |pw: &str| {
+        dwarpal::auth::hash_password_with(pw, b"test-salt-16byte", dwarpal::auth::MIN_ITERATIONS)
+    };
+    let backend = start_echo_backend();
+    let extra = format!(
+        r#"
+[[route]]
+name = "intranet"
+path_prefix = "/intranet"
+upstream = "echo"
+auth = "basic"
+
+[[route]]
+name = "staff"
+path_prefix = "/staff"
+upstream = "echo"
+auth = "basic"
+realm = "Staff area"
+allow_groups = ["staff"]
+deny_groups = ["suspended"]
+
+[[route]]
+name = "relay"
+path_prefix = "/relay"
+upstream = "echo"
+auth = "basic"
+forward_credentials = true
+
+[[route]]
+name = "guarded"
+path_prefix = "/guarded"
+upstream = "echo"
+auth = "basic"
+ip_rate_limit = {{ requests_per_second = 0.01, burst = 2 }}
+
+[[route]]
+name = "keyed"
+path_prefix = "/keyed"
+upstream = "echo"
+auth = "api_key"
+deny_groups = ["contractors"]
+
+[[basic_auth_user]]
+name = "alice"
+password_hash = "{alice}"
+groups = ["staff"]
+
+[[basic_auth_user]]
+name = "bob"
+password_hash = "{bob}"
+groups = ["staff", "suspended"]
+
+[[basic_auth_user]]
+name = "carol"
+password_hash = "{carol}"
+routes = ["relay"]
+
+[[basic_auth_user]]
+name = "dave"
+password_hash = "{dave}"
+
+[[api_key]]
+name = "contractor"
+key_sha256 = "{contractor}"
+groups = ["contractors"]
+"#,
+        alice = hash("alice:pw"),
+        bob = hash("bob-pw"),
+        carol = hash("carol-pw"),
+        dave = hash("dave-pw"),
+        contractor = dwarpal::auth::hash_key_hex("contractor-key"),
+    );
+    let gw = start_gateway_with(engine, backend, free_port(), &extra);
+    let get = |path: &str, auth: Option<&str>| {
+        let mut h = vec![("x-consumer-name", "admin")];
+        if let Some(a) = auth {
+            h.push(("authorization", a));
+        }
+        request(gw.port, "GET", path, &h).unwrap()
+    };
+    let challenge = |realm: &str| format!("Basic realm=\"{realm}\", charset=\"UTF-8\"");
+
+    // No credentials, a wrong password, an unknown user and a header that
+    // is not user:password in base64: 401 with a Basic challenge, whose
+    // realm is the route's name unless the route names one.
+    let r = get("/intranet", None);
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(
+        r.header("www-authenticate"),
+        Some(challenge("intranet").as_str())
+    );
+    let r = get("/staff", None);
+    assert_eq!(
+        r.header("www-authenticate"),
+        Some(challenge("Staff area").as_str())
+    );
+    for bad in [
+        basic("alice", "wrong"),
+        basic("alice", "alice"),
+        basic("nobody", "alice:pw"),
+        "Basic !!!not-base64".to_string(),
+        "Basic YWxpY2U=".to_string(),
+        "Bearer abc".to_string(),
+    ] {
+        let r = get("/intranet", Some(&bad));
+        assert_eq!(r.status, 401, "{bad}: {}", r.body);
+        assert_eq!(
+            r.header("www-authenticate"),
+            Some(challenge("intranet").as_str()),
+            "{bad}"
+        );
+        assert!(r.body.contains("unauthorized"), "{}", r.body);
+    }
+
+    // The right password (with a colon in it) gets through, twice (the
+    // second from the cache): the user is the consumer, and neither the
+    // password nor the client's own consumer header reaches the upstream.
+    let alice = basic("alice", "alice:pw");
+    for _ in 0..2 {
+        let r = get("/intranet/x", Some(&alice));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(echoed(&r.body, "x-consumer-name"), ["alice"], "{}", r.body);
+        assert_eq!(echoed(&r.body, "x-consumer-auth"), ["basic"], "{}", r.body);
+        assert!(echoed(&r.body, "authorization").is_empty(), "{}", r.body);
+    }
+    // Unless the route passes it on.
+    let carol = basic("carol", "carol-pw");
+    let r = get("/relay", Some(&carol));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        echoed(&r.body, "authorization"),
+        std::slice::from_ref(&carol),
+        "{}",
+        r.body
+    );
+    assert_eq!(echoed(&r.body, "x-consumer-name"), ["carol"], "{}", r.body);
+
+    // A user scoped to other routes: 403.
+    let r = get("/intranet", Some(&carol));
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(
+        r.body.contains("this user may not call this route"),
+        "{}",
+        r.body
+    );
+
+    // Groups: alice is staff; bob is staff but suspended (deny first);
+    // dave is in no group.
+    assert_eq!(get("/staff", Some(&alice)).status, 200);
+    let r = get("/staff", Some(&basic("bob", "bob-pw")));
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(
+        r.body.contains("in a group this route denies"),
+        "{}",
+        r.body
+    );
+    let r = get("/staff", Some(&basic("dave", "dave-pw")));
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(
+        r.body.contains("in no group this route allows"),
+        "{}",
+        r.body
+    );
+    // Bob and dave are fine where no group list applies.
+    assert_eq!(get("/intranet", Some(&basic("bob", "bob-pw"))).status, 200);
+
+    // API keys carry groups too.
+    let key = |k: &str| request(gw.port, "GET", "/keyed", &[("x-api-key", k)]).unwrap();
+    assert_eq!(key(KEY).status, 200);
+    let r = key("contractor-key");
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(
+        r.body.contains("in a group this route denies"),
+        "{}",
+        r.body
+    );
+
+    // Failed sign-ins count against the route's per-address limit, which
+    // is checked before any password is.
+    for _ in 0..2 {
+        assert_eq!(get("/guarded", Some(&basic("alice", "guess"))).status, 401);
+    }
+    let r = get("/guarded", Some(&alice));
+    assert_eq!(r.status, 429, "{}", r.body);
+
+    let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+    for want in [
+        "dwarpal_basic_auth_total{result=\"verified\"}",
+        "dwarpal_basic_auth_total{result=\"cached\"}",
+        "dwarpal_basic_auth_total{result=\"wrong\"}",
+        "dwarpal_auth_failed_total{route=\"intranet\"}",
+    ] {
+        assert!(m.contains(want), "{want}: {m}");
+    }
+    let denied: u64 = m
+        .lines()
+        .find_map(|l| l.strip_prefix("dwarpal_group_denied_total "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap();
+    assert!(denied >= 3, "{m}");
 }

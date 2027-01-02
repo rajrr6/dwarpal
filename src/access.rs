@@ -636,6 +636,7 @@ pub fn filter(id: &Identity, cfg: &Config, segments: &[&str], v: &mut Value) {
             retain(v, "projects", |x| str_in(&x["name"], &projects));
             retain(v, "api_keys", |x| sees_routes(&x["routes"]));
             retain(v, "client_certs", |x| sees_routes(&x["routes"]));
+            retain(v, "basic_auth_users", |x| sees_routes(&x["routes"]));
             if let Some(llm) = v.get_mut("llm").filter(|l| l.is_object()) {
                 retain(llm, "routes", |x| str_in(&x["route"], &routes));
             }

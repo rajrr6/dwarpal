@@ -116,6 +116,7 @@ name = "demo-merchant"
 key_sha256 = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"  # sha256("foo"), demo only
 routes = ["payments"]                                      # empty = all api_key routes
 rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route's limit
+groups = ["merchants"]                                     # for routes' allow_groups / deny_groups
 
 # JWT bearer tokens from an identity provider, for routes with
 # auth = "jwt" (add `auth = "jwt"` to a [[route]]).
@@ -124,6 +125,28 @@ rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route'
 # issuer = "https://example.auth0.com/"
 # audience = ["https://api.example.com"]
 # jwks_url = "https://example.auth0.com/.well-known/jwks.json"
+# groups = ["employees"]          # every subject's groups
+# groups_claim = "roles"          # plus those in this claim (a list, or names split by spaces)
+
+# HTTP Basic: a user name and password, for routes with auth = "basic".
+# Passwords are stored only as salted PBKDF2-SHA256 hashes. Make one with:
+#   dwarpal hash-password          (reads the password on stdin)
+# [[route]]
+# name = "reports"
+# path_prefix = "/reports"
+# upstream = "payments"
+# auth = "basic"
+# realm = "Reports"               # the WWW-Authenticate realm; default: the route's name
+# ip_rate_limit = { requests_per_second = 1, burst = 10 }  # limits password guessing
+# allow_groups = ["finance"]      # only consumers in one of these groups
+# deny_groups = ["suspended"]     # checked first
+# forward_credentials = false     # true passes the Authorization header upstream
+#
+# [[basic_auth_user]]
+# name = "ann"                    # the consumer name
+# password_hash = "$pbkdf2-sha256$i=600000$<salt>$<hash>"
+# routes = ["reports"]            # empty = all basic routes
+# groups = ["finance"]
 
 # External authorization: your own auth service (or OPA, or an LDAP or
 # OAuth bridge) decides each request on routes with auth = "ext" and
@@ -159,6 +182,7 @@ rate_limit = { requests_per_second = 50, burst = 100 }     # replaces the route'
 # name = "partner-bank"
 # cert_sha256 = "<sha256 of the client's certificate>"
 # routes = ["payments"]
+# groups = ["banks"]
 
 # Signed requests to an upstream: add to its [[upstream]]
 # sign_secret_file = "/etc/dwarpal/payments-hmac"

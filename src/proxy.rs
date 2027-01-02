@@ -38,8 +38,8 @@ pub struct Ctx {
     request_id: String,
     route: Option<usize>,
     consumer: Option<String>,
-    /// How the consumer proved who it is: `api_key`, `jwt:<issuer>` or
-    /// `mtls`.
+    /// How the consumer proved who it is: `api_key`, `jwt:<issuer>`,
+    /// `mtls` or `basic`.
     consumer_auth: Option<String>,
     rate: Option<Decision>,
     client_ip: Option<IpAddr>,
@@ -426,9 +426,11 @@ impl Gateway {
             crate::signing::HEADER,
         ];
         let req = session.req_header();
+        let strip_auth = ctx.route().is_some_and(RouteConfig::strips_authorization);
         let mut out: Vec<(String, String)> = req
             .headers
             .iter()
+            .filter(|(n, _)| !(strip_auth && *n == http::header::AUTHORIZATION))
             .filter(|(n, _)| {
                 let n = n.as_str().as_bytes();
                 // `eq_hdr` takes `_` for `-`, so spoofed spellings go too.
@@ -1210,6 +1212,9 @@ impl ProxyHttp for Gateway {
         }
 
         let mut consumer_limit = None;
+        // The signed-in consumer's groups, for the route's group lists.
+        let mut consumer_groups: &[String] = &[];
+        let mut jwt_groups = Vec::new();
         if route.auth == AuthMode::ApiKey {
             let presented = session
                 .req_header()
@@ -1248,6 +1253,7 @@ impl ProxyHttp for Gateway {
                     ctx.consumer = Some(c.name.clone());
                     ctx.consumer_auth = Some("api_key".into());
                     consumer_limit = c.rate_limit;
+                    consumer_groups = &c.groups;
                 }
             }
         }
@@ -1297,6 +1303,7 @@ impl ProxyHttp for Gateway {
                     ctx.consumer_auth = Some(format!("jwt:{}", s.issuer));
                     ctx.consumer = Some(s.name);
                     consumer_limit = s.rate_limit;
+                    jwt_groups = s.groups;
                 }
             }
         }
@@ -1339,10 +1346,65 @@ impl ProxyHttp for Gateway {
                     ctx.consumer = Some(k.name.clone());
                     ctx.consumer_auth = Some("mtls".into());
                     consumer_limit = k.rate_limit;
+                    consumer_groups = &k.groups;
                 }
             }
         }
 
+        if route.auth == AuthMode::Basic {
+            let header = session
+                .req_header()
+                .headers
+                .get("authorization")
+                .map(|v| v.as_bytes());
+            match rt.basic.authenticate(header).await {
+                Err(crate::auth::BasicRefusal::Busy) => {
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            503,
+                            "busy",
+                            crate::auth::BasicRefusal::Busy.message(),
+                            &[("retry-after", "1".to_string())],
+                        )
+                        .await;
+                }
+                Err(why) => {
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            401,
+                            "unauthorized",
+                            why.message(),
+                            &[("www-authenticate", route.basic_challenge())],
+                        )
+                        .await;
+                }
+                Ok(k) if !k.may_call(&route.name) => {
+                    ctx.consumer = Some(k.name.clone());
+                    ctx.consumer_auth = Some("basic".into());
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            403,
+                            "forbidden",
+                            "this user may not call this route",
+                            &[],
+                        )
+                        .await;
+                }
+                Ok(k) => {
+                    rate_who = Some(format!("basic:{}", k.name));
+                    ctx.consumer = Some(k.name.clone());
+                    ctx.consumer_auth = Some("basic".into());
+                    consumer_limit = k.rate_limit;
+                    consumer_groups = &k.groups;
+                }
+            }
+        }
         if route.auth == AuthMode::Ext {
             let Some(svc) = rt.route_ext_auth[index].clone() else {
                 return self
@@ -1434,6 +1496,18 @@ impl ProxyHttp for Gateway {
             }
         }
 
+        // The route's consumer groups, once someone signed in: deny first.
+        if !jwt_groups.is_empty() {
+            consumer_groups = &jwt_groups;
+        }
+        if let Err(why) =
+            crate::auth::check_groups(consumer_groups, &route.allow_groups, &route.deny_groups)
+        {
+            return self
+                .respond_json(session, ctx, 403, "forbidden", why, &[])
+                .await;
+        }
+
         let caller_limit = consumer_limit.or(rt.route_limits[index]);
         if caller_limit.is_some() || route.total_rate_limit.is_some() {
             let key = caller_limit.map(|_| {
@@ -1467,11 +1541,13 @@ impl ProxyHttp for Gateway {
         }
         if rt.plugins.applies_to(&route.name) {
             let key_header = rt.cfg.server.api_key_header.as_str();
+            let strip_auth = route.strips_authorization();
             let req = session.req_header();
             let headers: Vec<(String, String)> = req
                 .headers
                 .iter()
                 .filter(|(n, _)| !crate::fastcore::eq_hdr(n.as_str().as_bytes(), key_header))
+                .filter(|(n, _)| !(strip_auth && *n == http::header::AUTHORIZATION))
                 .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
                 .collect();
             let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
@@ -1807,6 +1883,10 @@ impl ProxyHttp for Gateway {
         upstream_request.remove_header(server.api_key_header.as_str());
         upstream_request.remove_header(server.consumer_header.as_str());
         upstream_request.remove_header(crate::fastcore::CONSUMER_AUTH_HEADER);
+        // A Basic route's password stays here unless the route passes it on.
+        if ctx.route().is_some_and(RouteConfig::strips_authorization) {
+            upstream_request.remove_header("authorization");
+        }
         // Many upstreams read `x_consumer_name` as `x-consumer-name`, so the
         // underscore spellings of the headers the gateway sets go too.
         let spoofs: Vec<_> = upstream_request

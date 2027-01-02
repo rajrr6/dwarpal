@@ -46,6 +46,12 @@ pub struct Config {
     pub jwt_issuers: Vec<JwtIssuerConfig>,
     #[serde(default, rename = "client_cert", skip_serializing_if = "Vec::is_empty")]
     pub client_certs: Vec<ClientCertConfig>,
+    #[serde(
+        default,
+        rename = "basic_auth_user",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub basic_auth_users: Vec<BasicAuthUserConfig>,
     /// External authorization services that routes with `auth = "ext"`
     /// ask about each request. See [`crate::extauth`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1626,6 +1632,32 @@ pub struct ClientCertConfig {
     pub routes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
+    /// Consumer groups, for routes' `allow_groups` and `deny_groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+}
+
+/// A user name and password for routes with `auth = "basic"` (HTTP Basic,
+/// RFC 7617).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BasicAuthUserConfig {
+    /// The user name, which is also the consumer name in logs, limits and
+    /// the consumer header.
+    pub name: String,
+    /// A salted PBKDF2-SHA256 hash of the password, never the password:
+    /// `$pbkdf2-sha256$i=<iterations>$<salt>$<hash>`. Make one with
+    /// `dwarpal hash-password`.
+    pub password_hash: String,
+    /// Routes this user may call. Empty means every `basic` route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    /// A limit for this user, replacing the route's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
+    /// Consumer groups, for routes' `allow_groups` and `deny_groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
 }
 
 /// The default ACME directory: Let's Encrypt's production service.
@@ -2048,6 +2080,9 @@ pub enum AuthMode {
     /// A client certificate from one of the `[[client_cert]]`s, over the
     /// HTTPS listener with `[server.tls.client_auth]`.
     Mtls,
+    /// A user name and password (HTTP Basic) from one of the
+    /// `[[basic_auth_user]]`s.
+    Basic,
     /// The answer of an external authorization service, one of the
     /// `[[ext_auth]]`s, named by the route's `ext_auth`.
     Ext,
@@ -2149,6 +2184,15 @@ pub struct JwtIssuerConfig {
     /// A limit for each subject, replacing the route's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
+    /// Consumer groups every subject of this issuer is in, for routes'
+    /// `allow_groups` and `deny_groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// A claim whose value (a list of strings, or one string of names
+    /// separated by spaces) adds groups to the subject's, such as
+    /// `groups` or `roles`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_claim: Option<String>,
 }
 
 fn default_leeway() -> u64 {
@@ -2202,6 +2246,22 @@ pub struct RouteConfig {
     /// Client addresses or CIDR blocks refused on this route, checked first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_ips: Vec<String>,
+    /// Consumer groups allowed on this route, after sign-in. Empty means
+    /// any consumer not in `deny_groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_groups: Vec<String>,
+    /// Consumer groups refused on this route, checked first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_groups: Vec<String>,
+    /// With `auth = "basic"`: the realm in the `WWW-Authenticate`
+    /// challenge. Empty means the route's name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub realm: String,
+    /// With `auth = "basic"`: pass the client's `Authorization` header on
+    /// to the upstream. Off by default, so the upstream never sees the
+    /// password.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forward_credentials: bool,
     /// The project this route belongs to, a label the dashboard groups and
     /// filters by. Empty means no project.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -2261,6 +2321,26 @@ pub struct RouteConfig {
     /// [`KubernetesSource`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: KubernetesSource,
+}
+
+impl RouteConfig {
+    /// The `WWW-Authenticate` challenge an `auth = "basic"` route answers a
+    /// missing or wrong password with.
+    pub fn basic_challenge(&self) -> String {
+        let realm = if self.realm.is_empty() {
+            &self.name
+        } else {
+            &self.realm
+        };
+        format!("Basic realm=\"{realm}\", charset=\"UTF-8\"")
+    }
+
+    /// Whether the client's `Authorization` header is kept from the
+    /// upstream (and from plugins): on `basic` routes, unless
+    /// `forward_credentials` is set.
+    pub fn strips_authorization(&self) -> bool {
+        self.auth == AuthMode::Basic && !self.forward_credentials
+    }
 }
 
 /// Idempotency keys on a route.
@@ -2369,6 +2449,9 @@ pub struct ApiKeyConfig {
     /// Routes this key may call. Empty means every `api_key` route.
     #[serde(default)]
     pub routes: Vec<String>,
+    /// Consumer groups, for routes' `allow_groups` and `deny_groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -3943,6 +4026,7 @@ impl Config {
                     return err(format!("route '{}' names unknown jwt_issuer '{i}'", r.name));
                 }
             }
+            validate_route_basic_and_groups(r, self.basic_auth_users.is_empty())?;
             if r.auth == AuthMode::Ext && r.ext_auth.is_empty() {
                 return err(format!(
                     "route '{}' uses auth = \"ext\" but names no ext_auth service",
@@ -4075,6 +4159,51 @@ impl Config {
                 if !route_names.contains(r.as_str()) {
                     return err(format!("jwt_issuer '{}' names unknown route '{r}'", j.name));
                 }
+            }
+        }
+
+        let mut basic_names = HashSet::new();
+        for u in &self.basic_auth_users {
+            if !valid_name(&u.name) {
+                return err(format!(
+                    "basic_auth_user name '{}' may use only letters, digits, - _ .",
+                    u.name
+                ));
+            }
+            if !basic_names.insert(u.name.as_str()) {
+                return err(format!("basic_auth_user '{}' is defined twice", u.name));
+            }
+            if let Err(e) = crate::auth::PasswordHash::parse(&u.password_hash) {
+                return err(format!("basic_auth_user '{}' password_hash {e}", u.name));
+            }
+            if let Some(rl) = &u.rate_limit {
+                check_limit(rl, &format!("basic_auth_user '{}'", u.name))?;
+            }
+            for r in &u.routes {
+                if !route_names.contains(r.as_str()) {
+                    return err(format!(
+                        "basic_auth_user '{}' names unknown route '{r}'",
+                        u.name
+                    ));
+                }
+            }
+            check_groups(&u.groups, &format!("basic_auth_user '{}'", u.name))?;
+        }
+        for k in &self.api_keys {
+            check_groups(&k.groups, &format!("api_key '{}'", k.name))?;
+        }
+        for c in &self.client_certs {
+            check_groups(&c.groups, &format!("client_cert '{}'", c.name))?;
+        }
+        for j in &self.jwt_issuers {
+            check_groups(&j.groups, &format!("jwt_issuer '{}'", j.name))?;
+            if let Some(claim) = &j.groups_claim
+                && (claim.is_empty() || claim.len() > 64)
+            {
+                return err(format!(
+                    "jwt_issuer '{}' groups_claim must be 1 to 64 characters",
+                    j.name
+                ));
             }
         }
 
@@ -4406,6 +4535,84 @@ pub fn valid_name(n: &str) -> bool {
         && n.len() <= 64
         && n.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Consumer group names: as route and key names.
+fn check_groups(groups: &[String], what: &str) -> Result<(), ConfigError> {
+    if groups.len() > 64 {
+        return err(format!("{what} may be in at most 64 groups"));
+    }
+    for g in groups {
+        if !valid_name(g) {
+            return err(format!(
+                "{what} group '{g}' may use only letters, digits, - _ ."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A route's Basic settings and group lists.
+fn validate_route_basic_and_groups(r: &RouteConfig, no_users: bool) -> Result<(), ConfigError> {
+    if r.auth == AuthMode::Basic && no_users {
+        return err(format!(
+            "route '{}' uses auth = \"basic\" but no [[basic_auth_user]] is defined",
+            r.name
+        ));
+    }
+    if r.auth != AuthMode::Basic {
+        if r.forward_credentials {
+            return err(format!(
+                "route '{}' sets forward_credentials but does not use auth = \"basic\"",
+                r.name
+            ));
+        }
+        if !r.realm.is_empty() {
+            return err(format!(
+                "route '{}' sets realm but does not use auth = \"basic\"",
+                r.name
+            ));
+        }
+    }
+    // The realm goes into a quoted header value, so no quotes, backslashes
+    // or control characters.
+    if r.realm.len() > 128
+        || !r
+            .realm
+            .bytes()
+            .all(|b| (b' '..=b'~').contains(&b) && b != b'"' && b != b'\\')
+    {
+        return err(format!(
+            "route '{}' realm may use up to 128 printable ASCII characters, without \" or \\",
+            r.name
+        ));
+    }
+    if r.auth == AuthMode::None && !(r.allow_groups.is_empty() && r.deny_groups.is_empty()) {
+        return err(format!(
+            "route '{}' lists allow_groups or deny_groups but has auth = \"none\": \
+             groups need a signed-in consumer",
+            r.name
+        ));
+    }
+    // An ext_auth service names a consumer but no groups, so a group list
+    // there would refuse everyone (allow) or no one (deny).
+    if r.auth == AuthMode::Ext && !(r.allow_groups.is_empty() && r.deny_groups.is_empty()) {
+        return err(format!(
+            "route '{}' lists allow_groups or deny_groups but uses auth = \"ext\": \
+             consumers an ext_auth service names carry no groups; let the service decide",
+            r.name
+        ));
+    }
+    let what = format!("route '{}'", r.name);
+    check_groups(&r.allow_groups, &what)?;
+    check_groups(&r.deny_groups, &what)?;
+    if let Some(g) = r.allow_groups.iter().find(|g| r.deny_groups.contains(g)) {
+        return err(format!(
+            "route '{}' both allows and denies group '{g}'",
+            r.name
+        ));
+    }
+    Ok(())
 }
 
 fn check_limit(rl: &RateLimitConfig, what: &str) -> Result<(), ConfigError> {
@@ -4969,6 +5176,164 @@ upstream = "u"
     }
 
     #[test]
+    fn checks_basic_auth_and_group_settings() {
+        let base = "[server]\nlisten = \"127.0.0.1:8080\"\n[[upstream]]\nname = \"u\"\ntargets = [\"127.0.0.1:9\"]\n";
+        let route = |auth: &str, more: &str| {
+            format!(
+                "[[route]]\nname = \"r\"\npath_prefix = \"/r\"\nupstream = \"u\"\nauth = \"{auth}\"\n{more}\n"
+            )
+        };
+        let hash = crate::auth::hash_password_with("pw", b"0123456789abcdef", 10_000);
+        let user = |name: &str, more: &str| {
+            format!("[[basic_auth_user]]\nname = \"{name}\"\npassword_hash = \"{hash}\"\n{more}\n")
+        };
+        let key = format!(
+            "[[api_key]]\nname = \"k\"\nkey_sha256 = \"{}\"\ngroups = [\"staff\"]\n",
+            "ab".repeat(32)
+        );
+        let ok = |t: String| {
+            if let Err(e) = Config::from_toml(&t) {
+                panic!("{t}\n{e}");
+            }
+        };
+        let bad = |t: String, want: &str| {
+            let e = Config::from_toml(&t).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        };
+        let alice = user(
+            "alice",
+            "groups = [\"staff\"]\nroutes = [\"r\"]\nrate_limit = { requests_per_second = 1.0, burst = 2 }",
+        );
+        ok(format!(
+            "{base}{}{alice}",
+            route(
+                "basic",
+                "realm = \"Orders API\"\nforward_credentials = true\nallow_groups = [\"staff\"]\ndeny_groups = [\"banned\"]"
+            )
+        ));
+        let cfg = Config::from_toml(&format!("{base}{}{alice}", route("basic", ""))).unwrap();
+        assert_eq!(cfg.routes[0].auth, AuthMode::Basic);
+        assert_eq!(
+            cfg.routes[0].basic_challenge(),
+            "Basic realm=\"r\", charset=\"UTF-8\""
+        );
+        assert!(cfg.routes[0].strips_authorization());
+        assert_eq!(cfg.basic_auth_users[0].groups, ["staff"]);
+        bad(
+            format!("{base}{}", route("basic", "")),
+            "no [[basic_auth_user]]",
+        );
+        bad(
+            format!(
+                "{base}{}{}{}",
+                route("basic", ""),
+                user("alice", ""),
+                user("alice", "")
+            ),
+            "defined twice",
+        );
+        bad(
+            format!("{base}{}{}", route("basic", ""), user("a:b", "")),
+            "may use only letters",
+        );
+        bad(
+            format!(
+                "{base}{}[[basic_auth_user]]\nname = \"x\"\npassword_hash = \"hunter2\"\n",
+                route("basic", "")
+            ),
+            "password_hash must look like",
+        );
+        bad(
+            format!(
+                "{base}{}{}",
+                route("basic", ""),
+                user("x", "").replace("i=10000", "i=10")
+            ),
+            "iterations must be",
+        );
+        bad(
+            format!(
+                "{base}{}{}",
+                route("basic", ""),
+                user("x", "password = \"pw\"")
+            ),
+            "unknown field",
+        );
+        bad(
+            format!(
+                "{base}{}{}",
+                route("basic", ""),
+                user("x", "routes = [\"nope\"]")
+            ),
+            "unknown route 'nope'",
+        );
+        bad(
+            format!(
+                "{base}{}{}",
+                route("basic", "realm = \"a\\\"b\""),
+                user("x", "")
+            ),
+            "realm may use",
+        );
+        bad(
+            format!("{base}{}", route("none", "realm = \"x\"")),
+            "sets realm",
+        );
+        bad(
+            format!(
+                "{base}{}{key}",
+                route("api_key", "forward_credentials = true")
+            ),
+            "forward_credentials",
+        );
+        bad(format!("{base}{}", route("magic", "")), "unknown variant");
+        // Groups need a signed-in consumer, valid names and no overlap.
+        bad(
+            format!("{base}{}", route("none", "allow_groups = [\"staff\"]")),
+            "auth = \"none\"",
+        );
+        bad(
+            format!("{base}{}", route("none", "deny_groups = [\"staff\"]")),
+            "auth = \"none\"",
+        );
+        ok(format!(
+            "{base}{}{key}",
+            route("api_key", "deny_groups = [\"banned\"]")
+        ));
+        bad(
+            format!(
+                "{base}{}{key}",
+                route("api_key", "allow_groups = [\"a b\"]")
+            ),
+            "group 'a b'",
+        );
+        bad(
+            format!(
+                "{base}{}{key}",
+                route("api_key", "allow_groups = [\"x\"]\ndeny_groups = [\"x\"]")
+            ),
+            "both allows and denies group 'x'",
+        );
+        bad(
+            format!(
+                "{base}{}{}",
+                route("api_key", ""),
+                key.replace("staff", "st/aff")
+            ),
+            "api_key 'k' group",
+        );
+        let issuer = "[[jwt_issuer]]\nname = \"idp\"\nissuer = \"https://idp.example\"\njwks_url = \"https://idp.example/jwks\"\n";
+        ok(format!(
+            "{base}{}{issuer}groups = [\"partners\"]\ngroups_claim = \"roles\"\n",
+            route("jwt", "allow_groups = [\"partners\"]")
+        ));
+        bad(
+            format!("{base}{}{issuer}groups_claim = \"\"\n", route("jwt", "")),
+            "groups_claim",
+        );
+    }
+
+    #[test]
     fn checks_ext_auth_settings() {
         let base = "[server]\nlisten = \"127.0.0.1:8080\"\n";
         let up = "[[upstream]]\nname = \"u\"\ntargets = [\"127.0.0.1:9\"]\n";
@@ -4998,6 +5363,29 @@ upstream = "u"
         bad(
             format!("{base}{up}{}{idp}", route("auth = \"ext\"")),
             "names no ext_auth service",
+        );
+        // Ext consumers carry no groups.
+        bad(
+            format!(
+                "{base}{up}{}{idp}",
+                route("auth = \"ext\"\next_auth = \"idp\"\nallow_groups = [\"staff\"]")
+            ),
+            "consumers an ext_auth service names carry no groups",
+        );
+        bad(
+            format!(
+                "{base}{up}{}{idp}",
+                route("auth = \"ext\"\next_auth = \"idp\"\ndeny_groups = [\"staff\"]")
+            ),
+            "carry no groups",
+        );
+        // Basic-only settings are refused on ext routes.
+        bad(
+            format!(
+                "{base}{up}{}{idp}",
+                route("auth = \"ext\"\next_auth = \"idp\"\nforward_credentials = true")
+            ),
+            "forward_credentials",
         );
         bad(
             format!(
