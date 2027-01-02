@@ -1908,6 +1908,51 @@ async fn prepare<'r>(
             }
         }
     }
+    if route.auth == AuthMode::OAuth {
+        let Some(svc) = rt.route_oauth[route_idx].as_deref() else {
+            return Plan::Answer(Answer::Error {
+                status: 500,
+                error: "internal_error",
+                message: "the route's oauth_introspection endpoint is missing",
+                extra: Vec::new(),
+                reuse: can_reuse,
+            });
+        };
+        let header = find_header("authorization").unwrap_or("");
+        match svc.check(crate::jwt::bearer(header)).await {
+            crate::introspect::Outcome::Allow(t) => {
+                rate_who = Some(format!("oauth:{}:{}", svc.name(), t.consumer));
+                log.consumer = Some(t.consumer.clone());
+                log.consumer_auth = Some(format!("oauth:{}", svc.name()));
+                // Groups from the answer's groups_claim, as for a JWT.
+                jwt_groups = t.groups.clone();
+                plugin = Some(svc.action(&t));
+            }
+            crate::introspect::Outcome::Refuse(r) => {
+                if r.consumer.is_some() {
+                    log.consumer = r.consumer;
+                    log.consumer_auth = Some(format!("oauth:{}", svc.name()));
+                }
+                return Plan::Answer(Answer::Error {
+                    status: r.status,
+                    error: r.error,
+                    message: r.message,
+                    extra: vec![("www-authenticate", r.challenge)],
+                    reuse: can_reuse,
+                });
+            }
+            crate::introspect::Outcome::Unavailable(why) => {
+                log.error = Some(why);
+                return Plan::Answer(Answer::Error {
+                    status: 503,
+                    error: "auth_unavailable",
+                    message: "the token introspection endpoint could not be reached",
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
+            }
+        }
+    }
     // The route's consumer groups, once someone signed in: deny first.
     if !jwt_groups.is_empty() {
         consumer_groups = &jwt_groups;

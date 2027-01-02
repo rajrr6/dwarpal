@@ -109,6 +109,9 @@ pub struct Ctx {
     grpc: bool,
     /// The `grpc-status` of the answer, from its head or trailers.
     grpc_status: Option<u32>,
+    /// Why an ext_auth service or introspection endpoint failed, for the
+    /// access log's `error` (the core engine logs the same).
+    auth_error: Option<String>,
     /// The HTTP status a gRPC refusal stands for, logged in place of the
     /// 200 it went out with.
     logged_status: Option<u16>,
@@ -936,6 +939,7 @@ impl ProxyHttp for Gateway {
             cache_rec: None,
             grpc: false,
             grpc_status: None,
+            auth_error: None,
             web: None,
             web_content_type: String::new(),
             web_bridge: false,
@@ -1448,7 +1452,10 @@ impl ProxyHttp for Gateway {
                     .filter(|(n, _)| svc.forwards(n))
                     .collect(),
             };
-            let (verdict, _why) = svc.check(&check).await;
+            let (verdict, why) = svc.check(&check).await;
+            if why.is_some() {
+                ctx.auth_error = why;
+            }
             match verdict {
                 crate::extauth::Verdict::Allow(a) => {
                     if let Some(name) = &a.consumer {
@@ -1496,6 +1503,65 @@ impl ProxyHttp for Gateway {
             }
         }
 
+        if route.auth == AuthMode::OAuth {
+            let Some(svc) = rt.route_oauth[index].clone() else {
+                return self
+                    .respond_json(
+                        session,
+                        ctx,
+                        500,
+                        "internal_error",
+                        "the route's oauth_introspection endpoint is missing",
+                        &[],
+                    )
+                    .await;
+            };
+            let header = session
+                .req_header()
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            match svc.check(crate::jwt::bearer(header)).await {
+                crate::introspect::Outcome::Allow(t) => {
+                    rate_who = Some(format!("oauth:{}:{}", svc.name(), t.consumer));
+                    ctx.consumer = Some(t.consumer.clone());
+                    ctx.consumer_auth = Some(format!("oauth:{}", svc.name()));
+                    // Groups from the answer's groups_claim, as for a JWT.
+                    jwt_groups = t.groups.clone();
+                    ctx.plugin = Some(svc.action(&t));
+                }
+                crate::introspect::Outcome::Refuse(r) => {
+                    if r.consumer.is_some() {
+                        ctx.consumer = r.consumer;
+                        ctx.consumer_auth = Some(format!("oauth:{}", svc.name()));
+                    }
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            r.status,
+                            r.error,
+                            r.message,
+                            &[("www-authenticate", r.challenge)],
+                        )
+                        .await;
+                }
+                crate::introspect::Outcome::Unavailable(why) => {
+                    ctx.auth_error = Some(why);
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            503,
+                            "auth_unavailable",
+                            "the token introspection endpoint could not be reached",
+                            &[],
+                        )
+                        .await;
+                }
+            }
+        }
         // The route's consumer groups, once someone signed in: deny first.
         if !jwt_groups.is_empty() {
             consumer_groups = &jwt_groups;
@@ -1915,8 +1981,24 @@ impl ProxyHttp for Gateway {
             upstream_request.remove_header(&name);
         }
         if let Some(a) = ctx.plugin.take() {
-            for n in &a.remove_headers {
-                upstream_request.remove_header(n.as_str());
+            // Each name under any spelling, `_` for `-` and any case, as
+            // the core engine removes them: a client's `x_user_id` must
+            // not reach an upstream that reads it as the `x-user-id` an
+            // ext_auth answer or an introspected claim sets.
+            let gone: Vec<_> = upstream_request
+                .headers
+                .keys()
+                .filter(|h| {
+                    let h = h.as_str().as_bytes();
+                    a.remove_headers
+                        .iter()
+                        .chain(a.set_headers.iter().map(|(n, _)| n))
+                        .any(|n| crate::fastcore::eq_hdr(h, n))
+                })
+                .cloned()
+                .collect();
+            for name in gone {
+                upstream_request.remove_header(&name);
             }
             for (n, v) in a.set_headers {
                 if !crate::fastcore::gateway_sets(
@@ -2465,7 +2547,7 @@ impl ProxyHttp for Gateway {
             } else {
                 "1.1"
             };
-            let error = e.map(|e| e.to_string());
+            let error = e.map(|e| e.to_string()).or_else(|| ctx.auth_error.clone());
             let client_ip = ctx.client_ip.map(|ip| ip.to_string()).unwrap_or_default();
             tracer.finish(
                 trace,
@@ -2507,7 +2589,7 @@ impl ProxyHttp for Gateway {
                 status,
                 duration_ms,
                 outcome,
-                error: e.map(|e| e.to_string()),
+                error: e.map(|e| e.to_string()).or_else(|| ctx.auth_error.clone()),
                 grpc_status: ctx.grpc_status,
             },
         );

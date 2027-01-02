@@ -1,9 +1,10 @@
 // Copyright 2026 The Dwarpal Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The wire side of external authorization (see [`crate::extauth`]): one
-//! HTTP/1.1 request head to the auth service and its whole answer, over a
-//! kept-alive connection.
+//! The wire side of external authorization (see [`crate::extauth`]) and
+//! token introspection (see [`crate::introspect`]): one HTTP/1.1 request
+//! (a head, or a head and a small body) to the service and its whole
+//! answer, over a kept-alive connection.
 //!
 //! It is built from the core's own upstream pieces (`connect`, the TLS
 //! client settings, `read_response_head`, the framing checks and body
@@ -162,10 +163,12 @@ fn give_back(key: &str, conn: Up) {
     });
 }
 
-/// Sends `head` (a whole request head, no body) and reads the answer, whose
-/// body may be at most `max_body` bytes. `within` bounds connecting and
-/// each read; the caller bounds the whole call. A pooled connection that
-/// turns out closed before any answer is replaced by a fresh one, once.
+/// Sends `head` (a whole request head, and the body its `content-length`
+/// announces, if any) and reads the answer, whose body may be at most
+/// `max_body` bytes. `within` bounds connecting and each read; the caller
+/// bounds the whole call. A pooled connection that turns out closed before
+/// any answer is replaced by a fresh one, once, so only send requests that
+/// are safe to repeat (checks and introspection, which change nothing).
 pub async fn call(
     target: &Target,
     head: &[u8],

@@ -508,7 +508,7 @@ fn now() -> i64 {
 
 /// Adds the groups in a claim: a list of strings, or one string of names
 /// separated by spaces (as OAuth's `scope`). Anything else adds none.
-fn claim_groups(v: &Value, into: &mut Vec<String>) {
+pub(crate) fn claim_groups(v: &Value, into: &mut Vec<String>) {
     let mut add = |g: &str| {
         if !g.is_empty() && g.len() <= 256 && into.len() < MAX_CLAIM_GROUPS {
             into.push(g.to_string());
