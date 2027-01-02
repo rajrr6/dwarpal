@@ -2265,6 +2265,52 @@ async fn prepare<'r>(
         }
     }
 
+    // The route's query and JSON body transforms, after sign-in, the
+    // OpenAPI check and plugins. Routes without any skip this.
+    let mut xform = None;
+    if let Some(t) = rt.transforms[route_idx].as_ref()
+        && upgrade_to.is_none()
+    {
+        let query = target_str.split_once('?').map(|(_, q)| q);
+        let env = t.env(
+            &crate::shaping::Vars {
+                consumer: log.consumer.as_deref(),
+                client_ip: &c.client_ip,
+                request_id: &log.request_id,
+                route: &route.name,
+            },
+            find_header,
+            query,
+        );
+        let mut client_target = None;
+        if t.has_query() {
+            client_target = Some(upstream_target.to_string());
+            let (p, q) = match upstream_target.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (upstream_target.as_ref(), None),
+            };
+            let q = t.query(q, &env);
+            upstream_target = if q.is_empty() {
+                p.to_string()
+            } else {
+                format!("{p}?{q}")
+            }
+            .into();
+        }
+        let body = framing != Framing::None && t.request_wanted(find_header("content-type"));
+        let answer = t.has_response_json() && method != b"HEAD";
+        if body || answer || client_target.is_some() {
+            xform = Some(Box::new(Xform {
+                t,
+                env,
+                body,
+                client_target,
+            }));
+        }
+    }
+    // An answer the route's transform rewrites must come back unencoded.
+    let identity = xform.as_ref().is_some_and(|x| x.t.has_response_json());
+
     // An idempotency key, on a route that takes them.
     let mut idem_key = None;
     let mut idem_client = String::new();
@@ -2494,7 +2540,7 @@ async fn prepare<'r>(
             || eq_hdr(name, CONSUMER_AUTH_HEADER)
             || (strip_auth && eq_ic(name, "authorization"))
             || bypass_header.is_some_and(|n| eq_ic(name, n))
-            || (llm && eq_hdr(name, "accept-encoding"))
+            || ((llm || identity) && eq_hdr(name, "accept-encoding"))
             || plugin.as_ref().is_some_and(|a| {
                 a.remove_headers.iter().any(|n| eq_hdr(name, n))
                     || a.set_headers.iter().any(|(n, _)| eq_hdr(name, n))
@@ -2558,6 +2604,7 @@ async fn prepare<'r>(
             || openapi.is_some()
             || grpc_json.is_some()
             || hmac_digest.is_some()
+            || xform.as_ref().is_some_and(|x| x.body)
             || (framing == Framing::Chunked && shape.is_some_and(|s| s.max_body().is_some())));
     if let Some(secret) = rt.signers.get(up_name)
         && !whole_body
@@ -2612,6 +2659,7 @@ async fn prepare<'r>(
         web,
         grpc_json,
         hmac_digest,
+        xform,
     })
 }
 
@@ -3023,6 +3071,20 @@ struct Forward<'r> {
     /// The SHA-256 an `auth = "hmac"` route's signature gives for the
     /// body, checked once the body is read whole.
     hmac_digest: Option<[u8; 32]>,
+    /// The route's body transforms, for this request's body or answer.
+    xform: Option<Box<Xform<'r>>>,
+}
+
+/// A route's JSON body transforms for one request: `body` when the request
+/// body is read whole and rewritten, and the variables the rules use, for
+/// the answer too.
+struct Xform<'r> {
+    t: &'r crate::transform::Transform,
+    env: crate::transform::Env,
+    body: bool,
+    /// The target before the query rules, which an idempotency key is
+    /// matched on.
+    client_target: Option<String>,
 }
 
 /// A JSON request matched to a gRPC method; its body is read whole first.
@@ -3580,6 +3642,15 @@ async fn body_gate<R: AsyncRead + Unpin>(
         Some(j) => j.t.max_body,
         None => max,
     };
+    // The JSON transform's own cap, at most the route's limit already.
+    let transform = f.xform.as_ref().filter(|x| x.body);
+    let max = match transform {
+        Some(x) if signs || idem.is_some() || f.openapi.is_some() || route_max.is_some() => {
+            max.min(x.t.request_max())
+        }
+        Some(x) => x.t.request_max(),
+        None => max,
+    };
     let room = match f.framing {
         Framing::None => 0,
         Framing::Length(n) => usize::try_from(n).unwrap_or(usize::MAX).min(max),
@@ -3610,6 +3681,9 @@ async fn body_gate<R: AsyncRead + Unpin>(
         }
         Ok(Some(b)) => b,
         Ok(None) => {
+            if let Some(x) = transform {
+                x.t.request_too_big();
+            }
             return Err(Answer::Refused {
                 status: 413,
                 error: "body_too_large",
@@ -3646,6 +3720,33 @@ async fn body_gate<R: AsyncRead + Unpin>(
             reuse: false,
         });
     }
+    // The route's JSON transform, after the OpenAPI check: what goes
+    // upstream (and is signed) is its result. An idempotency key is matched
+    // on the client's own body, as a rule may put a value in that differs
+    // each time, such as `$request_id`.
+    let client_body = transform.filter(|_| idem.is_some()).map(|_| body.clone());
+    let body = match transform.map(|x| x.t.request_body(&body, &x.env)) {
+        None => body,
+        Some(Ok(b)) => b,
+        Some(Err(crate::transform::BodyError::Invalid(message))) => {
+            return Err(Answer::Refused {
+                status: 400,
+                error: "invalid_json",
+                message,
+                extra: Vec::new(),
+                reuse: false,
+            });
+        }
+        Some(Err(crate::transform::BodyError::Busy)) => {
+            return Err(Answer::Refused {
+                status: 503,
+                error: "busy",
+                message: "too many large requests are in progress; try again shortly".into(),
+                extra: vec![("retry-after", "1".into())],
+                reuse: false,
+            });
+        }
+    };
     write_whole_head(
         c,
         method,
@@ -3665,10 +3766,15 @@ async fn body_gate<R: AsyncRead + Unpin>(
     let (Some(i), Some(key)) = (idem, f.idem_key.as_deref()) else {
         return Ok((permit, None));
     };
-    // The request as the upstream gets it: method, path and query, body.
+    // The request as the upstream gets it: method, path and query, body,
+    // before the route's transform.
     let line = c.out.split(|&b| b == b'\r').next().unwrap_or(b"");
-    let target = String::from_utf8_lossy(line.split(|&b| b == b' ').nth(1).unwrap_or(b"/"));
-    let fp = crate::idempotency::fingerprint(method, &target, &body);
+    let target = match f.xform.as_ref().and_then(|x| x.client_target.as_deref()) {
+        Some(t) => std::borrow::Cow::Borrowed(t),
+        None => String::from_utf8_lossy(line.split(|&b| b == b' ').nth(1).unwrap_or(b"/")),
+    };
+    let fp =
+        crate::idempotency::fingerprint(method, &target, client_body.as_deref().unwrap_or(&body));
     let scope = idem_scope(&route.name, log, &f.idem_client);
     idem_begin(shared, &scope, key, fp, i)
         .await
@@ -4204,6 +4310,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         mut cache,
         web,
         openapi_resp,
+        xform,
         ..
     } = f;
     // A request body already read in full goes out with the head.
@@ -4331,6 +4438,44 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(
         answer_h1(client, log, &a).await?;
         return Ok(Next::Close);
     }
+    // The route's JSON transform, before the OpenAPI check of the answer,
+    // the cache and compression, which all see what the client gets.
+    let (mut resp, mut rframing, mut rechunk) = (resp, rframing, rechunk);
+    if let Some(x) = xform
+        .as_deref()
+        .filter(|_| upgrade_to.is_none() && resp.status != 101)
+    {
+        match transform_answer(
+            x,
+            &mut upstream,
+            &mut c.ubuf,
+            &resp,
+            rframing,
+            up_times(up).1,
+        )
+        .await
+        {
+            Ok(Some((head, framing))) => {
+                (resp, rframing, rechunk) = (head, framing, false);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log.error = Some(e.to_string());
+                respond_error(
+                    client,
+                    log,
+                    502,
+                    "upstream_error",
+                    "the upstream service failed to answer",
+                    &[],
+                    false,
+                )
+                .await?;
+                return Ok(Next::Close);
+            }
+        }
+    }
+    let ub: &[u8] = &c.ubuf;
     let mut oa_tap = if resp.status == 101 {
         None
     } else {
@@ -5443,6 +5588,29 @@ async fn handle_mux<S: BodySource + Unpin + 'static, R: Responder>(
         log.error = Some(format!("upstream answered {}", resp.status));
         return answer_mux(&mut respond, log, &a).await;
     }
+    // The route's JSON transform, before the OpenAPI check of the answer,
+    // the cache and compression, which all see what the client gets.
+    let (mut resp, mut rframing) = (resp, rframing);
+    if let Some(x) = f.xform.as_deref() {
+        match transform_answer(
+            x,
+            &mut upstream,
+            &mut c.ubuf,
+            &resp,
+            rframing,
+            up_times(f.up).1,
+        )
+        .await
+        {
+            Ok(Some((head, framing))) => (resp, rframing) = (head, framing),
+            Ok(None) => {}
+            Err(e) => {
+                log.error = Some(e.to_string());
+                return answer_mux(&mut respond, log, &Answer::bad_upstream()).await;
+            }
+        }
+    }
+    let ub: &[u8] = &c.ubuf;
     let mut oa_tap = match openapi_answer(
         f.openapi_resp.take(),
         resp.status,
@@ -5845,6 +6013,172 @@ struct RespHead {
     hdrs: Vec<Hdr>,
 }
 
+/// Reads an answer's body whole into `ubuf`, after its head, without
+/// taking any of it: `None` when it grows past `max` bytes, and the bytes
+/// read so far stay in `ubuf` to be sent on as they are. Otherwise the
+/// body (without chunk framing) and where it ends in `ubuf`.
+async fn hold_body<R: AsyncRead + Unpin>(
+    src: &mut R,
+    ubuf: &mut BytesMut,
+    at: usize,
+    framing: Framing,
+    max: usize,
+    read_in: Duration,
+) -> io::Result<Option<(Vec<u8>, usize)>> {
+    match framing {
+        Framing::None => Ok(Some((Vec::new(), at))),
+        Framing::Length(n) => {
+            let Some(end) = usize::try_from(n)
+                .ok()
+                .filter(|&n| n <= max)
+                .map(|n| at + n)
+            else {
+                return Ok(None);
+            };
+            while ubuf.len() < end {
+                read_more(src, ubuf, read_in).await?;
+            }
+            Ok(Some((ubuf[at..end].to_vec(), end)))
+        }
+        Framing::Chunked => {
+            let mut c = Chunked::default();
+            let mut body = Vec::new();
+            let mut pos = at;
+            loop {
+                if pos < ubuf.len() {
+                    let n = c
+                        .decode(&ubuf[pos..], &mut |d| body.extend_from_slice(d))
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    pos += n;
+                }
+                // Chunk framing is small next to the data, unless the
+                // upstream sends the body a byte at a time.
+                if body.len() > max || pos - at > max.saturating_mul(2).saturating_add(4096) {
+                    return Ok(None);
+                }
+                if c.done() {
+                    return Ok(Some((body, pos)));
+                }
+                read_more(src, ubuf, read_in).await?;
+            }
+        }
+        Framing::UntilClose => loop {
+            if ubuf.len() - at > max {
+                return Ok(None);
+            }
+            ubuf.reserve(16 * 1024);
+            let n = timeout(read_in, src.read_buf(ubuf))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read timed out"))??;
+            if n == 0 {
+                if ubuf.len() - at > max {
+                    return Ok(None);
+                }
+                return Ok(Some((ubuf[at..].to_vec(), ubuf.len())));
+            }
+        },
+    }
+}
+
+/// Puts the route's JSON transform on an answer: holds its body whole,
+/// rewrites it and puts a new head before it in `ubuf`, with the new
+/// length, no chunking and a weak ETag. `None`, with `ubuf` as it was
+/// (past any body bytes read), when the answer goes as it is: not JSON,
+/// compressed, too large or not valid JSON (each counted).
+async fn transform_answer<R: AsyncRead + Unpin>(
+    x: &Xform<'_>,
+    src: &mut R,
+    ubuf: &mut BytesMut,
+    resp: &RespHead,
+    framing: Framing,
+    read_in: Duration,
+) -> io::Result<Option<(RespHead, Framing)>> {
+    if framing == Framing::None {
+        return Ok(None);
+    }
+    let get = |n: &str| {
+        resp.hdrs
+            .iter()
+            .find(|h| eq_ic(slice(ubuf, h.name), n))
+            .and_then(|h| std::str::from_utf8(slice(ubuf, h.value)).ok())
+    };
+    if !x.t.response_wanted(
+        resp.status,
+        get("content-type"),
+        get("content-encoding"),
+        framing.length(),
+    ) {
+        return Ok(None);
+    }
+    let Some((body, end)) =
+        hold_body(src, ubuf, resp.len, framing, x.t.response_max(), read_in).await?
+    else {
+        x.t.response_too_big();
+        return Ok(None);
+    };
+    let Some(new) = x.t.response_body(&body, &x.env) else {
+        return Ok(None);
+    };
+    let mut out = BytesMut::with_capacity(resp.len + new.len() + 32 + (ubuf.len() - end));
+    out.extend_from_slice(format!("HTTP/1.{} {} ", resp.minor.min(1), resp.status).as_bytes());
+    out.extend_from_slice(slice(ubuf, resp.reason));
+    out.extend_from_slice(b"\r\n");
+    for h in &resp.hdrs {
+        let name = slice(ubuf, h.name);
+        if eq_ic(name, "content-length") || eq_ic(name, "transfer-encoding") {
+            continue;
+        }
+        let value = slice(ubuf, h.value);
+        out.extend_from_slice(name);
+        out.extend_from_slice(b": ");
+        match std::str::from_utf8(value)
+            .ok()
+            .filter(|_| eq_ic(name, "etag"))
+            .and_then(crate::transform::weak_etag)
+        {
+            Some(weak) => out.extend_from_slice(weak.as_bytes()),
+            None => out.extend_from_slice(value),
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("content-length: {}\r\n\r\n", new.len()).as_bytes());
+    let head_len = out.len();
+    out.extend_from_slice(&new);
+    out.extend_from_slice(&ubuf[end..]);
+    *ubuf = out;
+    let mut raw = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut parsed = httparse::Response::new(&mut raw);
+    match parsed.parse(ubuf) {
+        Ok(httparse::Status::Complete(len)) if len == head_len => {}
+        _ => return Err(io::Error::other("rewritten answer head does not parse")),
+    }
+    let head = resp_head(ubuf, &parsed, head_len);
+    let framing = if new.is_empty() {
+        Framing::None
+    } else {
+        Framing::Length(new.len() as u64)
+    };
+    Ok(Some((head, framing)))
+}
+
+/// A parsed response head, as ranges into `buf`.
+fn resp_head(buf: &[u8], resp: &httparse::Response<'_, '_>, len: usize) -> RespHead {
+    RespHead {
+        len,
+        status: resp.code.unwrap_or(502),
+        reason: span(buf, resp.reason.unwrap_or("").as_bytes()),
+        minor: resp.version.unwrap_or(1),
+        hdrs: resp
+            .headers
+            .iter()
+            .map(|h| Hdr {
+                name: span(buf, h.name.as_bytes()),
+                value: span(buf, h.value),
+            })
+            .collect(),
+    }
+}
+
 /// Reads the next final response head, skipping `100 Continue` and other
 /// informational responses.
 async fn read_response_head<S: AsyncRead + Unpin>(
@@ -5863,21 +6197,7 @@ async fn read_response_head<S: AsyncRead + Unpin>(
                         ubuf.advance(len);
                         continue;
                     }
-                    let hdrs = resp
-                        .headers
-                        .iter()
-                        .map(|h| Hdr {
-                            name: span(ubuf, h.name.as_bytes()),
-                            value: span(ubuf, h.value),
-                        })
-                        .collect();
-                    return Ok(RespHead {
-                        len,
-                        status,
-                        reason: span(ubuf, resp.reason.unwrap_or("").as_bytes()),
-                        minor: resp.version.unwrap_or(1),
-                        hdrs,
-                    });
+                    return Ok(resp_head(ubuf, &resp, len));
                 }
                 Ok(httparse::Status::Partial) if ubuf.len() >= MAX_HEAD => {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "head too large"));

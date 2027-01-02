@@ -108,7 +108,10 @@ fn app() -> AdminApp {
 }
 
 async fn call(a: &AdminApp, token: &str, method: &str, path: &str, body: Value) -> AdminResponse {
-    a.handle(AdminRequest {
+    // Boxed, as a spawned connection's future is: `#[tokio::test]` keeps
+    // the test's future on the test thread's 2 MiB stack, and an unboxed
+    // handler future in it overflows that in debug builds.
+    Box::pin(a.handle(AdminRequest {
         method: method.into(),
         path: path.into(),
         authorization: Some(format!("Bearer {token}")),
@@ -119,7 +122,7 @@ async fn call(a: &AdminApp, token: &str, method: &str, path: &str, body: Value) 
         } else {
             body.to_string().into_bytes()
         },
-    })
+    }))
     .await
 }
 

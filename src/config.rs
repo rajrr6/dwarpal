@@ -2424,6 +2424,13 @@ pub struct RouteConfig {
     /// Compress answers (brotli or gzip) for clients that accept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compress: Option<crate::shaping::CompressConfig>,
+    /// Query parameter and JSON body changes on the way to the upstream.
+    /// See [`crate::transform`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_transform: Option<crate::transform::RequestTransform>,
+    /// JSON body changes on the way back to the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_transform: Option<crate::transform::ResponseTransform>,
     /// Sends a share of the route's requests to another upstream, such as
     /// a new release, instead of `upstream`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4191,6 +4198,43 @@ impl Config {
                 crate::shaping::check(r, &self.server.api_key_header, &self.server.consumer_header)
             {
                 return err(format!("route '{}': {e}", r.name));
+            }
+            if let Err(e) = crate::transform::check(r) {
+                return err(format!("route '{}': {e}", r.name));
+            }
+            if r.request_transform.is_some() || r.response_transform.is_some() {
+                // LLM and MCP routes read and check bodies by their own rules.
+                if llm_route
+                    || self
+                        .mcp
+                        .as_ref()
+                        .is_some_and(|m| m.routes.iter().any(|mr| mr.route == r.name))
+                {
+                    return err(format!(
+                        "route '{}' is an LLM or MCP route; it can't have request_transform or \
+                         response_transform",
+                        r.name
+                    ));
+                }
+            }
+            // Pingora hands an HTTP/2 upstream's body on without an end
+            // mark when trailers follow, so an answer held whole there
+            // could be lost.
+            if r.response_transform.is_some()
+                && self.server.engine == Engine::Pingora
+                && [
+                    Some(r.upstream.as_str()),
+                    r.canary.as_ref().map(|c| c.upstream.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|u| self.upstream(u).is_some_and(|u| u.http2))
+            {
+                return err(format!(
+                    "route '{}': response_transform needs an HTTP/1.1 upstream on the Pingora \
+                     engine (this one has http2 = true); use engine = \"core\"",
+                    r.name
+                ));
             }
             if let Some(rl) = &r.ip_rate_limit {
                 check_limit(rl, &format!("route '{}' ip_rate_limit", r.name))?;

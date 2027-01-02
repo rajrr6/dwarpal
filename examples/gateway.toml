@@ -109,6 +109,21 @@ strip_prefix = true             # /api/payments/42 -> /42
 auth = "api_key"
 rate_limit = { requests_per_second = 5, burst = 10 }
 
+# Query parameters and JSON fields changed on the way up and back, in the
+# order remove, rename, set, add. Paths are a.b.c, items[0].id, or
+# ["a.b"] for a key with a dot; string values may use $consumer,
+# $client_ip, $request_id, $route, $header.<name> and $query.<name>. Only
+# JSON bodies are changed, held whole up to max_bytes (default 1 MiB):
+# a larger request gets 413 and invalid JSON 400; an answer that is too
+# large, compressed or not JSON goes as it is.
+[route.request_transform]
+# max_bytes = 65536
+query = { remove = ["debug"], set = { "source" = "gateway" } }
+json = { set = { "meta.merchant" = "$consumer" }, remove = ["card.cvv"] }
+
+[route.response_transform]
+json = { remove = ["internal"], rename = { "id" = "payment_id" } }
+
 # Keys are stored only as SHA-256 hashes. Make one with:
 #   printf '%s' 'your-long-random-key' | dwarpal hash-key
 [[api_key]]

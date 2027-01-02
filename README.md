@@ -38,6 +38,10 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   sign-in, headers set, removed or renamed both ways, regex path rewrites,
   redirects (including HTTP to HTTPS), a request body size limit and
   brotli or gzip compression of answers.
+- **Query and JSON body transforms per route**, like Kong's request and
+  response transformers: query parameters and JSON fields set, added,
+  removed or renamed on the way up, and JSON fields on the way back. See
+  [Body and query transforms](#body-and-query-transforms).
 - **OpenAPI import and request validation:** turn an OpenAPI 3.0 or 3.1
   spec (JSON or YAML) into routes, and check each request's path, method,
   parameters and JSON body against it before it reaches the upstream,
@@ -1092,6 +1096,107 @@ timeout_ms = 1000       # longest wait for one call; past it the call has failed
   [`examples/plugins/security-headers.wat`](examples/plugins/security-headers.wat)
   is a complete plugin.
 
+## Body and query transforms
+
+A route can change the query string and JSON body of each request on its
+way to the upstream, and the JSON body of each answer on its way back,
+without a plugin:
+
+```toml
+[[route]]
+name = "orders"
+path_prefix = "/api/orders"
+upstream = "orders"
+auth = "api_key"
+
+[route.request_transform]
+max_bytes = 262144                          # default 1 MiB, never more than max_body_bytes
+query = { set = { "source" = "gateway" }, add = { "tag" = "$consumer" }, remove = ["debug"], rename = { "q" = "search" } }
+
+[route.request_transform.json]
+set = { "meta.caller" = "$consumer", "meta.tenant" = "$header.x-tenant" }
+add = { "currency" = "EUR", "lang" = "$query.lang" }
+remove = ["card.cvv", "items[0].secret"]
+rename = { "old.path" = "new.path", '["a.b"]' = "ab" }
+
+[route.response_transform]
+max_bytes = 1048576                         # default 1 MiB, never more than max_body_bytes
+json = { remove = ["internal", "owner.email"], rename = { "id" = "order_id" }, set = { "api" = { version = 2 } } }
+```
+
+- **Rules** run in the order remove, rename, set, add. `query.set`
+  replaces every parameter of that name with one (or appends it);
+  `query.add` appends even when one is there; `query.remove` drops every
+  parameter of the name; `query.rename` keeps the value. Names are
+  compared after percent-decoding, and values the gateway writes are
+  percent-encoded. `json.set` replaces a field and makes missing objects
+  on the way; `json.add` only fills a field that is absent; `json.remove`
+  drops it (later array items move up); `json.rename` moves it, replacing
+  what is at the new path. A path through a value that isn't an object
+  or array (`"a.b"` when `a` is a string) is left alone, as is an array
+  index past the end (one right at the end appends). Config refuses a
+  rename into itself or its parent, two renames to one path, and chained
+  renames; a rename onto a path that `set`, `add` or the body itself
+  already has is allowed, and replaces that value.
+- **Paths** use dots and simple array indexes: `a.b.c`, `items[0].secret`,
+  `[2]` for the body's own array. A key with a dot, bracket or quote goes
+  in brackets and quotes: `["a.b"]`, `x["y[0]"].z` (`\"` and `\\` inside).
+  Values are any TOML (or JSON, through the admin API) value: a string,
+  number, boolean, array or table.
+- **Variables** in string values (inside arrays and tables too) are the
+  ones `request_headers` takes, `$consumer`, `$client_ip`,
+  `$request_id` and `$route`, plus `$header.<name>` and `$query.<name>`
+  from the client's request; a missing one is empty. Response values can
+  use them too. Only the header and query names the rules use are kept
+  for each request.
+- **Which bodies**: only a `content-type` of `application/json` or any
+  `+json` type (case-insensitive, parameters allowed). Other bodies go as
+  they are, and a route with no transform blocks never holds a body. A
+  JSON request body is read whole, up to `max_bytes` (at most the route's
+  `max_body_bytes`; on the Pingora engine also at most 64 KiB, which it
+  can replay to the upstream), then sent with its new `content-length`
+  and no chunking. Past the cap it gets 413; if it is not valid JSON, 400
+  with `"error": "invalid_json"` and where it went wrong. A key repeated
+  in one object counts as not valid: readers disagree about which copy
+  counts, so a rule could otherwise strip or set the copy the upstream
+  ignores. An answer is held only when it is JSON and uncompressed (no
+  `content-encoding` other than `identity`), up to `max_bytes` (at most
+  `max_body_bytes` too); one past it, or not valid JSON, goes on
+  unchanged, never broken. Whether an answer is transformed depends only
+  on the answer, never on load. A request body's parsed form (up to
+  about 48 times the text, for an array of small numbers) counts against
+  the gateway-wide 256 MiB budget that `sign_body` and idempotency bodies
+  share; when it is full the request gets 503 with `retry-after: 1`. An
+  answer is always transformed: its memory is bounded by `max_bytes`
+  instead. On routes with a `response_transform` the
+  gateway asks the upstream for an uncompressed answer (it drops
+  `accept-encoding`); add `compress` to the route to compress for
+  clients. A rewritten answer's strong ETag turns weak. The core engine
+  sends it with its new `content-length`; Pingora sends it chunked to
+  HTTP/1.1 clients.
+- **Order with other features**: the request transform runs after
+  sign-in, rate limits, the OpenAPI check, plugins and header rules, so
+  what the OpenAPI spec checks is the client's body, and what the
+  upstream gets (and `sign_body` signs) is the rewritten one. An
+  idempotency key is matched on the client's own body and target, before
+  the transform, so a rule that puts in `$request_id` doesn't make every
+  retry look like a different request. The query transform runs after `rewrite`. The response
+  transform runs before the response cache keeps an answer (it keeps the
+  rewritten one), before the OpenAPI check of answers and before
+  compression.
+- **Not with** `grpc_web`, `grpc_json` or `redirect` routes, LLM or MCP
+  routes, or (on the Pingora engine) a `response_transform` to an
+  `http2` upstream; config validation says so. Keys are kept in their
+  order and numbers exactly as written; the rewritten JSON is compact.
+- **Metrics**, per route: `dwarpal_transform_applied_total{direction}`,
+  `dwarpal_transform_skipped_total{direction,reason}` with `not_json`,
+  `compressed` and `too_big` (answers passed on), and
+  `dwarpal_transform_errors_total{direction,reason}` with `invalid_json`
+  and, for requests refused, `too_big` (413) and `busy` (503).
+- In the dashboard, the route form's **Query and JSON body transforms**
+  fields take each block as JSON, the way `PUT /api/routes/<name>`
+  does.
+
 ## OpenAPI
 
 Give the gateway your API's OpenAPI spec and it can make the routes for
@@ -1447,6 +1552,8 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `https_only` | redirect plain HTTP requests to the same URL over HTTPS with 308, which keeps the method and body |
 | | `compress` | `{ min_bytes = 1024, types = [] }`: compress answers for clients that accept it, brotli or gzip on the core engine (gzip on Pingora). Only uncompressed bodies of the listed types (default text, JSON, JavaScript, XML, SVG, `+json`, `+xml`) at least `min_bytes` long, never a `206`, a `no-transform` answer or an HTTP/1.0 client. The body goes chunked, `vary: accept-encoding` is added and a strong ETag turns weak. Each piece is flushed, so streamed answers still stream |
 | | `max_body_bytes` | largest request body the route takes; past it, 413. A chunked body is counted before any of it goes upstream (the core engine reads it whole, up to the limit) |
+| | `request_transform` | `{ query = { set, add, remove, rename }, json = { set, add, remove, rename }, max_bytes = 1048576 }`: query parameters and JSON body fields changed on the way to the upstream, in the order remove, rename, set, add. JSON paths like `a.b`, `items[0].id`, `["a.b"]`; string values take `$consumer`, `$client_ip`, `$request_id`, `$route`, `$header.<name>`, `$query.<name>`. Only `application/json` and `+json` bodies, held whole up to `max_bytes` (at most `max_body_bytes`; 64 KiB on Pingora): past it 413, invalid JSON (a repeated key included) 400. Idempotency keys match the client's body, before the transform. Not on gRPC, redirect, LLM or MCP routes. See [Body and query transforms](#body-and-query-transforms) |
+| | `response_transform` | `{ json = { set, add, remove, rename }, max_bytes = 1048576 }`: JSON fields changed in answers, before the cache keeps them and before compression. Only uncompressed JSON answers up to `max_bytes` (at most `max_body_bytes`); others, and invalid JSON (a repeated key included), go as they are. The upstream is asked for an uncompressed answer. On Pingora, not with an `http2` upstream |
 | `[secrets]` | `refresh_secs`, `vault`, `aws`, `gcp`, `azure`, `env` | where variables named by `*_env` settings come from, and `secret:NAME` for file settings: see [docs/SECRETS.md](docs/SECRETS.md). Belongs to each machine |
 | `[[project]]` | `name`, `description` | a project, such as one module of a product: a group of routes the dashboard tracks and configures on its own or together with the others. A project that still has routes can't be deleted from the dashboard API |
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
@@ -1851,7 +1958,9 @@ What is checked, in order:
   `max_body_bytes`, 1 MiB without one; 64 KiB on the Pingora engine,
   which must be able to replay it) and its SHA-256 must be the signed
   `digest`. An upgrade (WebSocket) with a body is refused, since its body
-  is the tunnel.
+  is the tunnel. The signature and digest are checked on what the client
+  sent: a route's `request_transform` rewrites the target and body only
+  after.
 
 Anything missing or wrong gets `401` with
 `WWW-Authenticate: Signature realm="deploys",headers="(request-target) date digest"`

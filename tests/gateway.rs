@@ -7054,6 +7054,17 @@ hmac_validate_body = true
 max_body_bytes = 4096
 
 [[route]]
+name = "signed-xform"
+path_prefix = "/signed-xform"
+upstream = "bodies"
+auth = "hmac"
+hmac_validate_body = true
+
+[route.request_transform]
+query = {{ add = {{ "via" = "gw" }} }}
+json = {{ set = {{ "gw" = 1 }} }}
+
+[[route]]
 name = "relayed"
 path_prefix = "/relayed"
 upstream = "echo"
@@ -7223,6 +7234,22 @@ groups = ["deploy"]
     let r = send("POST", "/signed-body", &h, body);
     assert_eq!(r.status, 200, "{engine}: {}", r.body);
     assert_eq!(r.body, body);
+    // With a request transform, the signature and digest are checked on
+    // what the client sent (target and body), and the upstream gets the
+    // rewritten body.
+    let mut h = hmac_headers(
+        "POST",
+        "/signed-xform?n=1",
+        None,
+        now,
+        Some(body.as_bytes()),
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    h.push(("content-type".into(), "application/json".into()));
+    let r = send("POST", "/signed-xform?n=1", &h, body);
+    assert_eq!(r.status, 200, "{engine}: {}", r.body);
+    assert_eq!(r.body, r#"{"deploy":"v42","gw":1}"#, "{engine}");
     let h = hmac_headers(
         "POST",
         "/signed-body",
@@ -7579,4 +7606,816 @@ block_known = true
         let series = format!("dwarpal_bot_blocked_total{{reason=\"{reason}\"}}");
         assert!(metric(&m, &series).is_some_and(|n| n > 0), "{series}: {m}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Query and JSON body transforms
+
+const TX_JSON: &str = r#"{"id":7,"secret":"s","nested":{"token":"t"},"keep":true}"#;
+
+/// What the transform tests' backend answers, by the request path's last
+/// segment: `echo` sends back the request it got (head, then body, as
+/// text), the others fixed answers of each kind.
+fn start_transform_backend() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || serve_transform(stream));
+        }
+    });
+    port
+}
+
+fn serve_transform(mut s: TcpStream) {
+    use std::io::Write as _;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16384];
+    let mut fill = |s: &mut TcpStream, buf: &mut Vec<u8>| match s.read(&mut chunk) {
+        Ok(0) | Err(_) => false,
+        Ok(n) => {
+            buf.extend_from_slice(&chunk[..n]);
+            true
+        }
+    };
+    loop {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            if !fill(&mut s, &mut buf) {
+                return;
+            }
+        }
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+        buf.drain(..end);
+        let lower = head.to_ascii_lowercase();
+        let body: Vec<u8> = if lower.contains("transfer-encoding: chunked") {
+            while !buf.windows(5).any(|w| w == b"0\r\n\r\n") {
+                if !fill(&mut s, &mut buf) {
+                    return;
+                }
+            }
+            let end = buf.windows(5).position(|w| w == b"0\r\n\r\n").unwrap() + 5;
+            let raw: Vec<u8> = buf.drain(..end).collect();
+            dechunk(&raw)
+        } else {
+            let len = lower
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+            while buf.len() < len {
+                if !fill(&mut s, &mut buf) {
+                    return;
+                }
+            }
+            buf.drain(..len).collect()
+        };
+        let path = head.split(' ').nth(1).unwrap_or("/");
+        let last = path
+            .split('?')
+            .next()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let fixed = |ctype: &str, extra: &str, body: &[u8]| {
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(body);
+            out
+        };
+        let chunked = |ctype: &str, pieces: &[&[u8]]| {
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )
+            .into_bytes();
+            for p in pieces {
+                out.extend_from_slice(format!("{:x}\r\n", p.len()).as_bytes());
+                out.extend_from_slice(p);
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(b"0\r\n\r\n");
+            out
+        };
+        let big = format!(r#"{{"secret":"s","pad":"{}"}}"#, "x".repeat(3000));
+        let out = match last.as_str() {
+            "json" => fixed(
+                "application/json; charset=utf-8",
+                "ETag: \"v1\"\r\n",
+                TX_JSON.as_bytes(),
+            ),
+            "json-chunked" => {
+                let (a, b) = TX_JSON.as_bytes().split_at(10);
+                chunked("application/json", &[a, b])
+            }
+            "problem" => fixed("application/problem+json", "", TX_JSON.as_bytes()),
+            "text" => fixed("text/plain", "", TX_JSON.as_bytes()),
+            "gzip" => {
+                let mut e =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                e.write_all(TX_JSON.as_bytes()).unwrap();
+                fixed(
+                    "application/json",
+                    "Content-Encoding: gzip\r\n",
+                    &e.finish().unwrap(),
+                )
+            }
+            "big" => fixed("application/json", "", big.as_bytes()),
+            "big-chunked" => {
+                let pieces: Vec<&[u8]> = big.as_bytes().chunks(500).collect();
+                chunked("application/json", &pieces)
+            }
+            "bad" => fixed("application/json", "", b"{not json"),
+            "ae" => {
+                let ae = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("accept-encoding:"))
+                    .map_or("none".to_string(), |v| v.trim().to_string());
+                fixed(
+                    "application/json",
+                    "",
+                    format!(r#"{{"ae":"{ae}","secret":"s"}}"#).as_bytes(),
+                )
+            }
+            "slow" => {
+                // A first piece, then the rest only after a while.
+                let mut first =
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n"
+                        .to_vec();
+                if s.write_all(&first).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(3));
+                first.clear();
+                first.extend_from_slice(b"6\r\nsecond\r\n0\r\n\r\n");
+                first
+            }
+            _ => {
+                let mut b = head.into_bytes();
+                b.extend_from_slice(&body);
+                fixed("text/plain", "", &b)
+            }
+        };
+        if s.write_all(&out).is_err() {
+            return;
+        }
+    }
+}
+
+fn transform_config(backend: u16) -> String {
+    format!(
+        r#"
+[[upstream]]
+name = "tx"
+targets = ["127.0.0.1:{backend}"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "txreq"
+path_prefix = "/txreq"
+upstream = "tx"
+auth = "api_key"
+
+[route.request_transform]
+max_bytes = 200
+query = {{ set = {{ "source" = "gw", "who" = "$consumer" }}, add = {{ "tag" = "a" }}, remove = ["debug"], rename = {{ "q" = "search" }} }}
+
+[route.request_transform.json]
+set = {{ "meta.caller" = "$consumer", "meta.tenant" = "$header.x-tenant" }}
+add = {{ "lang" = "$query.lang" }}
+remove = ["card.cvv", "items[0].secret"]
+rename = {{ "old" = "new.place" }}
+
+[[route]]
+name = "txresp"
+path_prefix = "/txresp"
+upstream = "tx"
+
+[route.response_transform]
+max_bytes = 1000
+json = {{ remove = ["secret", "nested.token"], rename = {{ "id" = "order_id" }}, add = {{ "via" = "$route" }} }}
+
+[[route]]
+name = "txzip"
+path_prefix = "/txzip"
+upstream = "tx"
+
+[route.compress]
+min_bytes = 1
+
+[route.response_transform.json]
+remove = ["secret"]
+
+[[route]]
+name = "txcache"
+path_prefix = "/txcache"
+upstream = "tx"
+cache = {{ ttl_secs = 60 }}
+
+[route.response_transform.json]
+remove = ["secret"]
+
+[[route]]
+name = "plain"
+path_prefix = "/plain"
+upstream = "tx"
+"#
+    )
+}
+
+/// A raw HTTP/1.1 answer, parsed.
+fn response_of(text: &str) -> Response {
+    let (head, body) = text.split_once("\r\n\r\n").expect("no response head");
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .expect("bad status line");
+    Response {
+        status,
+        headers: lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect(),
+        body: body.to_string(),
+    }
+}
+
+/// The body as sent, without chunk framing.
+fn plain_body(r: &Response) -> String {
+    if r.header("transfer-encoding")
+        .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
+    {
+        String::from_utf8(dechunk(r.body.as_bytes())).unwrap()
+    } else {
+        r.body.clone()
+    }
+}
+
+/// The body an `echo` request reached the backend with, and the
+/// `content-length` it came with.
+fn echoed_body(r: &Response) -> (String, Option<usize>) {
+    let text = plain_body(r);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let len = head.to_ascii_lowercase().lines().find_map(|l| {
+        l.strip_prefix("content-length:")
+            .map(|v| v.trim().parse().unwrap())
+    });
+    (body.to_string(), len)
+}
+
+#[test]
+fn core_transforms_queries_and_json() {
+    transforms_queries_and_json("core");
+}
+
+#[test]
+fn pingora_transforms_queries_and_json() {
+    transforms_queries_and_json("pingora");
+}
+
+fn transforms_queries_and_json(engine: &str) {
+    let backend = start_transform_backend();
+    let gw = start_gateway_with(engine, backend, free_port(), &transform_config(backend));
+    let key = ("x-api-key", KEY);
+    let json = ("content-type", "application/json");
+
+    // Query: remove, rename, set (with a variable), add.
+    let r = request(
+        gw.port,
+        "GET",
+        "/txreq/echo?q=shoe&debug=1&lang=fr&tag=z",
+        &[key],
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        r.body.starts_with(
+            "GET /txreq/echo?search=shoe&lang=fr&tag=z&source=gw&who=alice&tag=a HTTP/1.1"
+        ),
+        "{engine}: {}",
+        r.body
+    );
+
+    // JSON request: remove, rename, set and add with variables; the
+    // upstream gets the new body with its own length.
+    let sent = r#"{"card":{"n":"4111","cvv":"123"},"items":[{"id":1,"secret":"x"}],"old":5}"#;
+    let want = r#"{"card":{"n":"4111"},"items":[{"id":1}],"new":{"place":5},"meta":{"caller":"alice","tenant":"acme"},"lang":"fr"}"#;
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/txreq/echo?lang=fr",
+        &[key, json, ("x-tenant", "acme")],
+        sent,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (body, len) = echoed_body(&r);
+    assert_eq!(body, want, "{engine}");
+    assert_eq!(len, Some(want.len()), "{engine}: {}", r.body);
+
+    // A chunked JSON request goes up with a length.
+    let req = format!(
+        "POST /txreq/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-api-key: {KEY}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{{\"old\r\n4\r\n\":1}}\r\n0\r\n\r\n"
+    );
+    let r = response_of(&raw(gw.port, req.as_bytes()));
+    assert_eq!(r.status, 200, "{engine}: {}", r.body);
+    let want = r#"{"new":{"place":1},"meta":{"caller":"alice","tenant":""},"lang":""}"#;
+    let (body, len) = echoed_body(&r);
+    assert_eq!(body, want, "{engine}");
+    assert_eq!(len, Some(want.len()), "{engine}");
+    assert!(
+        !plain_body(&r)
+            .to_ascii_lowercase()
+            .contains("transfer-encoding"),
+        "{engine}: {}",
+        r.body
+    );
+
+    // Bodies that aren't JSON go as they are.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/txreq/echo",
+        &[key, ("content-type", "text/plain")],
+        r#"{"card":{"cvv":"1"}}"#,
+    )
+    .unwrap();
+    assert_eq!(echoed_body(&r).0, r#"{"card":{"cvv":"1"}}"#, "{engine}");
+
+    // Over the cap: 413. Not JSON: 400.
+    let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(300));
+    let r = request_with_body(gw.port, "POST", "/txreq/echo", &[key, json], &big).unwrap();
+    assert_eq!(r.status, 413, "{engine}: {}", r.body);
+    let req = format!(
+        "POST /txreq/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-api-key: {KEY}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{big}\r\n0\r\n\r\n",
+        big.len()
+    );
+    let out = raw(gw.port, req.as_bytes());
+    assert!(out.starts_with("HTTP/1.1 413"), "{engine}: {out}");
+    let r = request_with_body(gw.port, "POST", "/txreq/echo", &[key, json], "{oops").unwrap();
+    assert_eq!(r.status, 400, "{engine}: {}", r.body);
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["error"], "invalid_json", "{engine}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("the request body is not valid JSON"),
+        "{engine}: {v}"
+    );
+
+    // JSON answers: fixed length and chunked, in key order; a strong ETag
+    // turns weak; `+json` counts.
+    let want = r#"{"nested":{},"keep":true,"order_id":7,"via":"txresp"}"#;
+    for path in ["/txresp/json", "/txresp/json-chunked", "/txresp/problem"] {
+        let r = request(gw.port, "GET", path, &[]).unwrap();
+        assert_eq!(r.status, 200, "{engine} {path}");
+        assert_eq!(plain_body(&r), want, "{engine} {path}");
+        if let Some(n) = r.header("content-length") {
+            assert_eq!(n, want.len().to_string(), "{engine} {path}");
+        }
+    }
+    let r = request(gw.port, "GET", "/txresp/json", &[]).unwrap();
+    assert_eq!(r.header("etag"), Some("W/\"v1\""), "{engine}");
+    // HEAD has no body to change.
+    let r = request(gw.port, "HEAD", "/txresp/json", &[]).unwrap();
+    assert_eq!(r.status, 200, "{engine}");
+
+    // Passed on as they are: not JSON, compressed, too large (with and
+    // without a length), not valid JSON.
+    let r = request(gw.port, "GET", "/txresp/text", &[]).unwrap();
+    assert_eq!(plain_body(&r), TX_JSON, "{engine}");
+    let r = request(gw.port, "GET", "/txresp/bad", &[]).unwrap();
+    assert_eq!(plain_body(&r), "{not json", "{engine}");
+    for path in ["/txresp/big", "/txresp/big-chunked"] {
+        let r = request(gw.port, "GET", path, &[]).unwrap();
+        let body = plain_body(&r);
+        assert!(
+            body.starts_with(r#"{"secret":"s","pad":"xxx"#) && body.len() > 3000,
+            "{engine} {path}: {body}"
+        );
+    }
+    let get = |path: &str, accept: &str| {
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: {accept}\r\nConnection: close\r\n\r\n"
+        );
+        let mut s = TcpStream::connect(("127.0.0.1", gw.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let at = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
+        let body = raw[at + 4..].to_vec();
+        let body = if head.contains("transfer-encoding: chunked") {
+            dechunk(&body)
+        } else {
+            body
+        };
+        (head, body)
+    };
+    let gunzip = |b: &[u8]| {
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(b)
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    };
+    let (head, body) = get("/txresp/gzip", "gzip");
+    assert!(head.contains("content-encoding: gzip"), "{engine}: {head}");
+    assert_eq!(gunzip(&body), TX_JSON, "{engine}");
+    // The upstream is asked for an unencoded answer.
+    let (_, body) = get("/txresp/ae", "gzip, br");
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        r#"{"ae":"none","via":"txresp"}"#,
+        "{engine}"
+    );
+    // With `compress`, the answer is transformed, then compressed.
+    let (head, body) = get("/txzip/json", "gzip");
+    assert!(head.contains("content-encoding: gzip"), "{engine}: {head}");
+    assert_eq!(
+        gunzip(&body),
+        r#"{"id":7,"nested":{"token":"t"},"keep":true}"#,
+        "{engine}"
+    );
+
+    // The cache keeps the transformed answer.
+    let want_cached = r#"{"id":7,"nested":{"token":"t"},"keep":true}"#;
+    for how in ["MISS", "HIT"] {
+        let r = request(gw.port, "GET", "/txcache/json", &[]).unwrap();
+        assert_eq!(r.header("x-cache"), Some(how), "{engine}");
+        assert_eq!(plain_body(&r), want_cached, "{engine} {how}");
+    }
+
+    // HTTP/2 clients get the same.
+    let (_, replies) = h2_requests(
+        gw.tls_port,
+        vec![
+            (
+                "POST",
+                "/txreq/echo?debug=1".to_string(),
+                vec![
+                    ("x-api-key", KEY.to_string()),
+                    ("content-type", "application/json".to_string()),
+                ],
+                Some(br#"{"old":2,"card":{"cvv":"9"}}"#.to_vec()),
+            ),
+            ("GET", "/txresp/json".to_string(), Vec::new(), None),
+            ("GET", "/txresp/text".to_string(), Vec::new(), None),
+        ],
+    );
+    assert_eq!(replies[0].status, 200, "{engine}");
+    let echoed = String::from_utf8_lossy(&replies[0].body).to_string();
+    assert!(
+        echoed.starts_with("POST /txreq/echo?source=gw&who=alice&tag=a HTTP/1.1"),
+        "{engine}: {echoed}"
+    );
+    let want_up =
+        r#"{"card":{},"new":{"place":2},"meta":{"caller":"alice","tenant":""},"lang":""}"#;
+    assert!(
+        echoed.ends_with(&format!("\r\n\r\n{want_up}")),
+        "{engine}: {echoed}"
+    );
+    assert!(
+        echoed
+            .to_ascii_lowercase()
+            .contains(&format!("content-length: {}\r\n", want_up.len())),
+        "{engine}: {echoed}"
+    );
+    assert_eq!(String::from_utf8_lossy(&replies[1].body), want, "{engine}");
+    assert_eq!(
+        String::from_utf8_lossy(&replies[2].body),
+        TX_JSON,
+        "{engine}"
+    );
+
+    // Counted per route.
+    thread::sleep(Duration::from_millis(100));
+    let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+    let count = |line: &str| -> u64 {
+        m.lines()
+            .find_map(|l| l.strip_prefix(line))
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{engine}: no {line} in {m}"))
+    };
+    assert!(
+        count("dwarpal_transform_applied_total{route=\"txreq\",direction=\"request\"}") >= 3,
+        "{m}"
+    );
+    assert!(
+        count("dwarpal_transform_applied_total{route=\"txresp\",direction=\"response\"}") >= 5,
+        "{m}"
+    );
+    for (line, n) in [
+        (
+            "dwarpal_transform_skipped_total{route=\"txreq\",direction=\"request\",reason=\"not_json\"}",
+            1,
+        ),
+        (
+            "dwarpal_transform_errors_total{route=\"txreq\",direction=\"request\",reason=\"too_big\"}",
+            2,
+        ),
+        (
+            "dwarpal_transform_errors_total{route=\"txreq\",direction=\"request\",reason=\"invalid_json\"}",
+            1,
+        ),
+        (
+            "dwarpal_transform_skipped_total{route=\"txresp\",direction=\"response\",reason=\"not_json\"}",
+            2,
+        ),
+        (
+            "dwarpal_transform_skipped_total{route=\"txresp\",direction=\"response\",reason=\"compressed\"}",
+            1,
+        ),
+        (
+            "dwarpal_transform_skipped_total{route=\"txresp\",direction=\"response\",reason=\"too_big\"}",
+            2,
+        ),
+        (
+            "dwarpal_transform_errors_total{route=\"txresp\",direction=\"response\",reason=\"invalid_json\"}",
+            1,
+        ),
+    ] {
+        assert_eq!(count(line), n, "{engine}: {line}");
+    }
+}
+
+#[test]
+fn core_routes_without_transforms_stream() {
+    routes_without_transforms_stream("core");
+}
+
+#[test]
+fn pingora_routes_without_transforms_stream() {
+    routes_without_transforms_stream("pingora");
+}
+
+fn routes_without_transforms_stream(engine: &str) {
+    let backend = start_transform_backend();
+    let gw = start_gateway_with(engine, backend, free_port(), &transform_config(backend));
+    // The answer's first piece arrives while the upstream still holds the
+    // rest: nothing is held whole, on a route with no transform or on one
+    // whose transform doesn't apply to the answer.
+    for path in ["/plain/slow", "/txresp/slow"] {
+        let mut s = TcpStream::connect(("127.0.0.1", gw.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let start = Instant::now();
+        s.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !String::from_utf8_lossy(&got).contains("first") {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "{engine} {path}: closed early");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{engine} {path}: the first piece waited {:?}",
+            start.elapsed()
+        );
+        let _ = s.read_to_end(&mut got);
+        assert!(String::from_utf8_lossy(&got).contains("second"), "{engine}");
+    }
+    // A JSON request body larger than any transform cap goes through a
+    // route without transforms untouched.
+    let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(2 * 1024 * 1024));
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/plain/echo",
+        &[("content-type", "application/json")],
+        &big,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{engine}");
+    let (body, len) = echoed_body(&r);
+    assert_eq!(len, Some(big.len()), "{engine}");
+    assert!(body == big, "{engine}: the body changed");
+}
+
+#[test]
+fn transform_config_is_checked() {
+    let dir = std::env::temp_dir().join(format!("dwarpal-txcheck-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let check = |name: &str, engine: &str, route: &str| {
+        let cfg = format!(
+            r#"
+[server]
+listen = "127.0.0.1:1"
+engine = "{engine}"
+
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:2"]
+
+[[upstream]]
+name = "h2"
+targets = ["127.0.0.1:3"]
+http2 = true
+
+[[route]]
+name = "r"
+path_prefix = "/r"
+{route}
+"#
+        );
+        let path = dir.join(format!("{name}.toml"));
+        std::fs::write(&path, cfg).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_dwarpal"))
+            .args(["validate", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).to_string()
+                + &String::from_utf8_lossy(&out.stdout),
+        )
+    };
+    let (ok, out) = check(
+        "good",
+        "core",
+        "upstream = \"u\"\n[route.response_transform.json]\nremove = [\"a\"]\n",
+    );
+    assert!(ok, "{out}");
+    let (ok, out) = check(
+        "badpath",
+        "core",
+        "upstream = \"u\"\n[route.request_transform.json]\nremove = [\"a..b\"]\n",
+    );
+    assert!(!ok && out.contains("'a..b'"), "{out}");
+    let (ok, out) = check(
+        "h2pingora",
+        "pingora",
+        "upstream = \"h2\"\n[route.response_transform.json]\nremove = [\"a\"]\n",
+    );
+    assert!(!ok && out.contains("HTTP/1.1 upstream"), "{out}");
+    let (ok, out) = check(
+        "h2core",
+        "core",
+        "upstream = \"h2\"\n[route.response_transform.json]\nremove = [\"a\"]\n",
+    );
+    assert!(ok, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn core_transforms_with_signing_and_idempotency() {
+    transforms_with_signing_and_idempotency("core");
+}
+
+#[test]
+fn pingora_transforms_with_signing_and_idempotency() {
+    transforms_with_signing_and_idempotency("pingora");
+}
+
+fn transforms_with_signing_and_idempotency(engine: &str) {
+    let dir = std::env::temp_dir().join(format!("dwarpal-txsign-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = b"transform-secret-transform-secret-42";
+    std::fs::write(dir.join("sign"), secret).unwrap();
+    let backend = start_transform_backend();
+    let extra = format!(
+        r#"
+[[upstream]]
+name = "tx"
+targets = ["127.0.0.1:{backend}"]
+health_check_interval_secs = 0
+
+[[upstream]]
+name = "txsigned"
+targets = ["127.0.0.1:{backend}"]
+health_check_interval_secs = 0
+sign_secret_file = "{sign}"
+sign_body = true
+
+[[route]]
+name = "txsign"
+path_prefix = "/txsign"
+upstream = "txsigned"
+
+[route.request_transform]
+query = {{ add = {{ "via" = "gw" }} }}
+json = {{ set = {{ "trace" = "$request_id" }}, remove = ["secret"] }}
+
+[[route]]
+name = "txidem"
+path_prefix = "/txidem"
+upstream = "tx"
+idempotency = {{}}
+
+[route.request_transform]
+query = {{ add = {{ "rid" = "$request_id" }} }}
+json = {{ set = {{ "trace" = "$request_id" }} }}
+"#,
+        sign = dir.join("sign").display()
+    );
+    let gw = start_gateway_with(engine, backend, free_port(), &extra);
+    let json = ("content-type", "application/json");
+
+    // What is signed is what the upstream gets: the rewritten query and
+    // body, with its digest and length.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/txsign/echo?a=1",
+        &[json],
+        r#"{"amount":5,"secret":"x"}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{engine}: {}", r.body);
+    let text = plain_body(&r);
+    let (head, sent) = text.split_once("\r\n\r\n").unwrap();
+    let rid = seen_header(head, "x-request-id").unwrap();
+    assert_eq!(
+        sent,
+        format!(r#"{{"amount":5,"trace":"{rid}"}}"#),
+        "{engine}"
+    );
+    let target = head.split(' ').nth(1).unwrap();
+    assert_eq!(target, "/txsign/echo?a=1&via=gw", "{engine}");
+    assert_eq!(
+        seen_header(head, "content-length"),
+        Some(sent.len().to_string()),
+        "{engine}"
+    );
+    let digest = seen_header(head, "content-digest").expect("a content-digest");
+    assert_eq!(
+        digest,
+        dwarpal::signing::content_digest(sent.as_bytes()),
+        "{engine}"
+    );
+    let sig = seen_header(head, "x-dwarpal-signature").unwrap();
+    let t: i64 = sig[2..].split(',').next().unwrap().parse().unwrap();
+    let nonce = sig.split(',').find_map(|p| p.strip_prefix("n=")).unwrap();
+    let want = dwarpal::signing::sign_parts(
+        secret,
+        t,
+        nonce,
+        "POST",
+        target,
+        &seen_header(head, "host").unwrap(),
+        &rid,
+        "",
+        Some(&digest),
+    );
+    assert_eq!(sig, want, "{engine}");
+
+    // An idempotency key is matched on the client's request, before the
+    // transform puts this request's id in: a retry is answered from the
+    // first, not refused as a different request.
+    let post = |key: &str, body: &str| {
+        request_with_body(
+            gw.port,
+            "POST",
+            "/txidem/echo?x=1",
+            &[json, ("idempotency-key", key)],
+            body,
+        )
+        .unwrap()
+    };
+    let first = post("k1", r#"{"n":1}"#);
+    assert_eq!(first.status, 200, "{engine}: {}", first.body);
+    assert_eq!(first.header("idempotent-replayed"), None, "{engine}");
+    let (up_body, _) = echoed_body(&first);
+    assert!(
+        up_body.starts_with(r#"{"n":1,"trace":""#),
+        "{engine}: {up_body}"
+    );
+    assert!(plain_body(&first).contains("?x=1&rid="), "{engine}");
+    let again = post("k1", r#"{"n":1}"#);
+    assert_eq!(again.status, 200, "{engine}: {}", again.body);
+    assert_eq!(
+        again.header("idempotent-replayed"),
+        Some("true"),
+        "{engine}"
+    );
+    assert_eq!(plain_body(&again), plain_body(&first), "{engine}");
+    // Another body under the same key is still refused.
+    let other = post("k1", r#"{"n":2}"#);
+    assert_eq!(other.status, 422, "{engine}: {}", other.body);
+
+    // A repeated key is refused, so no rule can miss the copy an upstream
+    // reads.
+    let r = request_with_body(
+        gw.port,
+        "POST",
+        "/txsign/echo",
+        &[json],
+        r#"{"secret":"a","x":{},"secret":"b"}"#,
+    )
+    .unwrap();
+    assert_eq!(r.status, 400, "{engine}: {}", r.body);
+    assert!(r.body.contains("is repeated"), "{engine}: {}", r.body);
+    let _ = std::fs::remove_dir_all(&dir);
 }
