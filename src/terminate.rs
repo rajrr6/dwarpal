@@ -382,33 +382,26 @@ pub fn build_all(
         .collect()
 }
 
-/// The bypass header names to keep from each route's upstream, by route
-/// index, lower case: the route's own `allow_header` and `[maintenance]`'s,
-/// whether or not the route is terminated right now. A tester who keeps
-/// sending the header once maintenance is over, or to a route outside
-/// `maintenance.routes`, must not hand its secret value to an upstream
+/// The bypass header names kept from every upstream, lower case: every
+/// route's own `allow_header` and `[maintenance]`'s, whether or not any
+/// route is terminated right now. One list for all routes: a tester who
+/// keeps sending a header once maintenance is over, or sends one route's
+/// header to another route, must not hand its secret value to an upstream
 /// (which could log it). Turning maintenance on or off rebuilds the
-/// runtime, so this follows the config. `None` for a route with neither.
+/// runtime, so this follows the config.
 pub fn bypass_headers(
     routes: &[crate::config::RouteConfig],
     maintenance: Option<&MaintenanceConfig>,
-) -> Vec<Option<Box<[String]>>> {
-    let global = maintenance
-        .and_then(|m| m.allow_header.as_ref())
-        .map(|h| h.name.to_ascii_lowercase());
-    routes
+) -> Box<[String]> {
+    let mut names: Vec<String> = routes
         .iter()
-        .map(|r| {
-            let own = r
-                .terminate
-                .as_ref()
-                .and_then(|t| t.allow_header.as_ref())
-                .map(|h| h.name.to_ascii_lowercase());
-            let mut names: Vec<String> = own.into_iter().chain(global.clone()).collect();
-            names.dedup();
-            (!names.is_empty()).then(|| names.into_boxed_slice())
-        })
-        .collect()
+        .filter_map(|r| r.terminate.as_ref()?.allow_header.as_ref())
+        .chain(maintenance.and_then(|m| m.allow_header.as_ref()))
+        .map(|h| h.name.to_ascii_lowercase())
+        .collect();
+    names.sort();
+    names.dedup();
+    names.into_boxed_slice()
 }
 
 #[cfg(test)]
@@ -616,20 +609,21 @@ mod tests {
             allow_header: header("x-ops"),
             ..TerminateConfig::default()
         });
-        // Maintenance off and listing only `c`: its header is still kept
-        // from every route.
+        // Maintenance off and listing only `c`: one list, kept from every
+        // route, with each route's own header too.
         let m = MaintenanceConfig {
             routes: vec!["c".into()],
             allow_header: header("X-Ops"),
             ..MaintenanceConfig::default()
         };
-        let names = bypass_headers(&routes, Some(&m));
-        let got = |i: usize| names[i].as_deref().map(<[String]>::to_vec);
-        assert_eq!(got(0), Some(vec!["x-ops".to_string()]));
-        assert_eq!(got(1), Some(vec!["x-tester".into(), "x-ops".into()]));
-        assert_eq!(got(2), Some(vec!["x-ops".to_string()]));
-        let names = bypass_headers(&routes, None);
-        assert!(names[0].is_none());
-        assert_eq!(names[1].as_deref().unwrap(), ["x-tester".to_string()]);
+        assert_eq!(
+            &*bypass_headers(&routes, Some(&m)),
+            ["x-ops".to_string(), "x-tester".into()]
+        );
+        assert_eq!(
+            &*bypass_headers(&routes, None),
+            ["x-ops".to_string(), "x-tester".into()]
+        );
+        assert!(bypass_headers(&routes[..1], None).is_empty());
     }
 }

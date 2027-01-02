@@ -874,13 +874,17 @@ address past `trusted_proxies`, worked out only when the list is not empty;
 `allow_header`'s value is read from its file at build time and compared in
 constant time (`subtle`). The bypass headers are dropped from the upstream
 request in both engines, under either spelling, whether or not the route
-is terminated now: `Runtime::bypass_headers` lists, per route, its own
-`allow_header` and `[maintenance]`'s (enabled or not, listing the route or
-not), so a tester who keeps sending one never hands its value to an
-upstream. The same list keeps them from plugins (`on_request`, like the
-API key), from a JSON call's gRPC metadata on Pingora (core's reuses the
+is terminated now: `Runtime::bypass_headers` is one list for every route,
+of every route's own `allow_header` and `[maintenance]`'s (enabled or not,
+whatever routes it lists), so a tester who keeps sending one, or sends one
+route's to another, never hands its value to an upstream. The same list
+keeps them from plugins (`on_request`, like the API key), from request
+shaping (`[route.request_headers]` never sees them, so no rule can copy
+one), from a JSON call's gRPC metadata on Pingora (core's reuses the
 stripped head), and from a transform rule's `$header.<name>`, which reads
-as absent; an `ext_auth` service's `forward_headers` may not name one.
+as absent. Config validation also refuses an `ext_auth` service's
+`forward_headers`, and a route's `request_headers` `set` or `rename`
+(either side), naming one.
 Mirrors copy the stripped upstream head on both engines; logs, traces and
 attack detection record no header but fixed ones (user agent, referer,
 forwarded-for), which a bypass header may not be. `allow_header` may not name a header the gateway or an upstream

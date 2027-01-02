@@ -51,10 +51,9 @@ pub struct Runtime {
     /// What terminates each route (its `[route.terminate]` or
     /// `[maintenance]`), by route index; `None` for a route that passes.
     pub terminate: Vec<Option<Arc<crate::terminate::Terminator>>>,
-    /// The bypass header names kept from each route's upstream, by route
-    /// index, whether or not the route is terminated now; `None` for a
-    /// route without any.
-    pub bypass_headers: Vec<Option<Box<[String]>>>,
+    /// The bypass header names kept from every upstream (every route's
+    /// and `[maintenance]`'s), whether or not a route is terminated now.
+    pub bypass_headers: Box<[String]>,
     /// Each route's bot rules, by route index; `None` for a route without
     /// any.
     pub bots: Vec<Option<crate::bots::Bots>>,

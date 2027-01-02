@@ -7494,6 +7494,11 @@ allow_header = {{ name = "x-maintenance-bypass", value_file = "{ops_bypass}" }}
         );
         assert_eq!(r.status, 200, "{engine} {when}: {}", r.body);
         assert!(!r.body.contains(ops), "{engine} {when}: {}", r.body);
+        // One route's own bypass header is kept from every other route's
+        // upstream too.
+        let r = get("/public/x", &[("x-tester", tester), ("x_tester", tester)]);
+        assert_eq!(r.status, 200, "{engine} {when}: {}", r.body);
+        assert!(!r.body.contains(tester), "{engine} {when}: {}", r.body);
         // Nor can a transform rule copy its value into the request.
         let r = get("/xf/x", &[("x-maintenance-bypass", ops)]);
         assert_eq!(r.status, 200, "{engine} {when}: {}", r.body);
@@ -8475,5 +8480,54 @@ json = {{ set = {{ "trace" = "$request_id" }} }}
     .unwrap();
     assert_eq!(r.status, 400, "{engine}: {}", r.body);
     assert!(r.body.contains("is repeated"), "{engine}: {}", r.body);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_refuses_copying_a_bypass_header() {
+    let dir = std::env::temp_dir().join(format!("dwarpal-bypass-copy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bypass = dir.join("bypass");
+    std::fs::write(&bypass, "a-tester-bypass-value-of-32-bytes-at-least").unwrap();
+    let run = |rules: &str| {
+        let cfg = format!(
+            r#"
+[server]
+listen = "127.0.0.1:1"
+
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:2"]
+
+[[route]]
+name = "r"
+path_prefix = "/r"
+upstream = "u"
+[route.request_headers]
+{rules}
+
+[maintenance]
+allow_header = {{ name = "x-maintenance-bypass", value_file = "{bypass}" }}
+"#,
+            bypass = bypass.display()
+        );
+        let path = dir.join("gateway.toml");
+        std::fs::write(&path, cfg).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_dwarpal"))
+            .args(["validate", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    // Renaming it would send its value upstream under another name.
+    let (ok, err) = run(r#"rename = { "x-maintenance-bypass" = "x-copied" }"#);
+    assert!(!ok, "{err}");
+    assert!(err.contains("a maintenance bypass header"), "{err}");
+    let (ok, err) = run(r#"remove = ["x-maintenance-bypass"]"#);
+    assert!(ok, "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

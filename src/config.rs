@@ -4477,29 +4477,39 @@ impl Config {
                 }
             }
         }
-        // Nor may an ext_auth service be sent one: its value would leave
-        // the gateway.
-        let bypass: Vec<&str> = self
-            .routes
-            .iter()
-            .filter_map(|r| r.terminate.as_ref()?.allow_header.as_ref())
-            .chain(
-                self.maintenance
-                    .iter()
-                    .filter_map(|m| m.allow_header.as_ref()),
-            )
-            .map(|h| h.name.as_str())
-            .collect();
+        // Nor may an ext_auth service be sent one, nor a route's request
+        // shaping copy one to another name (or write one): its value would
+        // leave the gateway.
+        let bypass = crate::terminate::bypass_headers(&self.routes, self.maintenance.as_ref());
+        let is_bypass = |n: &str| {
+            bypass
+                .iter()
+                .any(|b| crate::fastcore::eq_hdr(n.as_bytes(), b))
+        };
         for e in &self.ext_auth {
-            if let Some(h) = e.forward_headers.iter().find(|f| {
-                bypass
-                    .iter()
-                    .any(|b| crate::fastcore::eq_hdr(f.as_bytes(), b))
-            }) {
+            if let Some(h) = e.forward_headers.iter().find(|f| is_bypass(f)) {
                 return err(format!(
                     "ext_auth '{}' forward_headers lists '{h}', a maintenance bypass header, \
                      which never leaves the gateway",
                     e.name
+                ));
+            }
+        }
+        for r in &self.routes {
+            let Some(h) = &r.request_headers else {
+                continue;
+            };
+            if let Some(n) = h
+                .set
+                .keys()
+                .chain(h.rename.keys())
+                .chain(h.rename.values())
+                .find(|n| is_bypass(n))
+            {
+                return err(format!(
+                    "route '{}' request_headers names '{n}', a maintenance bypass header, \
+                     which never leaves the gateway",
+                    r.name
                 ));
             }
         }
@@ -5783,6 +5793,32 @@ upstream = "u"
             ),
             "ext_auth 'authz' forward_headers lists 'x_maintenance_bypass'",
         );
+        // Nor may request shaping copy one to another name, or write one;
+        // removing one is fine. Another route's own header counts too.
+        let shaped = |rules: &str| {
+            format!(
+                "{base}{}{}[secrets.env]\nBYPASS = \"env:X\"\n",
+                term(
+                    "allow_header = { name = \"X-Maintenance-Bypass\", value_file = \"secret:BYPASS\" }"
+                ),
+                route("none", &format!("[route.request_headers]\n{rules}"))
+                    .replace("\"r\"", "\"s\"")
+                    .replace("\"/r\"", "\"/s\"")
+            )
+        };
+        bad(
+            shaped("rename = { \"x-maintenance-bypass\" = \"x-copied\" }"),
+            "route 's' request_headers names 'x-maintenance-bypass'",
+        );
+        bad(
+            shaped("rename = { \"x-a\" = \"X_Maintenance_Bypass\" }"),
+            "a maintenance bypass header",
+        );
+        bad(
+            shaped("set = { \"x-maintenance-bypass\" = \"v\" }"),
+            "a maintenance bypass header",
+        );
+        ok(shaped("remove = [\"x-maintenance-bypass\"]"));
         bad(format!("{base}{}", term("status = 42")), "status must be");
         bad(
             format!("{base}{}", term("content_type = \"text/plain\"")),

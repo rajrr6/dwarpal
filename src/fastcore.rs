@@ -2162,7 +2162,7 @@ async fn prepare<'r>(
     if plugins {
         let key_header = rt.cfg.server.api_key_header.as_str();
         let strip_auth = route.strips_authorization();
-        let bypass = rt.bypass_headers[route_idx].as_deref().unwrap_or(&[]);
+        let bypass = &rt.bypass_headers;
         let headers: Vec<(String, String)> = head
             .hdrs
             .iter()
@@ -2204,9 +2204,13 @@ async fn prepare<'r>(
         });
     }
     if let Some(s) = shape.filter(|s| s.has_request_rules()) {
+        // Shaping never sees a maintenance bypass header, so no rule can
+        // copy its value to another name.
+        let bypass = &rt.bypass_headers;
         let headers = head
             .hdrs
             .iter()
+            .filter(|h| !bypass.iter().any(|n| eq_hdr(slice(b, h.name), n)))
             .filter_map(|h| {
                 Some((
                     std::str::from_utf8(slice(b, h.name)).ok()?,
@@ -2277,7 +2281,7 @@ async fn prepare<'r>(
         let query = target_str.split_once('?').map(|(_, q)| q);
         // A rule's `$header.<name>` never reads a maintenance bypass header,
         // which would put its value in what goes upstream.
-        let bypass = rt.bypass_headers[route_idx].as_deref().unwrap_or(&[]);
+        let bypass = &rt.bypass_headers;
         let env = t.env(
             &crate::shaping::Vars {
                 consumer: log.consumer.as_deref(),
@@ -2525,9 +2529,10 @@ async fn prepare<'r>(
     let consumer_header = rt.cfg.server.consumer_header.as_str();
     // A Basic route's password stays here unless the route passes it on.
     let strip_auth = route.strips_authorization();
-    // So do the maintenance bypass headers, under any spelling, whether or
-    // not the route is terminated now.
-    let bypass_headers = rt.bypass_headers[route_idx].as_deref();
+    // So do the maintenance bypass headers (every route's and
+    // `[maintenance]`'s), under any spelling, whether or not a route is
+    // terminated now.
+    let bypass_headers = &rt.bypass_headers;
     let out = &mut c.out;
     out.clear();
     out.extend_from_slice(method);
@@ -2552,7 +2557,7 @@ async fn prepare<'r>(
             || eq_hdr(name, crate::signing::HEADER)
             || eq_hdr(name, CONSUMER_AUTH_HEADER)
             || (strip_auth && eq_ic(name, "authorization"))
-            || bypass_headers.is_some_and(|ns| ns.iter().any(|n| eq_hdr(name, n)))
+            || bypass_headers.iter().any(|n| eq_hdr(name, n))
             || ((llm || identity) && eq_hdr(name, "accept-encoding"))
             || plugin.as_ref().is_some_and(|a| {
                 a.remove_headers.iter().any(|n| eq_hdr(name, n))

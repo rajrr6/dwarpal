@@ -208,12 +208,11 @@ fn safe_to_resend(req: &RequestHeader) -> bool {
 const PINGORA_LLM_BODY: usize = 64 * 1024;
 const _: () = assert!(crate::hmacauth::PINGORA_MAX_BODY == PINGORA_LLM_BODY);
 
-/// The maintenance bypass header names kept from the request's route's
-/// upstream, plugins and gRPC metadata (see `Runtime::bypass_headers`).
+/// The maintenance bypass header names kept from upstreams, plugins,
+/// request shaping, transforms and gRPC metadata (see
+/// `Runtime::bypass_headers`): one list for every route.
 fn bypass_headers(ctx: &Ctx) -> &[String] {
-    ctx.route
-        .and_then(|i| ctx.rt.bypass_headers[i].as_deref())
-        .unwrap_or(&[])
+    &ctx.rt.bypass_headers
 }
 
 /// Accepts a client's request id only if it is short and plain, so it is
@@ -2058,9 +2057,17 @@ impl ProxyHttp for Gateway {
         if let Some(s) = rt.shapes[index].as_ref().filter(|s| s.has_request_rules()) {
             let req = session.req_header();
             let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
+            // Shaping never sees a maintenance bypass header, so no rule
+            // can copy its value to another name.
+            let bypass = bypass_headers(ctx);
             let headers = req
                 .headers
                 .iter()
+                .filter(|(n, _)| {
+                    !bypass
+                        .iter()
+                        .any(|h| crate::fastcore::eq_hdr(n.as_str().as_bytes(), h))
+                })
                 .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
                 .collect::<Vec<_>>();
             let a = s.request(
@@ -2389,8 +2396,9 @@ impl ProxyHttp for Gateway {
         if ctx.route().is_some_and(RouteConfig::strips_authorization) {
             upstream_request.remove_header("authorization");
         }
-        // So do the maintenance bypass headers, whether or not the route is
-        // terminated now (their `_` spellings go with the spoofs below).
+        // So do the maintenance bypass headers (every route's and
+        // `[maintenance]`'s), whether or not a route is terminated now
+        // (their `_` spellings go with the spoofs below).
         let bypass = bypass_headers(ctx);
         for n in bypass {
             upstream_request.remove_header(n.as_str());
