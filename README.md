@@ -110,8 +110,9 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   `dwarpal hash-password`. The password is kept from the upstream unless
   the route says otherwise. See [HTTP Basic](#http-basic-auth).
 - **Consumer groups** (`groups`, and a route's `allow_groups` and
-  `deny_groups`): API keys, Basic users, client certificates and token
-  issuers (or a claim in the token) put consumers in groups, and a route
+  `deny_groups`): API keys, Basic users, HMAC credentials, client
+  certificates and token issuers (or a claim in the token or the
+  introspection answer) put consumers in groups, and a route
   lets in or keeps out whole groups with `403`. See
   [Consumer groups](#consumer-groups).
 - **External authorization** (`auth = "ext"`): your own auth service, OPA,
@@ -450,6 +451,8 @@ so any language can check it.
 | `PUT /api/openapi/{name}` / `DELETE` | save a spec in the config (`{"spec"?, "base_path"?, "max_body_bytes"?, "reject_unknown_query"?, "import"?: {"upstream", "layout"?, "project"?, "validate"?, "responses"?, "auth"?}}`), with `import` making its routes and replacing an earlier import's / remove one no route checks against |
 | `GET /api/maintenance` | `[maintenance]` as it stands: `enabled`, `routes`, `status`, `body`, `retry_after_secs`, `allow_ips`, and the bypass header's name with `value_set` (never its file) |
 | `POST /api/maintenance` | turn maintenance mode on or off: `{"enabled", "routes"?, "status"?, "body"?, "content_type"?, "retry_after_secs"?, "allow_ips"?}`; fields left out stay, `""` or `0` clears one. Saved to the config file and written to the history as `maintenance_on` or `maintenance_off`. Owner and Admin on all projects. The bypass header is set in the config file only |
+| `GET /api/attacks` / `PUT` / `DELETE` | attack detection: its settings, what it found and who is blocked / turn it on with new settings (`{"signatures", "brute_force", "scan", "flood", "window_secs", "ignore_ips", "email_every_secs", "repeat_minutes"}`) / turn it off everywhere |
+| `GET /api/cluster` / `POST /api/cluster/promote` | this gateway's fleet: site, role, stores and the other gateways / make this site the primary, with `{"site"}` naming this site (see [docs/DISASTER-RECOVERY.md](docs/DISASTER-RECOVERY.md)) |
 | `POST /api/reload` | re-read the config file |
 | `GET /api/secrets` / `POST /api/secrets/refresh` | where each `[secrets.env]` entry comes from, its version, last fetch and error (never values) / fetch them all now and apply any change (Owner) |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
@@ -1437,6 +1440,9 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `work_stealing` | let idle threads take queued work from busy ones (default `true`); see [bench](bench/README.md) before turning it off |
 | | `h2c` | also accept cleartext HTTP/2 (prior knowledge) on `listen`, as gRPC clients without TLS speak it (default `false`; read at start) |
 | `[server.tls]` | `listen`, `cert_file`, `key_file` | HTTPS listener (optional): `ip:port`, and PEM files for the certificate chain and private key, reloaded when they change; the plain `listen` keeps serving HTTP |
+| | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
+| | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
+| | `key_exchange` | TLS key exchanges offered to clients, from `"x25519"`, `"p256"` and `"p384"` (default `["x25519", "p256"]`, which every current browser and HTTP library speaks). With `"p384"` listed, the TLS library picks it for any client that lists it too, at about five times the CPU per new connection: add it only for clients that need it. The admin, portal and metrics HTTPS listeners use the same list, and on the Pingora engine so does TLS to upstreams |
 | `[server.tls.acme]` | `domains`, `cache_dir`, `terms_agreed` | get the certificate over ACME instead of from files: the names on it, a private folder for the keys, and `true` once you accept the certificate authority's terms |
 | | `contact`, `directory`, `ca_file` | email addresses for the account, the ACME directory URL (default Let's Encrypt), and extra roots to trust for a private certificate authority |
 | | `challenge` | `"http-01"` (default: the plain listener on port 80), `"tls-alpn-01"` (the HTTPS listener on port 443; core engine) or `"dns-01"` (a TXT record; the only one that gets `*.example.com` wildcards) |
@@ -1445,9 +1451,6 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `hosted_zone_id` | `route53`: the hosted zone to use (default: the public zone that holds the name). Credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary ones, `AWS_SESSION_TOKEN`; they need `route53:ListHostedZonesByName`, `route53:ListResourceRecordSets`, `route53:ChangeResourceRecordSets` and `route53:GetChange` |
 | | `command` | `command`: a program and its arguments, run with `add` or `remove`, the record name and its value; it must exit 0 |
 | | `propagation_secs` | seconds to wait after adding the records before the certificate authority looks (default `30`) |
-| | `http2` | offer HTTP/2 on the HTTPS listener as well as HTTP/1.1 (default `true`) |
-| | `http3` | also serve HTTP/3 over QUIC on the same address, over UDP, and announce it with `alt-svc` (default `false`; core engine only) |
-| | `key_exchange` | TLS key exchanges offered to clients, from `"x25519"`, `"p256"` and `"p384"` (default `["x25519", "p256"]`, which every current browser and HTTP library speaks). With `"p384"` listed, the TLS library picks it for any client that lists it too, at about five times the CPU per new connection: add it only for clients that need it. The admin, portal and metrics HTTPS listeners use the same list, and on the Pingora engine so does TLS to upstreams |
 | `[admin]` | `listen`, `token_sha256` | admin API and dashboard (optional); `listen` must be loopback unless `[admin.tls]` is set |
 | | `allow_remote` | allow a non-loopback admin address over plain HTTP (default `false`) |
 | | `audit_file` | append the change history to this file (owner-only), read back at start |
@@ -1463,7 +1466,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[[llm.price]]` | `model`, `input`, `output`, `cached_input` | what a model costs, in US dollars per million tokens |
 | `[[mcp.route]]` | `route`, `allow_tools`, `deny_tools`, `keys`, `calls_per_minute` | tool rules and call limits for a route in front of an MCP server |
 | `[[plugin]]` | `name`, `file`, `routes` | a WebAssembly plugin, run on these routes (default: all) |
-| | `fail_open`, `fuel`, `max_memory_mb`, `timeout_ms` | what to do when it fails (default: answer 500), and its work, memory and time limits per call (default 10,000,000, 16 MiB and 1000 ms). Calls run on a thread pool of their own, so a slow plugin holds only its own request |
+| | `fail_open`, `fuel`, `max_memory_mb`, `timeout_ms` | what to do when it fails (default: answer 500), and its work, memory and time limits per call (default 10,000,000, 16 MiB and 1000 ms). A call starts on the serving thread with a small slice of fuel; one that needs more runs again on a thread pool of its own, so a slow plugin holds only its own request (see [WebAssembly plugins](#webassembly-plugins)) |
 | `[portal]` | `listen` | developer portal (optional); `listen` must be loopback unless `[portal.tls]` is set |
 | | `public_url`, `gateway_url`, `title` | the portal's own address (for invite links), the gateway's address (for examples), the page title |
 | | `allow_remote` | allow a non-loopback portal address over plain HTTP (default `false`) |
@@ -2148,11 +2151,14 @@ a `message` and the `request_id`:
 | 400 | `bad_request` | path not in plain form (`..`, `//`, `;`, `%2F`, …) |
 | 404 | `no_route` | no route matches |
 | 405 | `method_not_allowed` | path matches, method doesn't |
-| 401 | `unauthorized` | key, token, client certificate or password missing or wrong (for tokens, with `WWW-Authenticate: Bearer error="invalid_token"`; for Basic, with `WWW-Authenticate: Basic realm="<realm>", charset="UTF-8"`) |
+| 401 | `unauthorized` | key, token, client certificate, password or signature missing or wrong (for tokens, with `WWW-Authenticate: Bearer error="invalid_token"`; for Basic, with `WWW-Authenticate: Basic realm="<realm>", charset="UTF-8"`; for HMAC, with a `Signature` challenge) |
 | 403 | `forbidden` | key, token, certificate or user valid but not allowed on this route, or in no group the route allows (or in one it denies) |
 | 503 | `busy` | with `auth = "basic"`: too many passwords being checked at once; see `Retry-After` |
 | 429 | `rate_limited` | over the limit; see `Retry-After` and `RateLimit-Reset` (seconds until the bucket is full) |
-| 502/503 | | upstream unreachable or no healthy target |
+| 413 | `body_too_large` | request body past the route's limit |
+| 502 | `upstream_error` | the upstream failed or could not be reached |
+| 503 | `no_healthy_upstream` | no healthy target |
+| 504 | `upstream_error` | the upstream did not answer in time |
 
 A gRPC request (`content-type: application/grpc`) gets the same refusals as
 gRPC status codes instead; see [gRPC](#grpc).

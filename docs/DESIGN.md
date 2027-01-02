@@ -185,8 +185,8 @@ connection on. The proxy's certificate is loaded once, and
     then closed. Pingora's listener cannot offer that ALPN, so the config
     refuses it there.
   - **DNS-01**, the only one that can get wildcards: `src/dns.rs` adds
-    `_acme-challenge` TXT records through Cloudflare's API or the
-    operator's own program, waits `propagation_secs`, and removes them
+    `_acme-challenge` TXT records through Cloudflare's, Route 53's or
+    DigitalOcean's API or the operator's own program, waits `propagation_secs`, and removes them
     when the order ends, however it ends. `tests/acme/pebble.sh` checks
   the whole flow against Pebble, Let's Encrypt's test server, in CI, for
   each challenge (DNS-01 with a wildcard, through Pebble's test DNS
@@ -545,7 +545,9 @@ HTTP/1.1). The rest of the core keeps writing and reading HTTP/1.1, and
 added), the body, as HTTP/1.1 framed it, goes out as DATA frames as fast as
 the upstream's flow control allows, and the answer reads back as an
 HTTP/1.1 response: as is when it has a length, otherwise chunked with the
-HTTP/2 trailers as the chunked trailer section. An HTTP/1.1 client gets
+HTTP/2 trailers as the chunked trailer section. A gRPC answer is always
+chunked, its length dropped, since only a chunked body carries the
+trailers that hold `grpc-status`. An HTTP/1.1 client gets
 that response as it is; for HTTP/2 and HTTP/3 clients the chunked trailers
 become trailers again. So all the response handling (plugins, shaping,
 idempotency, LLM accounting) is the same code for both kinds of upstream.
@@ -1048,8 +1050,14 @@ filtered and server-sent events pass untouched.
 instance per call, fuel and memory limits). Both engines call
 `Plugins::on_request_away` after auth and rate limits and
 `Plugins::on_response_away` on the upstream's head. These copy what the
-plugins see and run them with `spawn_blocking`, so the thread serving
-connections waits on a future and goes on serving others. A call that runs
+plugins see and run them on the serving thread first, with at most
+`INLINE_FUEL` (100,000) for the route's plugins together, which most header
+plugins finish within. A call that needs more runs again, from the start
+and with its full fuel, with `spawn_blocking`, so the thread serving
+connections waits on a future and goes on serving others; plugins import
+nothing and get a fresh instance, so the second run gives the same answer.
+At most four pool calls per CPU (16 or more) run at once; a call past that
+waits for a slot until its time is up. A call that runs
 past the timeouts of the route's plugins added together counts as failed:
 500, unless every plugin on the route fails open. A plugin past its time
 keeps its pool thread until its fuel runs out, which the fuel cap
@@ -1067,14 +1075,8 @@ keeps its pool thread until its fuel runs out, which the fuel cap
 
 ## Roadmap
 
-| Round | Scope |
-|---|---|
-| 1 | routing, load balancing, TCP health checks, API keys, rate limits, JSON logs, CI |
-| 2 (this) | admin dashboard and API, hot reload, live stats, audit log |
-| next | developer portal; Prometheus metrics, timeouts and retries, HTTP health checks |
-| 3 | AI-aware: token-based limits from LLM responses, provider routing and fallback, spend budgets, prompt cache, prompt checks, PII redaction, MCP tool rules |
-| 4 | Security: mTLS, HMAC request signing, JWT, IP allow lists, audit log |
-| 5 | WebAssembly plugins, shared rate-limit store |
+See [ROADMAP.md](../ROADMAP.md) for what each release added and what comes
+next.
 
 ## Licensing and naming rules
 
