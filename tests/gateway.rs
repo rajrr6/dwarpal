@@ -7361,6 +7361,9 @@ fn terminated_routes_and_maintenance(engine: &str) {
     let bypass = dir.join("bypass");
     let tester = "a-tester-bypass-value-of-32-bytes-at-least";
     std::fs::write(&bypass, tester).unwrap();
+    let ops_bypass = dir.join("ops-bypass");
+    let ops = "the-ops-maintenance-bypass-value-32-bytes";
+    std::fs::write(&ops_bypass, ops).unwrap();
     let (collector, log_got) = start_log_collector(false);
     let viewer = "viewer-token-123";
     let extra = format!(
@@ -7403,9 +7406,11 @@ content_type = "text/plain"
 
 [maintenance]
 enabled = false
+allow_header = {{ name = "x-maintenance-bypass", value_file = "{ops_bypass}" }}
 "#,
         viewer_hash = dwarpal::auth::hash_key_hex(viewer),
-        bypass = bypass.display()
+        bypass = bypass.display(),
+        ops_bypass = ops_bypass.display()
     );
     let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
     let get = |path: &str, h: &[(&str, &str)]| request(gw.port, "GET", path, h).unwrap();
@@ -7432,6 +7437,33 @@ enabled = false
     assert_eq!(r.status, 410, "{}", r.body);
     assert_eq!(r.body, "moved to /v2");
     assert_eq!(r.header("content-type"), Some("text/plain"));
+    // HEAD gets the head but no body, so the next request on the
+    // connection is answered on its own.
+    let mut s = TcpStream::connect(("127.0.0.1", gw.port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    s.write_all(b"HEAD /gone HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .unwrap();
+    let mut first = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // Read until the reader times out: anything past the head is a body.
+    while let Ok(n) = s.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        first.extend_from_slice(&chunk[..n]);
+    }
+    let first = String::from_utf8_lossy(&first).to_string();
+    assert!(first.starts_with("HTTP/1.1 410"), "{engine}: {first}");
+    assert!(first.ends_with("\r\n\r\n"), "{engine}: {first}");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"GET /gone HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+        .unwrap();
+    let mut second = Vec::new();
+    let _ = s.read_to_end(&mut second);
+    let second = String::from_utf8_lossy(&second).to_string();
+    assert!(second.starts_with("HTTP/1.1 410"), "{engine}: {second}");
+    assert!(second.ends_with("moved to /v2"), "{engine}: {second}");
 
     // Maintenance for the whole gateway, through the admin API: a Viewer
     // may not, the Owner may; the history says who.
@@ -7446,7 +7478,17 @@ enabled = false
         )
         .unwrap()
     };
-    assert_eq!(get("/public/x", &[]).status, 200);
+    // With maintenance off, the bypass header (under either spelling)
+    // still never reaches an upstream, so its value can't be logged there.
+    let leak_check = |when: &str| {
+        let r = get(
+            "/public/x",
+            &[("x-maintenance-bypass", ops), ("x_maintenance_bypass", ops)],
+        );
+        assert_eq!(r.status, 200, "{engine} {when}: {}", r.body);
+        assert!(!r.body.contains(ops), "{engine} {when}: {}", r.body);
+    };
+    leak_check("maintenance off");
     let r = admin(viewer, r#"{"enabled":true}"#);
     assert_eq!(r.status, 403, "{}", r.body);
     assert_eq!(get("/public/x", &[]).status, 200);
@@ -7456,6 +7498,10 @@ enabled = false
     assert_eq!(r.status, 503, "{engine}: {}", r.body);
     assert_eq!(r.header("retry-after"), Some("60"));
     assert!(r.body.contains("terminated"), "{}", r.body);
+    // The maintenance header lets a tester through, and stays here.
+    let r = get("/public/x", &[("x-maintenance-bypass", ops)]);
+    assert_eq!(r.status, 200, "{engine}: {}", r.body);
+    assert!(!r.body.contains(ops), "{engine}: {}", r.body);
     // Also over HTTP/2.
     let (_, h2) = h2_requests(
         gw.tls_port,
@@ -7496,6 +7542,7 @@ enabled = false
     let r = admin(ADMIN_TOKEN, r#"{"enabled":false}"#);
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(get("/public/x", &[]).status, 200);
+    leak_check("maintenance switched off");
 
     // Logged as terminated.
     let wait = Instant::now() + Duration::from_secs(10);

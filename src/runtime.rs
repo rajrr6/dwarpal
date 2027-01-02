@@ -51,6 +51,10 @@ pub struct Runtime {
     /// What terminates each route (its `[route.terminate]` or
     /// `[maintenance]`), by route index; `None` for a route that passes.
     pub terminate: Vec<Option<Arc<crate::terminate::Terminator>>>,
+    /// The bypass header names kept from each route's upstream, by route
+    /// index, whether or not the route is terminated now; `None` for a
+    /// route without any.
+    pub bypass_headers: Vec<Option<Box<[String]>>>,
     /// Each route's bot rules, by route index; `None` for a route without
     /// any.
     pub bots: Vec<Option<crate::bots::Bots>>,
@@ -252,6 +256,8 @@ impl Runtime {
             .map_err(std::io::Error::other)?;
         let hmac = crate::hmacauth::Store::new(&cfg.hmac_credentials, cfg.hmac_auth.as_ref())?;
         let terminate = crate::terminate::build_all(&cfg.routes, cfg.maintenance.as_ref())?;
+        let bypass_headers =
+            crate::terminate::bypass_headers(&cfg.routes, cfg.maintenance.as_ref());
         let bots = cfg
             .routes
             .iter()
@@ -269,6 +275,7 @@ impl Runtime {
         let rt = Runtime {
             hmac,
             terminate,
+            bypass_headers,
             bots,
             ext_auth,
             route_ext_auth,

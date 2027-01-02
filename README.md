@@ -1956,7 +1956,8 @@ What is checked, in order:
   each other gateway within the window.
 - With `hmac_validate_body`, the body is read whole (up to the route's
   `max_body_bytes`, 1 MiB without one; 64 KiB on the Pingora engine,
-  which must be able to replay it) and its SHA-256 must be the signed
+  which must be able to replay it, and `dwarpal validate` warns when a
+  Pingora route's `max_body_bytes` is larger) and its SHA-256 must be the signed
   `digest`. An upgrade (WebSocket) with a body is refused, since its body
   is the tunnel. The signature and digest are checked on what the client
   sent: a route's `request_transform` rewrites the target and body only
@@ -2011,7 +2012,12 @@ allow_header = { name = "x-maintenance-bypass", value_file = "secret:BYPASS" }
 - Clients in `allow_ips` (read past `server.trusted_proxies`) and requests
   whose `allow_header` holds the secret from `value_file` (a file or
   `secret:NAME`, 32 bytes or more, compared in constant time) pass as
-  usual. The bypass header never reaches the upstream.
+  usual. The bypass header never reaches the upstream, whether or not the
+  route is terminated at the time (so a tester who keeps sending it after
+  maintenance ends doesn't hand its value to an upstream's logs). It may
+  not be a header the gateway or the upstream relies on, such as
+  `authorization`, `cookie`, `user-agent`, `connection`,
+  `x-forwarded-for` or the API key header.
 - It runs after the route's `deny_ips`, `ip_rate_limit`, CORS preflights,
   redirects and body limit, and before bot rules and sign-in.
 - Terminated requests are logged with outcome `terminated` and counted in

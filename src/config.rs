@@ -4444,8 +4444,33 @@ impl Config {
             }
             check_groups(&c.groups, &format!("hmac_credential '{}'", c.name))?;
         }
+        // A bypass header may not be the server's API key or consumer
+        // header: it is kept from the upstream.
+        let gateway_header = |h: Option<&crate::terminate::AllowHeader>, what: &str| {
+            let server = &self.server;
+            match h {
+                Some(h)
+                    if [&server.api_key_header, &server.consumer_header]
+                        .iter()
+                        .any(|n| crate::fastcore::eq_hdr(h.name.as_bytes(), n)) =>
+                {
+                    err(format!(
+                        "{what} allow_header may not be {}: the gateway relies on it",
+                        h.name.to_ascii_lowercase()
+                    ))
+                }
+                _ => Ok(()),
+            }
+        };
+        for r in &self.routes {
+            gateway_header(
+                r.terminate.as_ref().and_then(|t| t.allow_header.as_ref()),
+                &format!("route '{}' terminate", r.name),
+            )?;
+        }
         if let Some(m) = &self.maintenance {
             crate::terminate::check_config(&m.rules(), "maintenance").map_err(ConfigError)?;
+            gateway_header(m.allow_header.as_ref(), "maintenance")?;
             for r in &m.routes {
                 if !route_names.contains(r.as_str()) {
                     return err(format!("maintenance names unknown route '{r}'"));
@@ -4920,6 +4945,26 @@ fn validate_route_basic_and_groups(r: &RouteConfig, no_users: bool) -> Result<()
 }
 
 impl Config {
+    /// Settings that load but may not do what they say, for
+    /// `dwarpal validate` and startup to print.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.server.engine == Engine::Pingora {
+            let max = crate::hmacauth::PINGORA_MAX_BODY;
+            for r in &self.routes {
+                if r.hmac_validate_body && r.max_body_bytes.is_some_and(|m| m > max as u64) {
+                    out.push(format!(
+                        "route '{}' has hmac_validate_body with max_body_bytes {}, but the Pingora \
+                         engine checks bodies of at most {max} bytes: larger ones get 413",
+                        r.name,
+                        r.max_body_bytes.unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     /// A route's HMAC settings, `[route.terminate]` and `[route.bots]`.
     fn validate_route_hmac_terminate_bots(
         &self,
@@ -5577,6 +5622,25 @@ upstream = "u"
         );
         assert!(!c.routes[0].strips_authorization());
         assert_eq!(c.routes[0].hmac_skew(None), 60);
+        assert!(c.warnings().is_empty());
+        // A larger body limit than the Pingora engine can check: a warning
+        // there, nothing on core.
+        let big = |engine: &str| {
+            ok(format!(
+                "{}engine = \"{engine}\"\n{}{}{}{secrets}",
+                &base[..base.find("[[upstream]]").unwrap()],
+                &base[base.find("[[upstream]]").unwrap()..],
+                route(
+                    "hmac",
+                    "hmac_validate_body = true\nmax_body_bytes = 1000000"
+                ),
+                cred("k", "")
+            ))
+        };
+        let w = big("pingora").warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("65536"), "{w:?}");
+        assert!(big("core").warnings().is_empty());
         let c = ok(format!(
             "{base}{}{}{secrets}[hmac_auth]\nclock_skew_secs = 30\n",
             route("hmac", ""),
@@ -5669,6 +5733,21 @@ upstream = "u"
                 term("allow_header = { name = \"x-bypass\", value = \"v\" }")
             ),
             "unknown field",
+        );
+        // Not the server's API key header, which the gateway reads.
+        bad(
+            format!(
+                "{base}{}[secrets.env]\nBYPASS = \"env:X\"\n",
+                term("allow_header = { name = \"X-Api-Key\", value_file = \"secret:BYPASS\" }")
+            ),
+            "the gateway relies on it",
+        );
+        bad(
+            format!(
+                "{base}{}[maintenance]\nallow_header = {{ name = \"x_api_key\", value_file = \"secret:BYPASS\" }}\n[secrets.env]\nBYPASS = \"env:X\"\n",
+                route("none", "")
+            ),
+            "maintenance allow_header may not be x_api_key",
         );
         bad(format!("{base}{}", term("status = 42")), "status must be");
         bad(

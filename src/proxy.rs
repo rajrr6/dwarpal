@@ -206,6 +206,7 @@ fn safe_to_resend(req: &RequestHeader) -> bool {
 /// Largest request body an LLM route takes on this engine: Pingora replays
 /// a body it has read only from a buffer of this size.
 const PINGORA_LLM_BODY: usize = 64 * 1024;
+const _: () = assert!(crate::hmacauth::PINGORA_MAX_BODY == PINGORA_LLM_BODY);
 
 /// Accepts a client's request id only if it is short and plain, so it is
 /// safe to echo in headers and logs.
@@ -562,7 +563,8 @@ impl Gateway {
         }
         h.insert_header("content-length", body.len().to_string())?;
         h.insert_header("x-request-id", ctx.request_id.as_str())?;
-        let end = body.is_empty();
+        // A HEAD answer has no body.
+        let end = body.is_empty() || session.req_header().method == http::Method::HEAD;
         session.write_response_header(Box::new(h), end).await?;
         if !end {
             session
@@ -2356,13 +2358,14 @@ impl ProxyHttp for Gateway {
         if ctx.route().is_some_and(RouteConfig::strips_authorization) {
             upstream_request.remove_header("authorization");
         }
-        // So does a terminated route's bypass header.
-        if let Some(n) = ctx
+        // So do the maintenance bypass headers, whether or not the route is
+        // terminated now (their `_` spellings go with the spoofs below).
+        let bypass = ctx
             .route
-            .and_then(|i| ctx.rt.terminate[i].as_deref())
-            .and_then(|t| t.header_name())
-        {
-            upstream_request.remove_header(n);
+            .and_then(|i| ctx.rt.bypass_headers[i].as_deref())
+            .unwrap_or(&[]);
+        for n in bypass {
+            upstream_request.remove_header(n.as_str());
         }
         // Many upstreams read `x_consumer_name` as `x-consumer-name`, so the
         // underscore spellings of the headers the gateway sets go too.
@@ -2372,7 +2375,7 @@ impl ProxyHttp for Gateway {
             .filter(|n| {
                 let n = n.as_str().as_bytes();
                 n.contains(&b'_')
-                    && [
+                    && ([
                         server.api_key_header.as_str(),
                         server.consumer_header.as_str(),
                         "x-request-id",
@@ -2385,6 +2388,7 @@ impl ProxyHttp for Gateway {
                     ]
                     .iter()
                     .any(|h| crate::fastcore::eq_hdr(n, h))
+                        || bypass.iter().any(|h| crate::fastcore::eq_hdr(n, h)))
             })
             .cloned()
             .collect();

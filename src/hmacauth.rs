@@ -48,6 +48,9 @@ pub const DEFAULT_REPLAY_CACHE_ENTRIES: usize = 1_000_000;
 /// Largest body an `hmac_validate_body` route reads whole when it has no
 /// `max_body_bytes` of its own. The Pingora engine reads at most 64 KiB.
 pub const DEFAULT_MAX_BODY: usize = 1024 * 1024;
+/// Largest body the Pingora engine reads whole to check a digest (what its
+/// replay buffer holds).
+pub const PINGORA_MAX_BODY: usize = 64 * 1024;
 /// Most headers one signature may list.
 const MAX_SIGNED_HEADERS: usize = 32;
 /// Longest `Authorization: Signature` header read, in bytes.
@@ -557,12 +560,32 @@ pub fn counts() -> Vec<(&'static str, u64)> {
 /// Signatures that checked out, until their date leaves the skew window.
 /// Entries are a keyed hash of the key id and signature under a key made
 /// for this process, so memory holds nothing a client could reuse.
+///
+/// The entries are split over [`REPLAY_SHARDS`] shards, each behind its
+/// own lock (one lock per check, as a `DashMap` shard's). Expired entries
+/// go one shard at a time, so a request does a bounded amount of that
+/// work and holds one shard while it does: each second one shard is swept
+/// in turn, and while the cache is full a check also sweeps its own shard
+/// and the next one, each at most once a second. A full cache therefore
+/// makes room within [`REPLAY_SHARDS`] checks of its entries expiring;
+/// until then it fails closed (`Busy`).
 pub struct ReplayCache {
-    seen: dashmap::DashMap<[u8; 16], u64>,
+    shards: Box<[ReplayShard]>,
     key: ring::hmac::Key,
     len: AtomicUsize,
-    /// When expired entries were last dropped, in seconds since the epoch.
-    pruned: AtomicU64,
+    /// The second the last timed sweep ran, since the epoch.
+    swept: AtomicU64,
+    /// The next shard the timed sweep takes.
+    cursor: AtomicUsize,
+}
+
+/// How many shards the replay cache has.
+pub const REPLAY_SHARDS: usize = 64;
+
+struct ReplayShard {
+    seen: std::sync::Mutex<HashMap<[u8; 16], u64>>,
+    /// The second this shard was last swept, since the epoch.
+    swept: AtomicU64,
 }
 
 impl Default for ReplayCache {
@@ -578,10 +601,16 @@ impl ReplayCache {
         // less secret.
         let _ = getrandom::fill(&mut secret);
         ReplayCache {
-            seen: dashmap::DashMap::new(),
+            shards: (0..REPLAY_SHARDS)
+                .map(|_| ReplayShard {
+                    seen: std::sync::Mutex::new(HashMap::new()),
+                    swept: AtomicU64::new(0),
+                })
+                .collect(),
             key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret),
             len: AtomicUsize::new(0),
-            pruned: AtomicU64::new(0),
+            swept: AtomicU64::new(0),
+            cursor: AtomicUsize::new(0),
         }
     }
 
@@ -594,9 +623,35 @@ impl ReplayCache {
         self.len() == 0
     }
 
-    fn prune(&self, now: u64) {
-        self.seen.retain(|_, until| *until > now);
-        self.len.store(self.seen.len(), Ordering::Relaxed);
+    fn lock(shard: &ReplayShard) -> std::sync::MutexGuard<'_, HashMap<[u8; 16], u64>> {
+        // A panic while holding it leaves a map that is still whole.
+        shard.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Claims `shard`'s sweep for second `now`: false when it already ran.
+    fn claim(shard: &ReplayShard, now: u64) -> bool {
+        let last = shard.swept.load(Ordering::Relaxed);
+        last < now
+            && shard
+                .swept
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// Drops a locked shard's expired entries.
+    fn sweep(&self, seen: &mut HashMap<[u8; 16], u64>, now: u64) {
+        let before = seen.len();
+        seen.retain(|_, until| *until > now);
+        self.len.fetch_sub(before - seen.len(), Ordering::Relaxed);
+    }
+
+    /// Sweeps the next shard in turn, if it was not swept this second.
+    fn sweep_next(&self, now: u64) {
+        let i = self.cursor.fetch_add(1, Ordering::Relaxed) % REPLAY_SHARDS;
+        let shard = &self.shards[i];
+        if Self::claim(shard, now) {
+            self.sweep(&mut Self::lock(shard), now);
+        }
     }
 
     /// Records a signature as used until `until` (seconds since the
@@ -617,34 +672,36 @@ impl ReplayCache {
         let tag = ctx.sign();
         let mut k = [0u8; 16];
         k.copy_from_slice(&tag.as_ref()[..16]);
-        // Expired entries go every 30 s, and at once when the cache is
-        // full, at most once a second.
-        let last = self.pruned.load(Ordering::Relaxed);
+        // One shard a second, in turn; one more per check while full.
+        let last = self.swept.load(Ordering::Relaxed);
         let full = self.len() >= max;
-        let due = now >= last + if full { 1 } else { 30 };
-        if due
-            && self
-                .pruned
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
+        if full
+            || (now > last
+                && self
+                    .swept
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok())
         {
-            self.prune(now);
+            self.sweep_next(now);
         }
-        match self.seen.entry(k) {
-            dashmap::mapref::entry::Entry::Occupied(mut e) => {
-                if *e.get() > now {
-                    return Err(Refusal::Replayed);
-                }
-                e.insert(until);
+        let shard = &self.shards[usize::from(k[0]) % REPLAY_SHARDS];
+        let mut seen = Self::lock(shard);
+        match seen.get_mut(&k) {
+            Some(held) if *held > now => return Err(Refusal::Replayed),
+            Some(held) => {
+                *held = until;
+                return Ok(());
             }
-            dashmap::mapref::entry::Entry::Vacant(v) => {
-                if self.len() >= max {
-                    return Err(Refusal::Busy);
-                }
-                v.insert(until);
-                self.len.fetch_add(1, Ordering::Relaxed);
-            }
+            None => {}
         }
+        if self.len() >= max && Self::claim(shard, now) {
+            self.sweep(&mut seen, now);
+        }
+        if self.len() >= max {
+            return Err(Refusal::Busy);
+        }
+        seen.insert(k, until);
+        self.len.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -1175,9 +1232,28 @@ mod tests {
             c.first_use("k", &[0], 1000, 1100, 3),
             Err(Refusal::Replayed)
         );
-        // Once they expire, a full cache makes room.
-        assert_eq!(c.first_use("k", &[9], 1100, 1200, 3), Ok(()));
-        assert_eq!(c.len(), 1);
+        // Once they expire, a full cache makes room within one check per
+        // shard (each check sweeps its own shard and the next), failing
+        // closed until then.
+        let tries = (1..=REPLAY_SHARDS)
+            .find(|_| c.first_use("k", &[9], 1100, 1200, 3).is_ok())
+            .expect("room within one check per shard");
+        assert!(tries <= REPLAY_SHARDS);
+        assert!(c.len() <= 3, "{}", c.len());
+        assert_eq!(
+            c.first_use("k", &[9], 1100, 1200, 3),
+            Err(Refusal::Replayed)
+        );
+        // In a cache that is not full, one shard a second: all of them
+        // within a shard count of seconds.
+        let c = ReplayCache::new();
+        for i in 0..200u8 {
+            assert_eq!(c.first_use("k", &[i], 1000, 1100, 1000), Ok(()));
+        }
+        for t in 0..REPLAY_SHARDS as u64 {
+            assert_eq!(c.first_use("k", &[255], 1100 + t, 1100 + t, 1000), Ok(()));
+        }
+        assert!(c.len() <= 1, "{}", c.len());
     }
 
     #[test]

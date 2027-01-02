@@ -834,10 +834,15 @@ outlives reloads) maps the first 16 bytes of HMAC-SHA256(key id, 0,
 signature) under a random per-process key to the second the entry may go:
 the oldest signed date plus the skew. Only signatures that checked out are
 recorded, so a client without a secret can't fill it. A live entry means
-replay (401); an expired one is reused. Its size is an `AtomicUsize`, so
-checking it costs no shard locks; expired entries are dropped every 30 s,
-or at most once a second while it is full, and a cache still full of live
-entries answers 503 rather than forget one (fail closed). The bound is
+replay (401); an expired one is reused. The entries are split over 64
+shards of its own, each a `Mutex<HashMap>` (one lock per check, as a
+`DashMap` shard's), and its size is an `AtomicUsize`, so checking it takes
+one shard lock. Expired entries go one shard at a time, so a request's share
+of that work is bounded and holds one shard: one shard a second in turn,
+and while the cache is full a check also sweeps its own shard and the next
+one, each at most once a second. A full cache so makes room within 64
+checks of its entries expiring, and a cache still full of live entries
+answers 503 rather than forget one (fail closed). The bound is
 `[hmac_auth] replay_cache_entries` (1,000,000 by default, about 30 MB).
 
 The body digest is the one check that needs the body. With
@@ -867,8 +872,15 @@ CORS preflight still works and errors keep their CORS headers) and before
 bots and sign-in. `allow_ips` are parsed blocks matched against the
 address past `trusted_proxies`, worked out only when the list is not empty;
 `allow_header`'s value is read from its file at build time and compared in
-constant time (`subtle`). The bypass header is dropped from the upstream
-request in both engines. Without a `body` the answer is the gateway's JSON
+constant time (`subtle`). The bypass headers are dropped from the upstream
+request in both engines, under either spelling, whether or not the route
+is terminated now: `Runtime::bypass_headers` lists, per route, its own
+`allow_header` and `[maintenance]`'s (enabled or not, listing the route or
+not), so a tester who keeps sending one never hands its value to an
+upstream. `allow_header` may not name a header the gateway or an upstream
+relies on (framing and hop-by-hop headers, `authorization`, `cookie`,
+`user-agent`, the forwarding and tracing headers, the API key and consumer
+headers). A HEAD answer has no body on either engine. Without a `body` the answer is the gateway's JSON
 error with code and outcome `terminated`; with one, the body and its
 content type as given. The health path and ACME challenges are answered
 before a route is found, and the admin, portal and metrics listeners

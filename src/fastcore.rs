@@ -1684,7 +1684,7 @@ async fn prepare<'r>(
     if let Some(t) = terminate {
         let client = if t.checks_ip() { client_addr() } else { None };
         if t.stops(client, t.header_name().and_then(header_bytes)) {
-            return Plan::Answer(terminated(t, can_reuse));
+            return Plan::Answer(terminated(t, can_reuse, method == b"HEAD"));
         }
     }
     // Bot rules, before any sign-in.
@@ -2513,8 +2513,9 @@ async fn prepare<'r>(
     let consumer_header = rt.cfg.server.consumer_header.as_str();
     // A Basic route's password stays here unless the route passes it on.
     let strip_auth = route.strips_authorization();
-    // So does a terminated route's bypass header.
-    let bypass_header = terminate.and_then(|t| t.header_name());
+    // So do the maintenance bypass headers, under any spelling, whether or
+    // not the route is terminated now.
+    let bypass_headers = rt.bypass_headers[route_idx].as_deref();
     let out = &mut c.out;
     out.clear();
     out.extend_from_slice(method);
@@ -2539,7 +2540,7 @@ async fn prepare<'r>(
             || eq_hdr(name, crate::signing::HEADER)
             || eq_hdr(name, CONSUMER_AUTH_HEADER)
             || (strip_auth && eq_ic(name, "authorization"))
-            || bypass_header.is_some_and(|n| eq_ic(name, n))
+            || bypass_headers.is_some_and(|ns| ns.iter().any(|n| eq_hdr(name, n)))
             || ((llm || identity) && eq_hdr(name, "accept-encoding"))
             || plugin.as_ref().is_some_and(|a| {
                 a.remove_headers.iter().any(|n| eq_hdr(name, n))
@@ -3273,8 +3274,17 @@ fn cache_max(rt: &Runtime) -> usize {
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
 
 /// A terminated route's answer: its own body, or the gateway's JSON error.
-fn terminated(t: &crate::terminate::Terminator, reuse: bool) -> Answer {
+/// A HEAD answer has the status and headers but no body, so the next
+/// request on the connection is not read as part of it.
+fn terminated(t: &crate::terminate::Terminator, reuse: bool, head: bool) -> Answer {
     match &t.body {
+        _ if head => Answer::Plugin {
+            outcome: crate::terminate::OUTCOME,
+            status: t.status,
+            headers: t.headers(),
+            body: Vec::new(),
+            reuse,
+        },
         Some((body, _)) => Answer::Plugin {
             outcome: crate::terminate::OUTCOME,
             status: t.status,

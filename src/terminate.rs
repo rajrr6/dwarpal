@@ -156,6 +156,42 @@ impl MaintenanceConfig {
     }
 }
 
+/// Header names `allow_header` may not take: framing and hop-by-hop
+/// headers, credentials, and headers the gateway reads or sets. The
+/// server's API key and consumer headers are checked with the rest of the
+/// config.
+const RESERVED: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "content-type",
+    "content-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
+    "expect",
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "user-agent",
+    "origin",
+    "accept-encoding",
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-real-ip",
+    "x-request-id",
+    "traceparent",
+    "tracestate",
+    "idempotency-key",
+    crate::signing::HEADER,
+    crate::fastcore::CONSUMER_AUTH_HEADER,
+];
+
 /// Checks a `[route.terminate]` or `[maintenance]`; `what` names it.
 pub fn check_config(c: &TerminateConfig, what: &str) -> Result<(), String> {
     if !(200..=599).contains(&c.status) {
@@ -188,12 +224,15 @@ pub fn check_config(c: &TerminateConfig, what: &str) -> Result<(), String> {
                 h.name
             ));
         }
-        if matches!(
-            name.as_str(),
-            "host" | "content-length" | "transfer-encoding"
-        ) {
+        // The header is kept from every upstream of the routes it covers,
+        // so it must not be one the gateway or an upstream relies on
+        // (under either spelling, `_` for `-`).
+        if RESERVED
+            .iter()
+            .any(|r| crate::fastcore::eq_hdr(name.as_bytes(), r))
+        {
             return Err(format!(
-                "{what} allow_header may not be {name}, which the gateway reads itself"
+                "{what} allow_header may not be {name}: the gateway or the upstream relies on it"
             ));
         }
         if h.value_file.is_empty() {
@@ -267,8 +306,8 @@ impl Terminator {
         !self.allow_ips.is_empty()
     }
 
-    /// The bypass header's name, lower case: the caller reads it from the
-    /// request, and keeps it from the upstream.
+    /// The bypass header's name, lower case, which the caller reads from
+    /// the request ([`bypass_headers`] keeps it from the upstream).
     pub fn header_name(&self) -> Option<&str> {
         self.header.as_ref().map(|(n, _)| n.as_str())
     }
@@ -339,6 +378,35 @@ pub fn build_all(
                 let m = maintenance.expect("global is only set with maintenance");
                 m.routes.is_empty() || m.routes.contains(&r.name)
             })),
+        })
+        .collect()
+}
+
+/// The bypass header names to keep from each route's upstream, by route
+/// index, lower case: the route's own `allow_header` and `[maintenance]`'s,
+/// whether or not the route is terminated right now. A tester who keeps
+/// sending the header once maintenance is over, or to a route outside
+/// `maintenance.routes`, must not hand its secret value to an upstream
+/// (which could log it). Turning maintenance on or off rebuilds the
+/// runtime, so this follows the config. `None` for a route with neither.
+pub fn bypass_headers(
+    routes: &[crate::config::RouteConfig],
+    maintenance: Option<&MaintenanceConfig>,
+) -> Vec<Option<Box<[String]>>> {
+    let global = maintenance
+        .and_then(|m| m.allow_header.as_ref())
+        .map(|h| h.name.to_ascii_lowercase());
+    routes
+        .iter()
+        .map(|r| {
+            let own = r
+                .terminate
+                .as_ref()
+                .and_then(|t| t.allow_header.as_ref())
+                .map(|h| h.name.to_ascii_lowercase());
+            let mut names: Vec<String> = own.into_iter().chain(global.clone()).collect();
+            names.dedup();
+            (!names.is_empty()).then(|| names.into_boxed_slice())
         })
         .collect()
 }
@@ -449,6 +517,24 @@ mod tests {
             },
             "not a header name",
         );
+        for name in [
+            "Authorization",
+            "connection",
+            "x_forwarded_for",
+            "user-agent",
+            "host",
+        ] {
+            bad(
+                TerminateConfig {
+                    allow_header: Some(AllowHeader {
+                        name: name.into(),
+                        value_file: "/s".into(),
+                    }),
+                    ..d()
+                },
+                "relies on it",
+            );
+        }
         bad(
             TerminateConfig {
                 retry_after_secs: Some(604_801),
@@ -503,5 +589,47 @@ mod tests {
         let built = build_all(&routes, Some(&m)).unwrap();
         assert!(built.iter().all(Option::is_some));
         assert!(build_all(&routes, None).unwrap()[0].is_none());
+    }
+
+    #[test]
+    fn bypass_headers_are_kept_from_upstreams_whether_or_not_terminated() {
+        let header = |name: &str| {
+            Some(AllowHeader {
+                name: name.into(),
+                value_file: "secret:X".into(),
+            })
+        };
+        let mut routes: Vec<crate::config::RouteConfig> = ["a", "b", "c"]
+            .iter()
+            .map(|n| {
+                toml::from_str(&format!(
+                    "name = \"{n}\"\npath_prefix = \"/{n}\"\nupstream = \"u\""
+                ))
+                .unwrap()
+            })
+            .collect();
+        routes[1].terminate = Some(TerminateConfig {
+            allow_header: header("X-Tester"),
+            ..TerminateConfig::default()
+        });
+        routes[2].terminate = Some(TerminateConfig {
+            allow_header: header("x-ops"),
+            ..TerminateConfig::default()
+        });
+        // Maintenance off and listing only `c`: its header is still kept
+        // from every route.
+        let m = MaintenanceConfig {
+            routes: vec!["c".into()],
+            allow_header: header("X-Ops"),
+            ..MaintenanceConfig::default()
+        };
+        let names = bypass_headers(&routes, Some(&m));
+        let got = |i: usize| names[i].as_deref().map(<[String]>::to_vec);
+        assert_eq!(got(0), Some(vec!["x-ops".to_string()]));
+        assert_eq!(got(1), Some(vec!["x-tester".into(), "x-ops".into()]));
+        assert_eq!(got(2), Some(vec!["x-ops".to_string()]));
+        let names = bypass_headers(&routes, None);
+        assert!(names[0].is_none());
+        assert_eq!(names[1].as_deref().unwrap(), ["x-tester".to_string()]);
     }
 }
