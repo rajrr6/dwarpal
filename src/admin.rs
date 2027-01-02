@@ -170,6 +170,9 @@ struct NewKey {
     routes: Vec<String>,
     #[serde(default)]
     rate_limit: Option<RateLimitConfig>,
+    /// Consumer groups, for routes' `allow_groups` and `deny_groups`.
+    #[serde(default)]
+    groups: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -180,6 +183,10 @@ struct KeyUpdate {
     routes: Vec<String>,
     #[serde(default)]
     rate_limit: Option<RateLimitConfig>,
+    /// Left out: the key keeps its groups. Dropping them silently could
+    /// let it past a route's `deny_groups`.
+    #[serde(default)]
+    groups: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +240,7 @@ fn public_config(cfg: &Config) -> Value {
             "name": k.name,
             "routes": k.routes,
             "rate_limit": k.rate_limit,
+            "groups": k.groups,
         })).collect::<Vec<_>>(),
         "jwt_issuers": cfg.jwt_issuers.iter().map(|j| json!({
             "name": j.name,
@@ -240,6 +248,8 @@ fn public_config(cfg: &Config) -> Value {
             "audience": j.audience,
             "keys_from": if j.jwks_url.is_some() { "jwks_url" }
                 else if j.jwks_file.is_some() { "jwks_file" } else { "hmac_secret_file" },
+            "groups": j.groups,
+            "groups_claim": j.groups_claim,
         })).collect::<Vec<_>>(),
         // Header files are named, not shown: they point at secrets.
         "ext_auth": cfg.ext_auth.iter().map(|e| json!({
@@ -264,12 +274,21 @@ fn public_config(cfg: &Config) -> Value {
             "required_scopes": o.required_scopes,
             "consumer_claim": o.consumer_claim,
             "forward_claims": o.forward_claims,
+            "groups_claim": o.groups_claim,
             "cache_secs": o.cache_secs,
         })).collect::<Vec<_>>(),
         "client_certs": cfg.client_certs.iter().map(|c| json!({
             "name": c.name,
             "routes": c.routes,
             "rate_limit": c.rate_limit,
+            "groups": c.groups,
+        })).collect::<Vec<_>>(),
+        // Password hashes are left out, as key hashes are.
+        "basic_auth_users": cfg.basic_auth_users.iter().map(|u| json!({
+            "name": u.name,
+            "routes": u.routes,
+            "rate_limit": u.rate_limit,
+            "groups": u.groups,
         })).collect::<Vec<_>>(),
         "plugins": cfg.plugins,
         "projects": cfg.projects,
@@ -1525,6 +1544,7 @@ impl AdminApp {
                     key_sha256: auth::hash_key_hex(&key),
                     rate_limit: new.rate_limit,
                     routes: new.routes,
+                    groups: new.groups,
                 };
                 let name = new.name.clone();
                 let resp = self
@@ -1564,6 +1584,9 @@ impl AdminApp {
                         .ok_or_else(|| ApplyError::Invalid(format!("no key named '{name}'")))?;
                     k.routes = upd.routes;
                     k.rate_limit = upd.rate_limit;
+                    if let Some(g) = upd.groups {
+                        k.groups = g;
+                    }
                     Ok(())
                 })
                 .await
@@ -2394,6 +2417,87 @@ routes = ["docs", "orders"]
         let rt = a.shared.current();
         let k = rt.keys.authenticate("b").unwrap();
         assert!(!k.may_call("payments"));
+    }
+
+    #[tokio::test]
+    async fn basic_routes_groups_and_users_without_their_hashes() {
+        let hash = auth::hash_password_with("pw", b"0123456789abcdef", auth::MIN_ITERATIONS);
+        let cfg = Config::from_toml(&format!(
+            r#"
+[server]
+listen = "127.0.0.1:1"
+[admin]
+listen = "127.0.0.1:2"
+token_sha256 = "{}"
+[[upstream]]
+name = "u"
+targets = ["127.0.0.1:9"]
+health_check_interval_secs = 0
+[[route]]
+name = "r"
+path_prefix = "/r"
+upstream = "u"
+auth = "api_key"
+[[api_key]]
+name = "first"
+key_sha256 = "{}"
+[[basic_auth_user]]
+name = "alice"
+password_hash = "{hash}"
+groups = ["staff"]
+"#,
+            auth::hash_key_hex(TOKEN),
+            auth::hash_key_hex("first")
+        ))
+        .unwrap();
+        let a = AdminApp::new(Arc::new(Shared::new(Runtime::build(cfg).unwrap(), None)));
+        let call = |m: &'static str, p: &'static str, b: &'static str| {
+            a.handle(req(m, p, b, Some(TOKEN), "1.1.1.1"))
+        };
+        // The route editor saves basic auth and group lists...
+        let r = call(
+            "PUT",
+            "/api/routes/staff",
+            r#"{"name":"staff","path_prefix":"/staff","upstream":"u","auth":"basic","realm":"Staff","allow_groups":["staff"],"deny_groups":["gone"]}"#,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        // ...and refuses what the config check refuses.
+        let r = call(
+            "PUT",
+            "/api/routes/open",
+            r#"{"name":"open","path_prefix":"/open","upstream":"u","allow_groups":["staff"]}"#,
+        )
+        .await;
+        assert_eq!(r.status, 400, "{}", String::from_utf8_lossy(&r.body));
+        // A key made with groups keeps them when updated without any.
+        let r = call(
+            "POST",
+            "/api/keys",
+            r#"{"name":"k","routes":["r"],"groups":["ops"]}"#,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let r = call("PUT", "/api/keys/k", r#"{"routes":["r"]}"#).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let r = call("GET", "/api/config", "").await;
+        let text = String::from_utf8_lossy(&r.body).to_string();
+        let c = body(&r);
+        let route = c["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "staff")
+            .unwrap();
+        assert_eq!(route["auth"], "basic");
+        assert_eq!(route["realm"], "Staff");
+        assert_eq!(route["allow_groups"], json!(["staff"]));
+        assert_eq!(route["deny_groups"], json!(["gone"]));
+        assert_eq!(c["api_keys"][1]["groups"], json!(["ops"]));
+        assert_eq!(c["basic_auth_users"][0]["name"], "alice");
+        assert_eq!(c["basic_auth_users"][0]["groups"], json!(["staff"]));
+        assert!(!text.contains("pbkdf2"), "{text}");
+        assert!(c["basic_auth_users"][0].get("password_hash").is_none());
     }
 
     #[tokio::test]

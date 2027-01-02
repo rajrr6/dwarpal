@@ -497,6 +497,32 @@ async fn a_role_on_all_projects_adds_to_project_roles() {
 }
 
 #[tokio::test]
+async fn project_users_see_only_their_projects_basic_users() {
+    let pw = auth::hash_password_with("pw", b"0123456789abcdef", auth::MIN_ITERATIONS);
+    let users = format!(
+        "[[basic_auth_user]]\nname = \"pay-user\"\npassword_hash = \"{pw}\"\nroutes = [\"charge\"]\n\
+         [[basic_auth_user]]\nname = \"web-user\"\npassword_hash = \"{pw}\"\nroutes = [\"home\"]\n\
+         [[basic_auth_user]]\nname = \"any-user\"\npassword_hash = \"{pw}\"\n"
+    );
+    let cfg = Config::from_toml(&(config("") + &users)).unwrap();
+    let a = AdminApp::new(Arc::new(Shared::new(Runtime::build(cfg).unwrap(), None)));
+    let names = |cfg: &Value| -> Vec<String> {
+        cfg["basic_auth_users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // A user scoped to every route belongs to no one project.
+    let ed = json_of(&call(&a, &tok("ed"), "GET", "/api/config", Value::Null).await);
+    assert_eq!(names(&ed), ["pay-user"]);
+    let olga = json_of(&call(&a, &tok("olga"), "GET", "/api/config", Value::Null).await);
+    assert_eq!(names(&olga), ["pay-user", "web-user", "any-user"]);
+    assert!(!olga.to_string().contains("pbkdf2"));
+}
+
+#[tokio::test]
 async fn project_users_see_only_their_projects() {
     let a = app();
     let cfg = json_of(&call(&a, &tok("ed"), "GET", "/api/config", Value::Null).await);

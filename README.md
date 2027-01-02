@@ -101,6 +101,15 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   CA, and each known client is pinned by its certificate's SHA-256, with
   its own routes and limits. Both engines, over HTTP/1.1, HTTP/2 and
   HTTP/3.
+- **HTTP Basic** (`auth = "basic"`): users and salted PBKDF2-SHA256
+  password hashes (never passwords) in `[[basic_auth_user]]`, made with
+  `dwarpal hash-password`. The password is kept from the upstream unless
+  the route says otherwise. See [HTTP Basic](#http-basic-auth).
+- **Consumer groups** (`groups`, and a route's `allow_groups` and
+  `deny_groups`): API keys, Basic users, client certificates and token
+  issuers (or a claim in the token) put consumers in groups, and a route
+  lets in or keeps out whole groups with `403`. See
+  [Consumer groups](#consumer-groups).
 - **External authorization** (`auth = "ext"`): your own auth service, OPA,
   or an LDAP or OAuth bridge decides each request, as with Traefik's
   ForwardAuth or Envoy's `ext_authz`. A 2xx answer lets it through with
@@ -124,7 +133,8 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   `RateLimit-Remaining` and `Retry-After` headers.
 - **Prometheus metrics** on their own listener (`[metrics]`): requests by
   route and status class, a latency histogram per route, rate-limit, auth
-  and upstream failures, requests in flight, and each upstream target's
+  and upstream failures, Basic sign-ins by result and consumer-group
+  refusals, requests in flight, and each upstream target's
   health.
 - **OpenTelemetry tracing** (`[tracing]`): one span per request, sent to
   any OTLP/HTTP collector (OpenTelemetry Collector, Jaeger, Grafana Tempo
@@ -226,7 +236,7 @@ with its `sha256` line (see the commented-out section in the example), and open
 |---|---|
 | Overview | request totals, requests per second, 5xx rate, rate-limit and auth failures, per-route table, upstream health, live list of recent requests |
 | Projects | add, edit and delete projects (modules), choose the routes in each, and see each one's requests per second, error rate and recent failures. The project picker in the header makes every tab show one project or all of them |
-| Routes | list, add, edit and delete routes, with auth (`api_key`, `jwt` and its issuers, `mtls`) and allowed or refused addresses |
+| Routes | list, add, edit and delete routes, with auth (`api_key`, `jwt` and its issuers, `mtls`, `basic` with its realm), allowed or refused addresses and consumer groups |
 | Upstreams | list, add, edit and delete upstreams (in-use upstreams are protected), with timeouts, retries, HTTP health checks and request signing |
 | API keys | create keys (shown once, stored as a hash), scope them to routes, delete them |
 | Portal | invite API users (the link is shown once), list open invites, revoke them |
@@ -404,8 +414,8 @@ so any language can check it.
 | `GET /api/certificates` | every certificate in use: listener, names, `not_before`, `not_after` (Unix seconds) and whether it renews soon |
 | `PUT /api/routes/{name}` / `DELETE` | create or replace / remove a route |
 | `PUT /api/upstreams/{name}` / `DELETE` | create or replace / remove an upstream |
-| `POST /api/keys` | create a key: `{"name", "routes"?, "rate_limit"?}`; returns the key once |
-| `PUT /api/keys/{name}` / `DELETE` | replace a key's routes and limit: `{"routes", "rate_limit"?}`, `routes` required (`[]` means every `api_key` route) / remove it |
+| `POST /api/keys` | create a key: `{"name", "routes"?, "rate_limit"?, "groups"?}`; returns the key once |
+| `PUT /api/keys/{name}` / `DELETE` | replace a key's routes and limit: `{"routes", "rate_limit"?, "groups"?}`, `routes` required (`[]` means every `api_key` route); without `groups` the key keeps its groups / remove it |
 | `POST /api/invites` | invite an API user to the portal: `{"name", "routes"?, "rate_limit"?, "expires_in_hours"?}` (default 72, at most 720); returns the link once |
 | `GET /api/invites` / `DELETE /api/invites/{name}` | list open invites / cancel one |
 | `GET /api/alerts` | alert rules with their state and value, recent alerts, and the email settings (only whether the password is set) |
@@ -1295,7 +1305,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `threads` | proxy worker threads (optional) |
 | | `health_path` | path the gateway answers itself (default `/__dwarpal/health`) |
 | | `api_key_header` | header that carries the key (default `x-api-key`) |
-| | `consumer_header` | header set for the upstream (default `x-consumer-name`). Beside it the gateway sets `x-consumer-auth` to `api_key`, `jwt:<issuer>`, `mtls` or `ext:<service>`, because an API key, a token's subject and a client certificate can share a name: an upstream that authorizes by consumer should check both |
+| | `consumer_header` | header set for the upstream (default `x-consumer-name`). Beside it the gateway sets `x-consumer-auth` to `api_key`, `jwt:<issuer>`, `mtls`, `basic` or `ext:<service>`, because an API key, a token's subject, a client certificate, a Basic user and an ext_auth consumer can share a name: an upstream that authorizes by consumer should check both |
 | | `trusted_proxies` | load balancers or proxies in front of the gateway, as addresses or CIDR blocks. For a connection from one of them, the client's address (for rate limits, `ip_rate_limit` and `allow_ips`/`deny_ips`) is the rightmost `X-Forwarded-For` entry that is not itself listed. Empty (default): the connection's peer |
 | | `grace_period_secs` | after SIGTERM, seconds to keep accepting connections while a load balancer drains (default `0`) |
 | | `shutdown_timeout_secs` | then, seconds in-flight requests get to finish (default `5`) |
@@ -1390,7 +1400,10 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `host`, `methods` | optional extra match rules |
 | | `path_exact` | match the path exactly instead of as a prefix (default `false`) |
 | | `strip_prefix` | remove `path_prefix` before forwarding |
-| | `auth` | `"none"` (default), `"api_key"`, `"jwt"`, `"mtls"`, `"ext"` or `"oauth"` |
+| | `auth` | `"none"` (default), `"api_key"`, `"jwt"`, `"mtls"`, `"basic"`, `"ext"` or `"oauth"` |
+| | `allow_groups`, `deny_groups` | consumer groups let in or kept out with `403`, after sign-in: a consumer in any `deny_groups` group is refused first, and a non-empty `allow_groups` admits only consumers in one of its groups. Not with `auth = "none"` or `"ext"` (an ext_auth service names no groups), nor with `"oauth"` unless the endpoint has a `groups_claim`. See [Consumer groups](#consumer-groups) |
+| | `realm` | with `auth = "basic"`: the realm of the `WWW-Authenticate: Basic` challenge (default: the route's name) |
+| | `forward_credentials` | with `auth = "basic"`: pass the client's `Authorization` header on to the upstream and plugins (default `false`: removed, so the upstream never sees the password) |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
 | | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory, and with `[cluster]` also in the site's store, so every gateway of the site sees them and the per-caller quota counts across all of them. Not on LLM or MCP routes |
 | | `cache` | `{ ttl_secs = 60, statuses = [200, 203, 204, 300, 301, 308, 404, 410], key_headers = [], ignore_query = false, shared = false, respect_cache_control = true, max_body_bytes = 1048576, stale_if_error_secs = 0 }` (these are the defaults): `GET` answers with a listed status are kept in the gateway's memory and sent again with `x-cache: HIT` and `age`; the upstream's answer goes out with `x-cache: MISS`. The key is route, host, path and query (path alone with `ignore_query`), the `key_headers` values, and the signed-in consumer (unless `shared`). An answer is kept for its `s-maxage` or `max-age` less `Age`, or `ttl_secs` when it gives neither; one with `no-store`, `private`, `no-cache`, `Set-Cookie` or `Vary: *` is not kept (`respect_cache_control = false` keeps any listed status for `ttl_secs`, still never one with `Set-Cookie`). `Vary` keeps one answer per set of values; an answer the upstream compressed always varies by `accept-encoding`. A request with a cookie or an `Authorization` header the gateway didn't check goes upstream, unless that header is in `key_headers`. On an `auth = "ext"` route whose service named no consumer, every request goes upstream (unless `shared`); `auth = "oauth"` routes always have a consumer. A client's own `Cache-Control: no-cache` is not obeyed, so no client can send every request through; empty the cache with `POST /api/cache/purge`. With `stale_if_error_secs`, an expired answer is kept that much longer and sent with `x-cache: STALE` when the upstream can't be reached, has no healthy target or answers 5xx. Answers larger than `max_body_bytes` are passed on, not kept. On a route that compresses, kept answers are compressed for each client. Each gateway keeps its cache in its own memory, `[cache] max_bytes` in all (default 256 MiB), least recently used dropped first. With `[cluster]` the gateways of a site share it: an answer one gateway keeps (body up to 1 MiB) is copied, in the background and signed with the fleet's secret, through the site's store to the others, so it is a hit on every gateway within about a second, and a purge on one empties all. A request never waits for the store; when it is down each gateway caches on its own. `[cache] fleet = false` turns sharing off. Not on LLM or redirect routes |
@@ -1399,7 +1412,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `ext_auth` | with `auth = "ext"`, the `[[ext_auth]]` service that decides (required) |
 | | `oauth_introspection` | with `auth = "oauth"`, the `[[oauth_introspection]]` endpoint that checks the bearer token (required) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
-| | `ip_rate_limit` | a limit for each client address, checked before the API key, token or certificate, so failed sign-ins count too |
+| | `ip_rate_limit` | a limit for each client address, checked before the API key, token, certificate or password, so failed sign-ins count too |
 | | `total_rate_limit` | one limit for the whole route, shared by every caller, on top of each caller's own; a caller it refuses keeps its own token |
 | | `allow_ips`, `deny_ips` | client addresses or CIDR blocks (`10.0.0.0/8`, `2001:db8::/32`) let in or kept out with `403`; a client in `deny_ips` is refused first, and a non-empty `allow_ips` admits only its clients. The address is the connection's peer, or read past `server.trusted_proxies` |
 | | `project` | the project (module) the route belongs to, one of the `[[project]]` names; empty means none |
@@ -1417,11 +1430,15 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | `[[api_key]]` | `name`, `key_sha256` | a consumer and its key hash |
 | | `routes` | routes this key may call (empty = all) |
 | | `rate_limit` | replaces the route's limit for this consumer |
+| | `groups` | consumer groups, for routes' `allow_groups` and `deny_groups` |
 | `[[jwt_issuer]]` | `name`, `issuer`, `audience` | an identity provider: the `iss` its tokens carry, and the `aud` values accepted (optional) |
 | | `jwks_url`, `jwks_file`, `hmac_secret_file` | where its keys come from: exactly one |
 | | `routes`, `rate_limit`, `leeway_secs` | routes its subjects may call (empty = all `jwt` routes), a limit per subject, and allowed clock difference (default `60`) |
+| | `groups`, `groups_claim` | groups every subject is in, and a claim that adds more: a list of strings or one string of names separated by spaces, such as `roles` (at most 64 groups) |
 | `[[client_cert]]` | `name`, `cert_sha256` | a client known by its certificate's SHA-256 (`openssl x509 -in client.pem -outform der \| sha256sum`) |
-| | `routes`, `rate_limit` | as for `[[api_key]]` |
+| | `routes`, `rate_limit`, `groups` | as for `[[api_key]]` |
+| `[[basic_auth_user]]` | `name`, `password_hash` | a user for `auth = "basic"` routes, also the consumer name, and a salted PBKDF2-SHA256 hash of the password: `$pbkdf2-sha256$i=<iterations>$<salt>$<hash>` (base64), from `dwarpal hash-password`. Python passlib's `pbkdf2_sha256` hashes are read too. 10,000 to 10,000,000 iterations |
+| | `routes`, `rate_limit`, `groups` | as for `[[api_key]]` (empty `routes` = all `basic` routes) |
 | `[[ext_auth]]` | `name`, `url` | an external authorization service for `auth = "ext"` routes, at an `http://` or `https://` URL (no query); the request's path goes after the URL's path. See [External authorization](#external-authorization) |
 | | `timeout_ms` | longest wait for its answer, connecting included, 1 to 60000 (default `500`) |
 | | `forward_headers` | request headers sent to it (default `["authorization", "cookie"]`); the gateway always adds `x-forwarded-method`, `-proto`, `-host`, `-uri` (path and query), `-for` and `x-request-id` |
@@ -1439,6 +1456,111 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `consumer_claim` | the claim naming the consumer (default `"sub"`; then `client_id`, then `username`) |
 | | `forward_claims` | `{ claim = "header" }`, such as `{ sub = "x-user-id", scope = "x-scopes" }`: claims set on the upstream request; a client's own headers of these names are always removed |
 | | `cache_secs` | keep answers this long, never past the token's `exp` (default `60`, `0` = off, at most `3600`); inactive tokens at most 10 seconds |
+| | `groups_claim` | a claim (a list of strings, or one string of space-separated names) giving the consumer's groups for routes' `allow_groups` and `deny_groups`, as for `[[jwt_issuer]]` (optional; without it, group lists are refused on the endpoint's routes) |
+
+## HTTP Basic auth
+
+A route with `auth = "basic"` asks for a user name and password (RFC
+7617), as Kong's basic-auth plugin does. The config never holds a
+password: each `[[basic_auth_user]]` has a salted PBKDF2-HMAC-SHA256 hash.
+
+```sh
+$ dwarpal hash-password            # type the password, then Enter and Ctrl-D
+$pbkdf2-sha256$i=600000$<salt, base64>$<hash, base64>
+```
+
+```toml
+[[route]]
+name = "reports"
+path_prefix = "/reports"
+upstream = "app"
+auth = "basic"
+realm = "Reports"                 # default: the route's name
+ip_rate_limit = { requests_per_second = 1, burst = 10 }   # limits guessing
+# forward_credentials = true      # pass the Authorization header on
+
+[[basic_auth_user]]
+name = "ann"                      # the consumer name
+password_hash = "$pbkdf2-sha256$i=600000$..."
+routes = ["reports"]              # optional; empty = every basic route
+groups = ["finance"]              # optional
+```
+
+- A missing, malformed or wrong password gets `401` with
+  `WWW-Authenticate: Basic realm="Reports", charset="UTF-8"`, so a browser
+  asks for one. A user whose `routes` leave the route out gets `403`.
+- The user becomes the consumer, in logs, rate limits, metrics, the
+  `x-consumer-name` header and `x-consumer-auth: basic`.
+- The `Authorization` header is removed before the request reaches the
+  upstream or a plugin, unless the route sets `forward_credentials = true`.
+- The password is compared in constant time. An unknown user name is
+  checked against a dummy hash with the iteration count most users have,
+  so it takes as long as a wrong password. Hash every password with the
+  same count (the `dwarpal hash-password` default does): a user whose hash
+  has another count takes a different time, so that name could be told
+  apart by timing.
+- The hash is slow on purpose, a fraction of a second of one core with
+  the default 600,000 iterations. So a password that checked out is
+  remembered for 60 seconds (at most 10,000 of them, kept as an HMAC under
+  a random key, never the password), and only those requests skip the
+  hash. Wrong passwords are never remembered. The hash runs on a
+  blocking thread, at most one per two cores at a time across the whole
+  gateway; a request that waits 2 seconds for a turn gets `503 busy`.
+- Failed sign-ins count as other auth modes' do: against the route's
+  `ip_rate_limit` (checked before the password), in
+  `dwarpal_auth_failed_total`, and for [attack detection](#attack-detection)'s
+  brute-force threshold, which can block the address. Use both on a
+  public Basic route.
+- `dwarpal_basic_auth_total{result}` counts sign-ins: `cached`,
+  `verified`, `wrong`, `missing`, `malformed` and `busy`.
+- Remembered passwords survive config changes that leave every
+  `[[basic_auth_user]]` as it was (DNS refreshes, key edits, certificate
+  renewals, cluster sync). Any change to the users (a new hash, a removed
+  user, other `routes` or `groups`) forgets them all, so it takes effect
+  at once.
+
+## Consumer groups
+
+Consumers can be put in groups, and a route can let in or keep out whole
+groups, as Kong's ACL plugin does:
+
+```toml
+[[api_key]]
+name = "partner-a"
+key_sha256 = "..."
+groups = ["partners"]
+
+[[jwt_issuer]]
+name = "staff-idp"
+issuer = "https://idp.example.com"
+jwks_url = "https://idp.example.com/.well-known/jwks.json"
+groups = ["employees"]            # every subject of this issuer
+groups_claim = "roles"            # and the groups in the token's `roles`
+
+[[route]]
+name = "admin-api"
+path_prefix = "/admin-api"
+upstream = "app"
+auth = "jwt"
+allow_groups = ["admins"]         # only consumers in one of these
+deny_groups = ["suspended"]       # checked first
+```
+
+`groups` works on `[[api_key]]`, `[[basic_auth_user]]`, `[[client_cert]]`
+and `[[jwt_issuer]]`; `groups_claim` on `[[jwt_issuer]]` and
+`[[oauth_introspection]]`. After the consumer signs in, and after its `routes`
+are checked, a consumer in any `deny_groups` group gets `403` ("this
+consumer is in a group this route denies"), and with `allow_groups` set,
+one in none of them gets `403` ("this consumer is in no group this route
+allows"). A route with neither list works as before. Group lists need a
+signed-in consumer, so they are refused on a route with `auth = "none"`.
+They are refused on `auth = "ext"` routes too: an ext_auth service names a
+consumer but no groups, so let the service itself decide who may call the
+route. On `auth = "oauth"` routes the groups come only from the
+introspection answer's `groups_claim`, so group lists are refused on a
+route whose endpoint has none. `dwarpal_group_denied_total` counts the
+refusals. The developer
+portal lists an `api_key` route only for keys its groups let in.
 
 ## External authorization
 
@@ -1573,7 +1695,11 @@ Basic header, form-encoded first as RFC 6749 section 2.3.1 asks; with
   in `x-consumer-name`, with `x-consumer-auth: oauth:<name>`. Each
   `forward_claims` claim is set as its header (lists joined with `, `); a
   client's own headers of those names are always removed, so none can be
-  forged. The `Authorization` header goes upstream as it came.
+  forged. With `groups_claim`, that claim gives the consumer's groups, read
+  as a JWT's are, and the route's `allow_groups` and `deny_groups` are
+  checked right after (403 on refusal; see
+  [Consumer groups](#consumer-groups)). The `Authorization` header goes
+  upstream as it came (only `auth = "basic"` removes it).
 - **Refused**, with `WWW-Authenticate` as RFC 6750 says: no token gets
   `401` and `Bearer`; an inactive, expired or not-yet-valid token, or one
   for another audience, gets `401` and `Bearer error="invalid_token"`; a
@@ -1678,8 +1804,9 @@ a `message` and the `request_id`:
 | 400 | `bad_request` | path not in plain form (`..`, `//`, `;`, `%2F`, …) |
 | 404 | `no_route` | no route matches |
 | 405 | `method_not_allowed` | path matches, method doesn't |
-| 401 | `unauthorized` | key, token or client certificate missing or wrong (for tokens, with `WWW-Authenticate: Bearer error="invalid_token"`) |
-| 403 | `forbidden` | key, token or certificate valid but not allowed on this route |
+| 401 | `unauthorized` | key, token, client certificate or password missing or wrong (for tokens, with `WWW-Authenticate: Bearer error="invalid_token"`; for Basic, with `WWW-Authenticate: Basic realm="<realm>", charset="UTF-8"`) |
+| 403 | `forbidden` | key, token, certificate or user valid but not allowed on this route, or in no group the route allows (or in one it denies) |
+| 503 | `busy` | with `auth = "basic"`: too many passwords being checked at once; see `Retry-After` |
 | 429 | `rate_limited` | over the limit; see `Retry-After` and `RateLimit-Reset` (seconds until the bucket is full) |
 | 502/503 | | upstream unreachable or no healthy target |
 

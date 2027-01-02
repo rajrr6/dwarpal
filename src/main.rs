@@ -29,6 +29,9 @@ USAGE:
     dwarpal run --config <file>        Start the gateway
     dwarpal validate --config <file>   Check a config file and exit
     dwarpal hash-key                   Read an API key on stdin, print its SHA-256
+    dwarpal hash-password [--iterations <n>]
+                                       Read a password on stdin, print a salted
+                                       PBKDF2-SHA256 hash for [[basic_auth_user]]
     dwarpal new-key                    Make a random key or admin token and its SHA-256
     dwarpal cluster status --config <file>
                                        Show this site's and the other site's store
@@ -49,6 +52,46 @@ USAGE:
                                        Check the change history's hash chain; the key
                                        comes from admin.audit_key_env or --key-env <var>
 ";
+
+/// `dwarpal hash-password`: a password on stdin (one line; the newline is
+/// not part of it) to a `password_hash` for `[[basic_auth_user]]`.
+fn hash_password_command(args: &[String]) -> ExitCode {
+    let iterations = match args.get(1).map(String::as_str) {
+        None => auth::DEFAULT_ITERATIONS,
+        Some("--iterations") => match args.get(2).and_then(|n| n.parse::<u32>().ok()) {
+            Some(n) if (auth::MIN_ITERATIONS..=auth::MAX_ITERATIONS).contains(&n) => n,
+            _ => {
+                eprintln!(
+                    "dwarpal: --iterations must be {} to {}",
+                    auth::MIN_ITERATIONS,
+                    auth::MAX_ITERATIONS
+                );
+                return ExitCode::from(2);
+            }
+        },
+        Some(_) => {
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut password = String::new();
+    if std::io::stdin().read_to_string(&mut password).is_err() {
+        eprintln!("dwarpal: could not read the password from stdin (it must be UTF-8)");
+        return ExitCode::from(1);
+    }
+    let password = password.trim_end_matches(['\r', '\n']);
+    if password.is_empty() {
+        eprintln!("dwarpal: empty password");
+        return ExitCode::from(1);
+    }
+    let mut salt = [0u8; 16];
+    if getrandom::fill(&mut salt).is_err() {
+        eprintln!("dwarpal: no random source");
+        return ExitCode::from(1);
+    }
+    println!("{}", auth::hash_password_with(password, &salt, iterations));
+    ExitCode::SUCCESS
+}
 
 /// Pingora TLS settings that take their certificate from `certs`, which
 /// reloads changed files and renews ACME certificates.
@@ -122,6 +165,7 @@ fn main() -> ExitCode {
             println!("{}", auth::hash_key_hex(key));
             ExitCode::SUCCESS
         }
+        Some("hash-password") => hash_password_command(&args),
         Some("new-key") => match auth::generate_key() {
             Ok(key) => {
                 println!("key:    {key}");

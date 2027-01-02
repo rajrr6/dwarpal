@@ -109,6 +109,12 @@ pub fn check_config(o: &OAuthIntrospectionConfig, server: &ServerConfig) -> Resu
     if o.consumer_claim.is_empty() {
         return Err(format!("{at} consumer_claim must name a claim"));
     }
+    if o.groups_claim
+        .as_ref()
+        .is_some_and(|c| c.is_empty() || c.len() > 64)
+    {
+        return Err(format!("{at} groups_claim must be 1 to 64 characters"));
+    }
     let mut headers: Vec<&str> = Vec::new();
     for (claim, h) in &o.forward_claims {
         if claim.is_empty() {
@@ -152,6 +158,8 @@ pub struct Token {
     pub scopes_ok: bool,
     /// `forward_claims` found in the answer: header name and value.
     pub set_headers: Vec<(String, String)>,
+    /// The groups in `groups_claim`, read as for a JWT.
+    pub groups: Vec<String>,
 }
 
 /// What the endpoint said about a token.
@@ -487,6 +495,12 @@ impl Service {
                     .then(|| (header.clone(), v))
             })
             .collect();
+        let mut groups = Vec::new();
+        if let Some(claim) = &self.cfg.groups_claim
+            && let Some(v) = obj.get(claim)
+        {
+            crate::jwt::claim_groups(v, &mut groups);
+        }
         Ok(Answer::Active(Arc::new(Token {
             consumer,
             exp,
@@ -494,6 +508,7 @@ impl Service {
             audience_ok,
             scopes_ok,
             set_headers,
+            groups,
         })))
     }
 
@@ -876,6 +891,33 @@ mod tests {
     }
 
     #[test]
+    fn reads_groups_from_the_groups_claim() {
+        let groups = |s: &Service, body: &str| match s.parse(&reply(200, body)).unwrap() {
+            Answer::Active(t) => t.groups.clone(),
+            Answer::Inactive => panic!(),
+        };
+        let s = service("groups_claim = \"roles\"");
+        assert_eq!(
+            groups(
+                &s,
+                r#"{"active":true,"sub":"a","roles":["admins",7,"ops"]}"#
+            ),
+            ["admins", "ops"]
+        );
+        assert_eq!(
+            groups(&s, r#"{"active":true,"sub":"a","roles":"read  write"}"#),
+            ["read", "write"]
+        );
+        assert!(groups(&s, r#"{"active":true,"sub":"a","roles":{"x":1}}"#).is_empty());
+        assert!(groups(&s, r#"{"active":true,"sub":"a"}"#).is_empty());
+        // Without groups_claim, none, whatever the answer holds.
+        let s = service("");
+        assert!(groups(&s, r#"{"active":true,"sub":"a","roles":["admins"]}"#).is_empty());
+        let f = secret("s");
+        assert!(check_config(&cfg(&f, "groups_claim = \"\""), &server()).is_err());
+    }
+
+    #[test]
     fn falls_back_to_client_id_and_username_for_the_consumer() {
         let s = service("");
         let who = |body: &str| match s.parse(&reply(200, body)).unwrap() {
@@ -1023,6 +1065,7 @@ mod tests {
                 audience_ok: true,
                 scopes_ok: true,
                 set_headers: Vec::new(),
+                groups: Vec::new(),
             }))
         };
         assert_eq!(c.ttl(&active(None), now), Some(Duration::from_secs(60)));
