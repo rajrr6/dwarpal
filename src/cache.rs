@@ -812,6 +812,12 @@ pub struct Caller<'a> {
     /// The consumer the gateway signed in, and how.
     pub consumer: Option<&'a str>,
     pub auth: Option<&'a str>,
+    /// Signed in by a check that named no one: an `ext` route whose
+    /// auth service gave no consumer. The answer may still be the
+    /// caller's own (the service may have added a header naming them),
+    /// and nothing in the key says who they are, so the cache lets the
+    /// request by unless the route's cache is `shared`.
+    pub unnamed: bool,
 }
 
 /// A `GET` request on a route that caches: what to look up, or `None` when
@@ -825,6 +831,9 @@ pub fn fill(
     caller: &Caller<'_>,
     req_headers: Vec<(String, String)>,
 ) -> Option<Fill> {
+    if caller.unnamed && !rule.shared {
+        return None;
+    }
     let signed_in = caller.consumer.is_some();
     let keyed = |n: &str| rule.key_headers.iter().any(|k| k.eq_ignore_ascii_case(n));
     if !signed_in
@@ -1132,6 +1141,7 @@ mod tests {
         Caller {
             consumer: None,
             auth: None,
+            unnamed: false,
         }
     }
 
@@ -1375,10 +1385,12 @@ mod tests {
         let alice = Caller {
             consumer: Some("alice"),
             auth: Some("jwt:idp"),
+            unnamed: false,
         };
         let bob = Caller {
             consumer: Some("bob"),
             auth: Some("jwt:idp"),
+            unnamed: false,
         };
         let a = f(&[("authorization", "Bearer x")], &alice).unwrap();
         let b = f(&[("authorization", "Bearer y")], &bob).unwrap();
@@ -1396,6 +1408,16 @@ mod tests {
             ..RouteCache::default()
         };
         assert!(fill(&by_cookie, "r", "h", "/", &anon(), h(&[("cookie", "ab=1")])).is_some());
+        // Signed in by an auth service that named no one: never kept,
+        // whatever header carried the credential, unless shared.
+        let unnamed = Caller {
+            consumer: None,
+            auth: None,
+            unnamed: true,
+        };
+        assert!(f(&[("x-session", "s1")], &unnamed).is_none());
+        assert!(f(&[], &unnamed).is_none());
+        assert!(fill(&shared, "r", "h", "/me", &unnamed, Vec::new()).is_some());
     }
 
     #[test]

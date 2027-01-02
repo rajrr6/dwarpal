@@ -241,6 +241,18 @@ fn public_config(cfg: &Config) -> Value {
             "keys_from": if j.jwks_url.is_some() { "jwks_url" }
                 else if j.jwks_file.is_some() { "jwks_file" } else { "hmac_secret_file" },
         })).collect::<Vec<_>>(),
+        // Header files are named, not shown: they point at secrets.
+        "ext_auth": cfg.ext_auth.iter().map(|e| json!({
+            "name": e.name,
+            "url": e.url,
+            "timeout_ms": e.timeout_ms,
+            "forward_headers": e.forward_headers,
+            "response_headers": e.response_headers,
+            "consumer_header": e.consumer_header,
+            "failure_mode": e.failure_mode,
+            "cache_secs": e.cache_secs,
+            "header_files": e.header_files.keys().collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
         "client_certs": cfg.client_certs.iter().map(|c| json!({
             "name": c.name,
             "routes": c.routes,

@@ -100,8 +100,9 @@
       <label>Methods (comma separated, empty = any)<input name="methods" placeholder="GET, POST"></label>
       <label>Project<select name="project"></select></label>
       <label>Upstream<select name="upstream" required></select></label>
-      <label>Auth<select name="auth"><option value="none">none</option><option value="api_key">api_key</option><option value="jwt">jwt</option><option value="mtls">mtls</option></select></label>
+      <label>Auth<select name="auth"><option value="none">none</option><option value="api_key">api_key</option><option value="jwt">jwt</option><option value="mtls">mtls</option><option value="ext">ext</option></select></label>
       <label>JWT issuers (with jwt auth; empty = all)<input name="jwt_issuers" placeholder="workforce, partners"></label>
+      <label>External auth service (with ext auth)<select name="ext_auth"></select></label>
       <label>Allowed addresses (empty = any)<input name="allow_ips" placeholder="10.0.0.0/8, 192.0.2.7"></label>
       <label>Refused addresses (checked first)<input name="deny_ips" placeholder="203.0.113.0/24"></label>
       <label>Requests per second (empty = no limit)<input name="rps" type="number" step="any" min="0"></label>

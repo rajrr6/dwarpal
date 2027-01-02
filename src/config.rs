@@ -46,6 +46,10 @@ pub struct Config {
     pub jwt_issuers: Vec<JwtIssuerConfig>,
     #[serde(default, rename = "client_cert", skip_serializing_if = "Vec::is_empty")]
     pub client_certs: Vec<ClientCertConfig>,
+    /// External authorization services that routes with `auth = "ext"`
+    /// ask about each request. See [`crate::extauth`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ext_auth: Vec<ExtAuthConfig>,
     /// Rate limits shared across gateway instances through Redis. Off (each
     /// instance limits on its own) when this section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2044,6 +2048,73 @@ pub enum AuthMode {
     /// A client certificate from one of the `[[client_cert]]`s, over the
     /// HTTPS listener with `[server.tls.client_auth]`.
     Mtls,
+    /// The answer of an external authorization service, one of the
+    /// `[[ext_auth]]`s, named by the route's `ext_auth`.
+    Ext,
+}
+
+/// An external authorization service (`[[ext_auth]]`): routes with
+/// `auth = "ext"` send it each request's method, path and chosen headers,
+/// never the body, and let the request through on a 2xx answer.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtAuthConfig {
+    /// Name used in logs, metrics and a route's `ext_auth`.
+    pub name: String,
+    /// Where the checks go, `http://` or `https://`. The request's path is
+    /// added to this URL's path.
+    pub url: String,
+    /// Longest wait for an answer, connecting included (default 500).
+    #[serde(default = "default_ext_timeout")]
+    pub timeout_ms: u64,
+    /// Request headers sent to the service (default `authorization` and
+    /// `cookie`). The gateway always adds its own `x-forwarded-*` headers.
+    #[serde(default = "default_ext_forward")]
+    pub forward_headers: Vec<String>,
+    /// Headers of a 2xx answer copied onto the upstream request. A
+    /// client's own headers of these names are always removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers: Vec<String>,
+    /// A header of a 2xx answer naming the consumer, for logs, rate limits
+    /// and metrics. Empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub consumer_header: String,
+    /// What happens when the service can't be reached, times out or sends
+    /// an answer the gateway can't read.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub failure_mode: ExtAuthFailure,
+    /// Seconds an answer is kept for the same request, so the service is
+    /// asked once (default 0: off).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_secs: u64,
+    /// Headers sent to the service with values read from files (or
+    /// `secret:NAME`), such as a token the service checks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub header_files: BTreeMap<String, String>,
+}
+
+/// `failure_mode` of an `[[ext_auth]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtAuthFailure {
+    /// Answer 503.
+    #[default]
+    Deny,
+    /// Let the request through, with no consumer and none of the
+    /// `response_headers`.
+    Allow,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+fn default_ext_timeout() -> u64 {
+    500
+}
+
+fn default_ext_forward() -> Vec<String> {
+    vec!["authorization".to_string(), "cookie".to_string()]
 }
 
 /// An identity provider whose JWT bearer tokens routes with
@@ -2110,6 +2181,9 @@ pub struct RouteConfig {
     /// With `auth = "jwt"`: the issuers accepted here. Empty means all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jwt_issuers: Vec<String>,
+    /// With `auth = "ext"`: the `[[ext_auth]]` service that decides.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ext_auth: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
     /// A limit for each client address (IPv6 by /64), checked before any
@@ -3146,6 +3220,14 @@ impl Config {
                 ));
             }
         }
+        for e in &self.ext_auth {
+            for (h, f) in &e.header_files {
+                v.push((
+                    format!("ext_auth '{}' header_files.{h}", e.name),
+                    f.as_str(),
+                ));
+            }
+        }
         if let Some(s) = self.admin.as_ref().and_then(|a| a.sso.as_ref()) {
             v.push((
                 "admin.sso.client_secret_file".into(),
@@ -3861,6 +3943,24 @@ impl Config {
                     return err(format!("route '{}' names unknown jwt_issuer '{i}'", r.name));
                 }
             }
+            if r.auth == AuthMode::Ext && r.ext_auth.is_empty() {
+                return err(format!(
+                    "route '{}' uses auth = \"ext\" but names no ext_auth service",
+                    r.name
+                ));
+            }
+            if !r.ext_auth.is_empty() && r.auth != AuthMode::Ext {
+                return err(format!(
+                    "route '{}' names ext_auth but does not use auth = \"ext\"",
+                    r.name
+                ));
+            }
+            if !r.ext_auth.is_empty() && !self.ext_auth.iter().any(|e| e.name == r.ext_auth) {
+                return err(format!(
+                    "route '{}' names unknown ext_auth '{}'",
+                    r.name, r.ext_auth
+                ));
+            }
         }
         let mut cert_names = HashSet::new();
         let mut prints = HashSet::new();
@@ -3920,6 +4020,13 @@ impl Config {
             && ca.ca_file.is_empty()
         {
             return err("server.tls.client_auth needs ca_file");
+        }
+        let mut ext_names = HashSet::new();
+        for e in &self.ext_auth {
+            if !ext_names.insert(e.name.as_str()) {
+                return err(format!("ext_auth '{}' is defined twice", e.name));
+            }
+            crate::extauth::check_config(e, &self.server).map_err(ConfigError)?;
         }
         let mut issuer_names = HashSet::new();
         for j in &self.jwt_issuers {
@@ -4859,6 +4966,69 @@ upstream = "u"
             let e = Config::from_toml(&with(tls)).unwrap_err();
             assert!(e.0.contains(want), "{e}");
         }
+    }
+
+    #[test]
+    fn checks_ext_auth_settings() {
+        let base = "[server]\nlisten = \"127.0.0.1:8080\"\n";
+        let up = "[[upstream]]\nname = \"u\"\ntargets = [\"127.0.0.1:9\"]\n";
+        let route = |extra: &str| {
+            format!("[[route]]\nname = \"r\"\npath_prefix = \"/r\"\nupstream = \"u\"\n{extra}\n")
+        };
+        let svc =
+            |name: &str, url: &str| format!("[[ext_auth]]\nname = \"{name}\"\nurl = \"{url}\"\n");
+        let idp = svc("idp", "http://127.0.0.1:9001/check");
+        let bad = |t: String, want: &str| {
+            let e = Config::from_toml(&t).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        };
+        let c = Config::from_toml(&format!(
+            "{base}{up}{}{idp}",
+            route("auth = \"ext\"\next_auth = \"idp\"")
+        ))
+        .unwrap();
+        assert_eq!(c.routes[0].auth, AuthMode::Ext);
+        assert_eq!(c.ext_auth[0].timeout_ms, 500);
+        assert_eq!(c.ext_auth[0].forward_headers, ["authorization", "cookie"]);
+        assert_eq!(c.ext_auth[0].failure_mode, ExtAuthFailure::Deny);
+        // It survives a round trip, as the admin API saves it.
+        let again = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(again.ext_auth, c.ext_auth);
+        assert_eq!(again.routes[0].ext_auth, "idp");
+        bad(
+            format!("{base}{up}{}{idp}", route("auth = \"ext\"")),
+            "names no ext_auth service",
+        );
+        bad(
+            format!(
+                "{base}{up}{}{idp}",
+                route("auth = \"ext\"\next_auth = \"nope\"")
+            ),
+            "unknown ext_auth 'nope'",
+        );
+        bad(
+            format!("{base}{up}{}{idp}", route("ext_auth = \"idp\"")),
+            "does not use auth = \"ext\"",
+        );
+        bad(
+            format!("{base}{up}{}{idp}{idp}", route("")),
+            "ext_auth 'idp' is defined twice",
+        );
+        bad(
+            format!("{base}{up}{}{}", route(""), svc("idp", "ftp://x")),
+            "ext_auth 'idp' url",
+        );
+        bad(
+            format!("{base}{up}{}{idp}failure_mode = \"maybe\"\n", route("")),
+            "failure_mode",
+        );
+        bad(
+            format!(
+                "{base}{up}{}{idp}header_files = {{ x-token = \"secret:NOPE\" }}\n",
+                route("")
+            ),
+            "add NOPE to [secrets.env]",
+        );
     }
 
     #[test]

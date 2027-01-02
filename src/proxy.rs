@@ -599,6 +599,7 @@ impl Gateway {
         let caller = crate::cache::Caller {
             consumer: ctx.consumer.as_deref(),
             auth: ctx.consumer_auth.as_deref(),
+            unnamed: ctx.route().is_some_and(|r| r.auth == AuthMode::Ext) && ctx.consumer.is_none(),
         };
         let Some(mut fill) =
             crate::cache::fill(rule, &route, request_host(req), target, &caller, headers)
@@ -1342,6 +1343,97 @@ impl ProxyHttp for Gateway {
             }
         }
 
+        if route.auth == AuthMode::Ext {
+            let Some(svc) = rt.route_ext_auth[index].clone() else {
+                return self
+                    .respond_json(
+                        session,
+                        ctx,
+                        500,
+                        "internal_error",
+                        "the route's ext_auth service is missing",
+                        &[],
+                    )
+                    .await;
+            };
+            let https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
+            let req = session.req_header();
+            let peer = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
+            // The first x-forwarded-for, as upstream_request_filter extends.
+            let forwarded_for = crate::extauth::forwarded_for(
+                req.headers
+                    .get("x-forwarded-for")
+                    .filter(|v| v.to_str().is_ok())
+                    .map(|v| v.as_bytes()),
+                &peer,
+            );
+            let client = ctx
+                .forwarded_ip
+                .map_or_else(|| peer.clone(), |a| a.to_string());
+            let target = req.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+            let check = crate::extauth::Request {
+                method: req.method.as_str(),
+                target,
+                host: request_host(req),
+                https,
+                forwarded_for: &forwarded_for,
+                client: &client,
+                request_id: &ctx.request_id,
+                headers: req
+                    .headers
+                    .iter()
+                    .map(|(n, v)| (n.as_str().as_bytes(), v.as_bytes()))
+                    .filter(|(n, _)| svc.forwards(n))
+                    .collect(),
+            };
+            let (verdict, _why) = svc.check(&check).await;
+            match verdict {
+                crate::extauth::Verdict::Allow(a) => {
+                    if let Some(name) = &a.consumer {
+                        rate_who = Some(format!("ext:{}:{name}", svc.name()));
+                        ctx.consumer = Some(name.clone());
+                        ctx.consumer_auth = Some(format!("ext:{}", svc.name()));
+                    }
+                    ctx.plugin = Some(svc.action(&a));
+                }
+                crate::extauth::Verdict::Deny(d) => {
+                    ctx.outcome = d.outcome();
+                    let mut h = ResponseHeader::build(d.status, Some(d.headers.len() + 3))?;
+                    for (k, v) in d.headers.iter().chain(&ctx.cors) {
+                        h.append_header(k.clone(), v.as_str())?;
+                    }
+                    // A HEAD answer has no body.
+                    let body: &[u8] = if session.req_header().method == http::Method::HEAD {
+                        &[]
+                    } else {
+                        &d.body
+                    };
+                    h.insert_header("content-length", body.len().to_string())?;
+                    h.insert_header("x-request-id", ctx.request_id.as_str())?;
+                    let end = body.is_empty();
+                    session.write_response_header(Box::new(h), end).await?;
+                    if !end {
+                        session
+                            .write_response_body(Some(Bytes::copy_from_slice(body)), true)
+                            .await?;
+                    }
+                    return Ok(true);
+                }
+                crate::extauth::Verdict::Unavailable => {
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            503,
+                            "auth_unavailable",
+                            "the authorization service could not be reached",
+                            &[],
+                        )
+                        .await;
+                }
+            }
+        }
+
         let caller_limit = consumer_limit.or(rt.route_limits[index]);
         if caller_limit.is_some() || route.total_rate_limit.is_some() {
             let key = caller_limit.map(|_| {
@@ -1413,7 +1505,12 @@ impl ProxyHttp for Gateway {
                 }
                 return Ok(true);
             }
-            ctx.plugin = Some(action);
+            // The plugin ran after ext_auth: where both set a header, its
+            // value goes.
+            ctx.plugin = Some(match ctx.plugin.take() {
+                Some(ext) => crate::shaping::merge_request(ext, Some(action)),
+                None => action,
+            });
         }
         if let Some(s) = rt.shapes[index].as_ref().filter(|s| s.has_request_rules()) {
             let req = session.req_header();
