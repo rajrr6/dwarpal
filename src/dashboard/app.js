@@ -278,7 +278,7 @@ async function loadConfig() {
     cell(tr, r.path_prefix + (r.path_exact ? " (exact)" : "") + (r.strip_prefix ? " (stripped)" : ""));
     cell(tr, r.methods.length ? r.methods.join(", ") : "any");
     cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : "") + (r.idempotency ? " · idempotency keys" + (r.idempotency.required ? " (required)" : "") : "") + (r.grpc_web ? " · gRPC-Web" : "") + (r.grpc_json ? " · JSON to gRPC" : ""));
-    cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : "") + (r.ext_auth ? " (" + r.ext_auth + ")" : ""));
+    cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : "") + (r.ext_auth ? " (" + r.ext_auth + ")" : "") + (r.oauth_introspection ? " (" + r.oauth_introspection + ")" : ""));
     cell(tr, limitText(r.rate_limit));
     const shaped = [window.dwarpalShaping ? window.dwarpalShaping.summary(r) : "",
       window.dwarpalOpenApi ? window.dwarpalOpenApi.summary(r) : ""].filter(Boolean).join(", ");
@@ -310,11 +310,11 @@ async function loadConfig() {
     o.textContent = u.name;
     sel.appendChild(o);
   }
-  {
-    const s = el($("#route-form"), "ext_auth");
+  for (const [k, list] of [["ext_auth", c.ext_auth], ["oauth_introspection", c.oauth_introspection]]) {
+    const s = el($("#route-form"), k);
     const keep = s.value;
     s.replaceChildren();
-    for (const name of ["", ...(c.ext_auth || []).map((e) => e.name)]) {
+    for (const name of ["", ...(list || []).map((e) => e.name)]) {
       const o = document.createElement("option");
       o.value = name;
       o.textContent = name || "none";
@@ -391,6 +391,7 @@ function editRoute(r) {
   el(f, "project").value = r.project || "";
   el(f, "jwt_issuers").value = (r.jwt_issuers || []).join(", ");
   el(f, "ext_auth").value = r.ext_auth || "";
+  el(f, "oauth_introspection").value = r.oauth_introspection || "";
   el(f, "allow_ips").value = (r.allow_ips || []).join(", ");
   el(f, "deny_ips").value = (r.deny_ips || []).join(", ");
   if (window.dwarpalShaping) window.dwarpalShaping.fill(r);
@@ -415,7 +416,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  for (const k of ["host", "rate_limit", "jwt_issuers", "ext_auth", "allow_ips", "deny_ips", "project", "canary", "mirror", "idempotency"]) delete orig[k];
+  for (const k of ["host", "rate_limit", "jwt_issuers", "ext_auth", "oauth_introspection", "allow_ips", "deny_ips", "project", "canary", "mirror", "idempotency"]) delete orig[k];
   const origIdem = f._orig && f._orig.name === name ? f._orig.idempotency : null;
   const route = {
     ...orig,
@@ -429,6 +430,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   if (el(f, "host").value.trim()) route.host = el(f, "host").value.trim();
   if (el(f, "project").value) route.project = el(f, "project").value;
   if (route.auth === "ext" && el(f, "ext_auth").value) route.ext_auth = el(f, "ext_auth").value;
+  if (route.auth === "oauth" && el(f, "oauth_introspection").value) route.oauth_introspection = el(f, "oauth_introspection").value;
   for (const k of ["jwt_issuers", "allow_ips", "deny_ips"]) {
     const v = list(el(f, k).value);
     if (v.length) route[k] = v;

@@ -1001,3 +1001,62 @@ async fn ext_auth_routes_are_route_work_and_the_config_hides_header_files() {
     assert!(!cfg.to_string().contains(&token.display().to_string()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn oauth_routes_are_route_work_and_the_config_hides_the_client_secret() {
+    let dir = std::env::temp_dir().join(format!("dwarpal-roles-oauth-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = dir.join("client-secret");
+    std::fs::write(&secret, "very-secret-client-value").unwrap();
+    let a = app_with(&format!(
+        "[[oauth_introspection]]\nname = \"kc\"\nurl = \"http://127.0.0.1:9/introspect\"\nclient_id = \"gateway\"\nclient_secret_file = \"{}\"\nrequired_scopes = [\"orders\"]\nforward_claims = {{ sub = \"x-user-id\" }}\n",
+        secret.display()
+    ));
+    let mut body = route("charge", "pay-up", "pay");
+    body["auth"] = json!("oauth");
+    body["oauth_introspection"] = json!("kc");
+    // A project Editor sets its own route to take opaque tokens, as for
+    // the other sign-in kinds; a Viewer may not.
+    assert_eq!(
+        call(&a, &tok("vic"), "PUT", "/api/routes/charge", body.clone())
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        call(&a, &tok("ed"), "PUT", "/api/routes/charge", body.clone())
+            .await
+            .status,
+        200
+    );
+    body["oauth_introspection"] = json!("nope");
+    let r = call(&a, &tok("ed"), "PUT", "/api/routes/charge", body.clone()).await;
+    assert_eq!(r.status, 400);
+    body.as_object_mut().unwrap().remove("oauth_introspection");
+    let r = call(&a, &tok("ed"), "PUT", "/api/routes/charge", body).await;
+    assert_eq!(r.status, 400);
+    let cfg = json_of(&call(&a, &tok("ed"), "GET", "/api/config", Value::Null).await);
+    let charge = cfg["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "charge")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (
+            charge["auth"].as_str(),
+            charge["oauth_introspection"].as_str()
+        ),
+        (Some("oauth"), Some("kc"))
+    );
+    let svc = &cfg["oauth_introspection"][0];
+    assert_eq!(svc["name"], "kc");
+    assert_eq!(svc["client_id"], "gateway");
+    assert_eq!(svc["required_scopes"], json!(["orders"]));
+    assert!(svc.get("client_secret_file").is_none(), "{svc}");
+    let text = cfg.to_string();
+    assert!(!text.contains(&secret.display().to_string()), "{text}");
+    assert!(!text.contains("very-secret-client-value"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

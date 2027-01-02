@@ -24,6 +24,7 @@ fn route(name: usize, prefix: &str) -> RouteConfig {
         auth: AuthMode::None,
         jwt_issuers: Vec::new(),
         ext_auth: String::new(),
+        oauth_introspection: String::new(),
         rate_limit: None,
         ip_rate_limit: None,
         total_rate_limit: None,

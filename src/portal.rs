@@ -279,7 +279,7 @@ impl PortalApp {
                 AuthMode::None => docs(r).is_some(),
                 // Portal users sign in with an API key, which these routes
                 // do not take, so they are not listed.
-                AuthMode::Jwt | AuthMode::Mtls | AuthMode::Ext => false,
+                AuthMode::Jwt | AuthMode::Mtls | AuthMode::Ext | AuthMode::OAuth => false,
             })
             .map(|r| {
                 let limit = if r.auth == AuthMode::ApiKey {
@@ -690,7 +690,8 @@ key_sha256 = "{ADMIN_HASH}"
         let secret = dir.join("secret");
         std::fs::write(&secret, "a-long-test-secret-of-32-bytes!!").unwrap();
         let shared = shared(&format!(
-            "[[route]]\nname = \"partners\"\npath_prefix = \"/partners\"\nupstream = \"app\"\nauth = \"jwt\"\n\n[[jwt_issuer]]\nname = \"idp\"\nissuer = \"https://idp.example\"\nhmac_secret_file = \"{}\"\n",
+            "[[route]]\nname = \"partners\"\npath_prefix = \"/partners\"\nupstream = \"app\"\nauth = \"jwt\"\n\n[[jwt_issuer]]\nname = \"idp\"\nissuer = \"https://idp.example\"\nhmac_secret_file = \"{}\"\n\n[[route]]\nname = \"opaque\"\npath_prefix = \"/opaque\"\nupstream = \"app\"\nauth = \"oauth\"\noauth_introspection = \"kc\"\n\n[[oauth_introspection]]\nname = \"kc\"\nurl = \"http://127.0.0.1:9/introspect\"\nclient_id = \"gw\"\nclient_secret_file = \"{}\"\n",
+            secret.display(),
             secret.display()
         ));
         let app = PortalApp::new(Arc::clone(&shared));
@@ -706,7 +707,8 @@ key_sha256 = "{ADMIN_HASH}"
             .iter()
             .map(|r| r["name"].as_str().unwrap())
             .collect();
-        // A portal user's key cannot call a JWT route, so it is not shown.
+        // A portal user's key cannot call a JWT or OAuth route, so neither
+        // is shown.
         assert_eq!(names, ["orders", "billing", "status"]);
         let _ = std::fs::remove_dir_all(&dir);
     }

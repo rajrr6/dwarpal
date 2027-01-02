@@ -50,6 +50,11 @@ pub struct Config {
     /// ask about each request. See [`crate::extauth`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ext_auth: Vec<ExtAuthConfig>,
+    /// OAuth 2.0 token introspection endpoints (RFC 7662) that routes with
+    /// `auth = "oauth"` ask about each bearer token. See
+    /// [`crate::introspect`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oauth_introspection: Vec<OAuthIntrospectionConfig>,
     /// Rate limits shared across gateway instances through Redis. Off (each
     /// instance limits on its own) when this section is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2051,6 +2056,90 @@ pub enum AuthMode {
     /// The answer of an external authorization service, one of the
     /// `[[ext_auth]]`s, named by the route's `ext_auth`.
     Ext,
+    /// An opaque bearer token checked with one of the
+    /// `[[oauth_introspection]]` endpoints, named by the route's
+    /// `oauth_introspection`.
+    #[serde(rename = "oauth")]
+    OAuth,
+}
+
+/// An OAuth 2.0 token introspection endpoint (RFC 7662,
+/// `[[oauth_introspection]]`): routes with `auth = "oauth"` send it each
+/// request's bearer token and let the request through when it says the
+/// token is active and the checks here pass.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthIntrospectionConfig {
+    /// Name used in logs, metrics and a route's `oauth_introspection`.
+    pub name: String,
+    /// The introspection endpoint, `http://` or `https://`.
+    pub url: String,
+    /// The gateway's client id at the authorization server.
+    pub client_id: String,
+    /// A file holding the client secret, or `secret:NAME`. Never inline.
+    pub client_secret_file: String,
+    /// How the gateway proves who it is to the endpoint.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub auth_method: IntrospectionAuthMethod,
+    /// Longest wait for an answer, connecting included (default 500).
+    #[serde(default = "default_ext_timeout")]
+    pub timeout_ms: u64,
+    /// Audiences accepted: the answer's `aud` must hold one of them.
+    /// Empty: any (or none).
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub audience: Vec<String>,
+    /// Scopes the token must all have, in the answer's `scope`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_scopes: Vec<String>,
+    /// The claim naming the consumer (default `sub`); `client_id` and then
+    /// `username` when the answer has none.
+    #[serde(default = "default_consumer_claim")]
+    pub consumer_claim: String,
+    /// Claims set on the upstream request, claim name to header name. A
+    /// client's own headers of these names are always removed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forward_claims: BTreeMap<String, String>,
+    /// Seconds an answer is kept (default 60; never past the token's
+    /// `exp`; inactive answers at most 10). 0: off.
+    #[serde(default = "default_introspection_cache")]
+    pub cache_secs: u64,
+}
+
+/// `auth_method` of an `[[oauth_introspection]]` (RFC 6749 section 2.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IntrospectionAuthMethod {
+    /// HTTP Basic with the client id and secret.
+    #[default]
+    ClientSecretBasic,
+    /// `client_id` and `client_secret` in the form body.
+    ClientSecretPost,
+}
+
+fn default_consumer_claim() -> String {
+    "sub".to_string()
+}
+
+fn default_introspection_cache() -> u64 {
+    60
+}
+
+/// A string or a list of strings, as a list.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
 }
 
 /// An external authorization service (`[[ext_auth]]`): routes with
@@ -2184,6 +2273,10 @@ pub struct RouteConfig {
     /// With `auth = "ext"`: the `[[ext_auth]]` service that decides.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ext_auth: String,
+    /// With `auth = "oauth"`: the `[[oauth_introspection]]` endpoint that
+    /// checks the bearer token.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub oauth_introspection: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitConfig>,
     /// A limit for each client address (IPv6 by /64), checked before any
@@ -3228,6 +3321,12 @@ impl Config {
                 ));
             }
         }
+        for o in &self.oauth_introspection {
+            v.push((
+                format!("oauth_introspection '{}' client_secret_file", o.name),
+                o.client_secret_file.as_str(),
+            ));
+        }
         if let Some(s) = self.admin.as_ref().and_then(|a| a.sso.as_ref()) {
             v.push((
                 "admin.sso.client_secret_file".into(),
@@ -3961,6 +4060,7 @@ impl Config {
                     r.name, r.ext_auth
                 ));
             }
+            check_route_oauth(r, &self.oauth_introspection)?;
         }
         let mut cert_names = HashSet::new();
         let mut prints = HashSet::new();
@@ -4020,6 +4120,13 @@ impl Config {
             && ca.ca_file.is_empty()
         {
             return err("server.tls.client_auth needs ca_file");
+        }
+        let mut oauth_names = HashSet::new();
+        for o in &self.oauth_introspection {
+            if !oauth_names.insert(o.name.as_str()) {
+                return err(format!("oauth_introspection '{}' is defined twice", o.name));
+            }
+            crate::introspect::check_config(o, &self.server).map_err(ConfigError)?;
         }
         let mut ext_names = HashSet::new();
         for e in &self.ext_auth {
@@ -4397,6 +4504,33 @@ impl Config {
 
 fn is_sha256_hex(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A route's `auth = "oauth"` and `oauth_introspection` go together and
+/// name a known endpoint.
+fn check_route_oauth(
+    r: &RouteConfig,
+    known: &[OAuthIntrospectionConfig],
+) -> Result<(), ConfigError> {
+    if r.auth == AuthMode::OAuth && r.oauth_introspection.is_empty() {
+        return err(format!(
+            "route '{}' uses auth = \"oauth\" but names no oauth_introspection endpoint",
+            r.name
+        ));
+    }
+    if !r.oauth_introspection.is_empty() && r.auth != AuthMode::OAuth {
+        return err(format!(
+            "route '{}' names oauth_introspection but does not use auth = \"oauth\"",
+            r.name
+        ));
+    }
+    if !r.oauth_introspection.is_empty() && !known.iter().any(|o| o.name == r.oauth_introspection) {
+        return err(format!(
+            "route '{}' names unknown oauth_introspection '{}'",
+            r.name, r.oauth_introspection
+        ));
+    }
+    Ok(())
 }
 
 /// Names of routes, upstreams and keys: short and URL-safe, because the
@@ -5028,6 +5162,129 @@ upstream = "u"
                 route("")
             ),
             "add NOPE to [secrets.env]",
+        );
+    }
+
+    #[test]
+    fn checks_oauth_introspection_settings() {
+        let base = "[server]\nlisten = \"127.0.0.1:8080\"\n";
+        let up = "[[upstream]]\nname = \"u\"\ntargets = [\"127.0.0.1:9\"]\n";
+        let route = |extra: &str| {
+            format!("[[route]]\nname = \"r\"\npath_prefix = \"/r\"\nupstream = \"u\"\n{extra}\n")
+        };
+        let svc = |name: &str, url: &str, extra: &str| {
+            format!(
+                "[[oauth_introspection]]\nname = \"{name}\"\nurl = \"{url}\"\nclient_id = \"gw\"\nclient_secret_file = \"/run/secrets/kc\"\n{extra}\n"
+            )
+        };
+        let kc = svc("kc", "https://auth.example.com/introspect", "");
+        let bad = |t: String, want: &str| {
+            let e = Config::from_toml(&t).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        };
+        let on = "auth = \"oauth\"\noauth_introspection = \"kc\"";
+        let c = Config::from_toml(&format!(
+            "{base}{up}{}{}",
+            route(on),
+            svc(
+                "kc",
+                "https://auth.example.com/introspect",
+                "audience = \"orders\"\nforward_claims = { sub = \"x-user-id\" }"
+            )
+        ))
+        .unwrap();
+        assert_eq!(c.routes[0].auth, AuthMode::OAuth);
+        let o = &c.oauth_introspection[0];
+        assert_eq!(o.timeout_ms, 500);
+        assert_eq!(o.cache_secs, 60);
+        assert_eq!(o.consumer_claim, "sub");
+        assert_eq!(o.auth_method, IntrospectionAuthMethod::ClientSecretBasic);
+        assert_eq!(o.audience, ["orders"]);
+        // It survives a round trip, as the admin API saves it.
+        let text = c.to_toml().unwrap();
+        assert!(text.contains("auth = \"oauth\""), "{text}");
+        let again = Config::from_toml(&text).unwrap();
+        assert_eq!(again.oauth_introspection, c.oauth_introspection);
+        assert_eq!(again.routes[0].oauth_introspection, "kc");
+        bad(
+            format!("{base}{up}{}{kc}", route("auth = \"oauth\"")),
+            "names no oauth_introspection endpoint",
+        );
+        bad(
+            format!(
+                "{base}{up}{}{kc}",
+                route("auth = \"oauth\"\noauth_introspection = \"nope\"")
+            ),
+            "unknown oauth_introspection 'nope'",
+        );
+        bad(
+            format!("{base}{up}{}{kc}", route("oauth_introspection = \"kc\"")),
+            "does not use auth = \"oauth\"",
+        );
+        bad(
+            format!("{base}{up}{}{kc}{kc}", route("")),
+            "oauth_introspection 'kc' is defined twice",
+        );
+        bad(
+            format!("{base}{up}{}{}", route(""), svc("kc", "ftp://x", "")),
+            "oauth_introspection 'kc' url",
+        );
+        bad(
+            format!("{base}{up}{}{}", route(""), svc("kc", "not a url", "")),
+            "oauth_introspection 'kc' url",
+        );
+        bad(
+            format!(
+                "{base}{up}{}{}",
+                route(""),
+                svc("kc", "https://a.example.com/i", "")
+                    .replace("client_id = \"gw\"", "client_id = \"\"")
+            ),
+            "needs a client_id",
+        );
+        bad(
+            format!(
+                "{base}{up}{}{}",
+                route(""),
+                svc("kc", "https://a.example.com/i", "").replace(
+                    "client_secret_file = \"/run/secrets/kc\"",
+                    "client_secret_file = \"\""
+                )
+            ),
+            "needs client_secret_file",
+        );
+        bad(
+            format!(
+                "{base}{up}{}{}",
+                route(""),
+                svc("kc", "https://a.example.com/i", "").replace("/run/secrets/kc", "secret:NOPE")
+            ),
+            "add NOPE to [secrets.env]",
+        );
+        // No inline secret, and no "allow" on failure.
+        bad(
+            format!(
+                "{base}{up}{}{}",
+                route(""),
+                svc("kc", "https://a.example.com/i", "client_secret = \"x\"")
+            ),
+            "client_secret",
+        );
+        bad(
+            format!(
+                "{base}{up}{}{}",
+                route(""),
+                svc("kc", "https://a.example.com/i", "failure_mode = \"allow\"")
+            ),
+            "failure_mode",
+        );
+        bad(
+            format!(
+                "{base}{up}{}{}",
+                route(""),
+                svc("kc", "https://a.example.com/i", "auth_method = \"none\"")
+            ),
+            "auth_method",
         );
     }
 

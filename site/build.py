@@ -41,6 +41,7 @@ PAGES = [
     ("plugins.md", "WebAssembly plugins", ("readme", "WebAssembly plugins")),
     ("secrets.md", "Secrets from Vault and KMS", ("file", "docs/SECRETS.md")),
     ("ext-auth.md", "External authorization", ("readme", "External authorization")),
+    ("oauth-introspection.md", "OAuth token introspection", ("readme", "OAuth token introspection")),
     ("signed-requests.md", "Signed requests", ("readme", "Signed requests")),
     ("responses.md", "Gateway responses", ("readme", "Gateway responses")),
     None,

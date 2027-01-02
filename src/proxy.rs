@@ -1434,6 +1434,63 @@ impl ProxyHttp for Gateway {
             }
         }
 
+        if route.auth == AuthMode::OAuth {
+            let Some(svc) = rt.route_oauth[index].clone() else {
+                return self
+                    .respond_json(
+                        session,
+                        ctx,
+                        500,
+                        "internal_error",
+                        "the route's oauth_introspection endpoint is missing",
+                        &[],
+                    )
+                    .await;
+            };
+            let header = session
+                .req_header()
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            match svc.check(crate::jwt::bearer(header)).await {
+                crate::introspect::Outcome::Allow(t) => {
+                    rate_who = Some(format!("oauth:{}:{}", svc.name(), t.consumer));
+                    ctx.consumer = Some(t.consumer.clone());
+                    ctx.consumer_auth = Some(format!("oauth:{}", svc.name()));
+                    ctx.plugin = Some(svc.action(&t));
+                }
+                crate::introspect::Outcome::Refuse(r) => {
+                    if r.consumer.is_some() {
+                        ctx.consumer = r.consumer;
+                        ctx.consumer_auth = Some(format!("oauth:{}", svc.name()));
+                    }
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            r.status,
+                            r.error,
+                            r.message,
+                            &[("www-authenticate", r.challenge)],
+                        )
+                        .await;
+                }
+                crate::introspect::Outcome::Unavailable(_why) => {
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            503,
+                            "auth_unavailable",
+                            "the token introspection endpoint could not be reached",
+                            &[],
+                        )
+                        .await;
+                }
+            }
+        }
+
         let caller_limit = consumer_limit.or(rt.route_limits[index]);
         if caller_limit.is_some() || route.total_rate_limit.is_some() {
             let key = caller_limit.map(|_| {

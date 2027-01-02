@@ -6188,3 +6188,383 @@ address = "127.0.0.1:{dead}"
         200
     );
 }
+
+/// A stand-in OAuth 2.0 introspection endpoint (RFC 7662). Keeps every
+/// request it gets (head and form body) and answers by the form's token:
+/// `alice` and `bob` are active with every scope the tests need, `carol`
+/// lacks `orders:read`, `svc` names only a `client_id`, `expired` has an
+/// `exp` long gone, `slow` is active after 2 seconds, and any other token
+/// is inactive. A request without the gateway's client credentials (Basic,
+/// or in the body) gets 401.
+fn start_introspection_server() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let log = Arc::clone(&log);
+            thread::spawn(move || serve_introspection(stream, &log));
+        }
+    });
+    (port, seen)
+}
+
+/// The client secret the introspection tests' gateway reads from a file.
+const OAUTH_SECRET: &str = "test-client-secret";
+
+fn serve_introspection(mut s: TcpStream, log: &std::sync::Mutex<Vec<String>>) {
+    use base64::Engine as _;
+    let basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("gateway:{OAUTH_SECRET}"))
+    );
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let (end, len) = loop {
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..p]).to_string();
+                let len: usize = echoed(&head, "content-length")
+                    .pop()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if buf.len() >= p + 4 + len {
+                    break (p + 4, len);
+                }
+            }
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        };
+        let req = String::from_utf8_lossy(&buf[..end + len]).to_string();
+        buf.drain(..end + len);
+        log.lock().unwrap().push(req.clone());
+        let body = &req[end..];
+        let form = |name: &str| {
+            body.split('&')
+                .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
+                .unwrap_or("")
+                .to_string()
+        };
+        let signed_in = echoed(&req[..end], "authorization") == [basic.clone()]
+            || (form("client_id") == "gateway" && form("client_secret") == OAUTH_SECRET);
+        let answer = if !signed_in {
+            (401, r#"{"error":"invalid_client"}"#.to_string())
+        } else {
+            let json = match form("token").as_str() {
+                "alice" | "bob" => format!(
+                    r#"{{"active":true,"sub":"{}","scope":"orders:read profile","aud":["orders-api"],"exp":4000000000,"iat":1700000000}}"#,
+                    form("token")
+                ),
+                "carol" => r#"{"active":true,"sub":"carol","scope":"profile","aud":"orders-api"}"#.to_string(),
+                "svc" => r#"{"active":true,"client_id":"svc-1","scope":"orders:read","aud":"orders-api"}"#.to_string(),
+                "expired" => r#"{"active":true,"sub":"dave","scope":"orders:read","aud":"orders-api","exp":1000}"#.to_string(),
+                "slow" => {
+                    thread::sleep(Duration::from_secs(2));
+                    r#"{"active":true,"sub":"slow","scope":"orders:read","aud":"orders-api"}"#.to_string()
+                }
+                _ => r#"{"active":false}"#.to_string(),
+            };
+            (200, json)
+        };
+        let resp = format!(
+            "HTTP/1.1 {} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            answer.0,
+            answer.1.len(),
+            answer.1
+        );
+        if s.write_all(resp.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn oauth_introspection_core() {
+    oauth_introspection("core");
+}
+
+#[test]
+fn oauth_introspection_pingora() {
+    oauth_introspection("pingora");
+}
+
+fn oauth_introspection(engine: &str) {
+    let (idp, seen) = start_introspection_server();
+    let down = free_port();
+    let dir = std::env::temp_dir().join(format!("dwarpal-oauth-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = TempDir(dir.clone());
+    let secret = dir.join("client-secret");
+    std::fs::write(&secret, format!("{OAUTH_SECRET}\n")).unwrap();
+    let secret = secret.display();
+    let extra = format!(
+        r#"
+[[route]]
+name = "oauth"
+path_prefix = "/oauth"
+upstream = "echo"
+auth = "oauth"
+oauth_introspection = "kc"
+
+[[route]]
+name = "oauth-limited"
+path_prefix = "/limited"
+upstream = "echo"
+auth = "oauth"
+oauth_introspection = "kc"
+rate_limit = {{ requests_per_second = 0.01, burst = 2 }}
+
+[[route]]
+name = "oauth-cached"
+path_prefix = "/cached"
+upstream = "echo"
+auth = "oauth"
+oauth_introspection = "kc-cached"
+
+[[route]]
+name = "oauth-profile"
+path_prefix = "/profile"
+upstream = "echo"
+auth = "oauth"
+oauth_introspection = "kc"
+cache = {{ ttl_secs = 60 }}
+
+[[route]]
+name = "oauth-down"
+path_prefix = "/down"
+upstream = "echo"
+auth = "oauth"
+oauth_introspection = "down"
+
+[[route]]
+name = "oauth-slow"
+path_prefix = "/slow"
+upstream = "echo"
+auth = "oauth"
+oauth_introspection = "quick"
+
+[[oauth_introspection]]
+name = "kc"
+url = "http://127.0.0.1:{idp}/introspect"
+client_id = "gateway"
+client_secret_file = "{secret}"
+audience = "orders-api"
+required_scopes = ["orders:read"]
+forward_claims = {{ sub = "x-user-id", scope = "x-scopes" }}
+cache_secs = 0
+
+[[oauth_introspection]]
+name = "kc-cached"
+url = "http://127.0.0.1:{idp}/cached-introspect"
+client_id = "gateway"
+client_secret_file = "{secret}"
+auth_method = "client_secret_post"
+cache_secs = 60
+
+[[oauth_introspection]]
+name = "down"
+url = "http://127.0.0.1:{down}/introspect"
+client_id = "gateway"
+client_secret_file = "{secret}"
+
+[[oauth_introspection]]
+name = "quick"
+url = "http://127.0.0.1:{idp}/introspect"
+client_id = "gateway"
+client_secret_file = "{secret}"
+timeout_ms = 300
+"#
+    );
+    let backend = start_echo_backend();
+    let gw = start_gateway_with(engine, backend, free_port(), &extra);
+    let p = gw.port;
+    let calls = |path: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with(&format!("POST {path} HTTP/1.1\r\n")))
+            .count()
+    };
+
+    // Allowed: the token's sub and scope reach the upstream in place of
+    // the client's own copies, and sub names the consumer.
+    let r = request(
+        p,
+        "GET",
+        "/oauth/orders",
+        &[
+            ("authorization", "Bearer alice"),
+            ("x-user-id", "999"),
+            ("x-scopes", "admin"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{engine}: {}", r.body);
+    assert_eq!(echoed(&r.body, "x-user-id"), ["alice"], "{}", r.body);
+    assert_eq!(
+        echoed(&r.body, "x-scopes"),
+        ["orders:read profile"],
+        "{}",
+        r.body
+    );
+    assert_eq!(echoed(&r.body, "x-consumer-name"), ["alice"], "{}", r.body);
+    assert_eq!(
+        echoed(&r.body, "x-consumer-auth"),
+        ["oauth:kc"],
+        "{}",
+        r.body
+    );
+    // The endpoint got a form POST with the token and the gateway's Basic
+    // credentials.
+    let req = seen.lock().unwrap().last().unwrap().clone();
+    assert!(req.starts_with("POST /introspect HTTP/1.1\r\n"), "{req}");
+    assert_eq!(
+        echoed(&req, "content-type"),
+        ["application/x-www-form-urlencoded"],
+        "{req}"
+    );
+    assert!(
+        req.ends_with("\r\n\r\ntoken=alice&token_type_hint=access_token"),
+        "{req}"
+    );
+    assert!(!req.contains(OAUTH_SECRET), "{req}");
+
+    // A client_id-only answer (a client credentials token) names that
+    // client.
+    let r = request(p, "GET", "/oauth/x", &[("authorization", "Bearer svc")]).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(echoed(&r.body, "x-consumer-name"), ["svc-1"], "{}", r.body);
+    assert!(echoed(&r.body, "x-user-id").is_empty(), "{}", r.body);
+
+    // Inactive: 401 with the RFC 6750 challenge. The token is form-encoded.
+    let r = request(p, "GET", "/oauth/x", &[("authorization", "Bearer a+b/c=")]).unwrap();
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(
+        r.header("www-authenticate"),
+        Some("Bearer error=\"invalid_token\"")
+    );
+    assert!(r.body.contains("unauthorized"), "{}", r.body);
+    let req = seen.lock().unwrap().last().unwrap().clone();
+    assert!(
+        req.ends_with("token=a%2Bb%2Fc%3D&token_type_hint=access_token"),
+        "{req}"
+    );
+    // Expired, though the endpoint said active.
+    let r = request(p, "GET", "/oauth/x", &[("authorization", "Bearer expired")]).unwrap();
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert!(r.body.contains("expired"), "{}", r.body);
+    // No token: 401, asked of no one.
+    let before = calls("/introspect");
+    let r = request(p, "GET", "/oauth/x", &[]).unwrap();
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.header("www-authenticate"), Some("Bearer"));
+    assert_eq!(calls("/introspect"), before);
+
+    // A scope short: 403 insufficient_scope naming what is needed.
+    let r = request(p, "GET", "/oauth/x", &[("authorization", "Bearer carol")]).unwrap();
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(
+        r.header("www-authenticate"),
+        Some("Bearer error=\"insufficient_scope\", scope=\"orders:read\"")
+    );
+
+    // The route's rate limit counts each consumer on its own.
+    for i in 0..2 {
+        let r = request(p, "GET", "/limited", &[("authorization", "Bearer alice")]).unwrap();
+        assert_eq!(r.status, 200, "request {i}: {}", r.body);
+    }
+    let r = request(p, "GET", "/limited", &[("authorization", "Bearer alice")]).unwrap();
+    assert_eq!(r.status, 429, "{}", r.body);
+    let r = request(p, "GET", "/limited", &[("authorization", "Bearer bob")]).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(echoed(&r.body, "x-consumer-name"), ["bob"], "{}", r.body);
+
+    // Cached answers, active and inactive: the endpoint is asked once per
+    // token. client_secret_post puts the credentials in the body.
+    for _ in 0..3 {
+        let r = request(p, "GET", "/cached/a", &[("authorization", "Bearer alice")]).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(echoed(&r.body, "x-consumer-name"), ["alice"], "{}", r.body);
+    }
+    assert_eq!(calls("/cached-introspect"), 1);
+    let req = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.starts_with("POST /cached-introspect "))
+        .unwrap()
+        .clone();
+    assert!(echoed(&req, "authorization").is_empty(), "{req}");
+    assert!(
+        req.ends_with(&format!(
+            "token=alice&token_type_hint=access_token&client_id=gateway&client_secret={OAUTH_SECRET}"
+        )),
+        "{req}"
+    );
+    for _ in 0..2 {
+        let r = request(p, "GET", "/cached/a", &[("authorization", "Bearer nope")]).unwrap();
+        assert_eq!(r.status, 401, "{}", r.body);
+    }
+    assert_eq!(calls("/cached-introspect"), 2);
+
+    // The route's response cache keeps answers per consumer: bob never
+    // gets alice's.
+    let r = request(
+        p,
+        "GET",
+        "/profile/me",
+        &[("authorization", "Bearer alice")],
+    )
+    .unwrap();
+    assert_eq!(echoed(&r.body, "x-user-id"), ["alice"], "{}", r.body);
+    let r = request(
+        p,
+        "GET",
+        "/profile/me",
+        &[("authorization", "Bearer alice")],
+    )
+    .unwrap();
+    assert_eq!(echoed(&r.body, "x-user-id"), ["alice"], "{}", r.body);
+    assert_eq!(r.header("x-cache"), Some("HIT"), "{}", r.body);
+    let r = request(p, "GET", "/profile/me", &[("authorization", "Bearer bob")]).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(echoed(&r.body, "x-user-id"), ["bob"], "{}", r.body);
+    assert_ne!(r.header("x-cache"), Some("HIT"), "{}", r.body);
+
+    // The endpoint is down: 503, never through.
+    let r = request(p, "GET", "/down", &[("authorization", "Bearer alice")]).unwrap();
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(r.body.contains("auth_unavailable"), "{}", r.body);
+
+    // Too slow: 503 after timeout_ms, not after the endpoint's 2 seconds.
+    let t = Instant::now();
+    let r = request(p, "GET", "/slow", &[("authorization", "Bearer slow")]).unwrap();
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(
+        t.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        t.elapsed()
+    );
+
+    let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+    for line in [
+        // alice, svc, four on /limited (the 429 came after the check),
+        // alice twice and bob on /profile.
+        "dwarpal_oauth_introspection_active_total{service=\"kc\"} 9",
+        // a+b/c=, expired, carol (a request without a token asks no one).
+        "dwarpal_oauth_introspection_inactive_total{service=\"kc\"} 3",
+        "dwarpal_oauth_introspection_active_total{service=\"kc-cached\"} 3",
+        "dwarpal_oauth_introspection_inactive_total{service=\"kc-cached\"} 2",
+        "dwarpal_oauth_introspection_cache_hits_total{service=\"kc-cached\"} 3",
+        "dwarpal_oauth_introspection_cache_hits_total{service=\"kc\"} 0",
+        "dwarpal_oauth_introspection_errors_total{service=\"down\"} 1",
+        "dwarpal_oauth_introspection_errors_total{service=\"quick\"} 1",
+        "dwarpal_oauth_introspection_duration_seconds_count{service=\"kc\"} 12",
+        "dwarpal_oauth_introspection_duration_seconds_count{service=\"kc-cached\"} 2",
+    ] {
+        assert!(m.contains(line), "{engine}: missing {line}\n{m}");
+    }
+}
