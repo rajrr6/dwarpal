@@ -6950,3 +6950,633 @@ groups = ["contractors"]
         .unwrap();
     assert!(denied >= 3, "{m}");
 }
+
+const HMAC_SECRET: &str = "a-shared-hmac-secret-of-32-bytes-or-more";
+
+/// The headers a draft-cavage client sends for a request signed at `at`:
+/// `date`, `digest` with a body, and `authorization`. `host` is signed
+/// when given.
+fn hmac_headers(
+    method: &str,
+    target: &str,
+    host: Option<&str>,
+    at: i64,
+    body: Option<&[u8]>,
+    secret: &str,
+    algorithm: &str,
+) -> Vec<(String, String)> {
+    use dwarpal::hmacauth as h;
+    let mut values = std::collections::HashMap::new();
+    let mut list = vec!["(request-target)".to_string()];
+    if let Some(host) = host {
+        list.push("host".into());
+        values.insert("host", host.to_string());
+    }
+    list.push("date".into());
+    values.insert("date", h::http_date(at));
+    if let Some(b) = body {
+        list.push("digest".into());
+        values.insert("digest", h::digest_header(b));
+    }
+    let text = h::signing_string(&list, method, target, &|n| values.get(n).cloned()).unwrap();
+    let alg = if algorithm == "hmac-sha512" {
+        h::Algorithm::Sha512
+    } else {
+        h::Algorithm::Sha256
+    };
+    let sig = h::sign(alg, secret.as_bytes(), &text);
+    let mut out: Vec<(String, String)> = values
+        .into_iter()
+        .filter(|(k, _)| *k != "host")
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    out.push((
+        "authorization".into(),
+        format!(
+            "Signature keyId=\"ci\",algorithm=\"{algorithm}\",headers=\"{}\",signature=\"{sig}\"",
+            list.join(" ")
+        ),
+    ));
+    out
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+#[test]
+fn hmac_signed_requests_core() {
+    hmac_signed_requests("core");
+}
+
+#[test]
+fn hmac_signed_requests_pingora() {
+    hmac_signed_requests("pingora");
+}
+
+fn hmac_signed_requests(engine: &str) {
+    let dir = std::env::temp_dir().join(format!("dwarpal-hmac-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = dir.join("ci-secret");
+    std::fs::write(&secret, format!("{HMAC_SECRET}\n")).unwrap();
+    let (bodies, _) = start_body_backend(Duration::ZERO);
+    let (collector, log_got) = start_log_collector(false);
+    let extra = format!(
+        r#"
+[[log_sink]]
+name = "hmac-log"
+kind = "http"
+url = "http://127.0.0.1:{collector}/ingest"
+routes = ["signed"]
+flush_ms = 100
+
+[[upstream]]
+name = "bodies"
+targets = ["127.0.0.1:{bodies}"]
+health_check_interval_secs = 0
+
+[[route]]
+name = "signed"
+path_prefix = "/signed"
+upstream = "echo"
+auth = "hmac"
+allow_groups = ["deploy"]
+
+[[route]]
+name = "signed-body"
+path_prefix = "/signed-body"
+upstream = "bodies"
+auth = "hmac"
+hmac_validate_body = true
+max_body_bytes = 4096
+
+[[route]]
+name = "relayed"
+path_prefix = "/relayed"
+upstream = "echo"
+auth = "hmac"
+forward_credentials = true
+clock_skew_secs = 60
+
+[[hmac_credential]]
+name = "ci-bot"
+key_id = "ci"
+secret_file = "{secret}"
+groups = ["deploy"]
+"#,
+        secret = secret.display()
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let send = |method: &str, target: &str, headers: &[(String, String)], body: &str| {
+        let h: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        request_with_body(gw.port, method, target, &h, body).unwrap()
+    };
+    let challenge = "Signature realm=\"signed\",headers=\"(request-target) date\"";
+    let now = now_secs();
+
+    // Signed with either algorithm: through, as the consumer, without the
+    // signature going upstream.
+    for (i, alg) in ["hmac-sha256", "hmac-sha512"].iter().enumerate() {
+        let target = format!("/signed/deploy?n={i}");
+        let h = hmac_headers(
+            "GET",
+            &target,
+            Some("localhost"),
+            now,
+            None,
+            HMAC_SECRET,
+            alg,
+        );
+        let r = send("GET", &target, &h, "");
+        assert_eq!(r.status, 200, "{engine} {alg}: {}", r.body);
+        assert_eq!(echoed(&r.body, "x-consumer-name"), ["ci-bot"], "{}", r.body);
+        assert_eq!(echoed(&r.body, "x-consumer-auth"), ["hmac"], "{}", r.body);
+        assert!(echoed(&r.body, "authorization").is_empty(), "{}", r.body);
+    }
+
+    // The same request again: a replay.
+    let h = hmac_headers(
+        "GET",
+        "/signed/once",
+        None,
+        now,
+        None,
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    assert_eq!(send("GET", "/signed/once", &h, "").status, 200);
+    let r = send("GET", "/signed/once", &h, "");
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert!(r.body.contains("already used"), "{}", r.body);
+    assert_eq!(r.header("www-authenticate"), Some(challenge));
+
+    // A wrong secret, another path than signed, a stale or future date,
+    // hmac-sha1, and no signature at all: 401 with the challenge.
+    let wrong = hmac_headers(
+        "GET",
+        "/signed/a",
+        None,
+        now,
+        None,
+        "not-the-secret-at-all-not-at-all",
+        "hmac-sha256",
+    );
+    let moved = hmac_headers(
+        "GET",
+        "/signed/a",
+        None,
+        now + 1,
+        None,
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    let stale = hmac_headers(
+        "GET",
+        "/signed/b",
+        None,
+        now - 3600,
+        None,
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    let future = hmac_headers(
+        "GET",
+        "/signed/c",
+        None,
+        now + 3600,
+        None,
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    let sha1 = hmac_headers(
+        "GET",
+        "/signed/d",
+        None,
+        now,
+        None,
+        HMAC_SECRET,
+        "hmac-sha1",
+    );
+    for (target, h, why) in [
+        ("/signed/a", wrong, "does not match"),
+        ("/signed/elsewhere", moved, "does not match"),
+        ("/signed/b", stale, "too far from now"),
+        ("/signed/c", future, "too far from now"),
+        ("/signed/d", sha1, "hmac-sha1 is not accepted"),
+        ("/signed/e", Vec::new(), "needs an Authorization: Signature"),
+    ] {
+        let r = send("GET", target, &h, "");
+        assert_eq!(r.status, 401, "{engine} {target}: {}", r.body);
+        assert!(r.body.contains(why), "{target}: {}", r.body);
+        assert_eq!(r.header("www-authenticate"), Some(challenge), "{target}");
+    }
+    // The route's own skew: 60 s.
+    let h = hmac_headers(
+        "GET",
+        "/relayed",
+        None,
+        now - 120,
+        None,
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    assert_eq!(send("GET", "/relayed", &h, "").status, 401);
+
+    // With forward_credentials the signature goes upstream.
+    let h = hmac_headers(
+        "GET",
+        "/relayed",
+        None,
+        now,
+        None,
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    let r = send("GET", "/relayed", &h, "");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let sent = &h.iter().find(|(k, _)| k == "authorization").unwrap().1;
+    assert_eq!(
+        echoed(&r.body, "authorization"),
+        std::slice::from_ref(sent),
+        "{}",
+        r.body
+    );
+
+    // A checked body: the signed digest must match what arrives, and the
+    // body still reaches the upstream whole.
+    let body = r#"{"deploy":"v42"}"#;
+    let h = hmac_headers(
+        "POST",
+        "/signed-body",
+        None,
+        now,
+        Some(body.as_bytes()),
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    let r = send("POST", "/signed-body", &h, body);
+    assert_eq!(r.status, 200, "{engine}: {}", r.body);
+    assert_eq!(r.body, body);
+    let h = hmac_headers(
+        "POST",
+        "/signed-body",
+        None,
+        now + 2,
+        Some(b"{}"),
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    let r = send("POST", "/signed-body", &h, body);
+    assert_eq!(r.status, 401, "{engine}: {}", r.body);
+    assert!(
+        r.body.contains("does not match the signed digest"),
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        r.header("www-authenticate"),
+        Some("Signature realm=\"signed-body\",headers=\"(request-target) date digest\"")
+    );
+    // The digest must be signed there.
+    let h = hmac_headers(
+        "POST",
+        "/signed-body",
+        None,
+        now + 3,
+        None,
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    let r = send("POST", "/signed-body", &h, body);
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert!(r.body.contains("must cover digest"), "{}", r.body);
+
+    // Over HTTP/2, with the body in two frames.
+    let h2 = |method: &'static str, target: &str, at: i64, body: Option<&[u8]>| {
+        let h = hmac_headers(method, target, None, at, body, HMAC_SECRET, "hmac-sha256");
+        let h: Vec<(&'static str, String)> = h
+            .into_iter()
+            .map(|(k, v)| -> (&'static str, String) { (Box::leak(k.into_boxed_str()), v) })
+            .collect();
+        (method, target.to_string(), h, body.map(<[u8]>::to_vec))
+    };
+    let (_, r) = h2_requests(
+        gw.tls_port,
+        vec![
+            h2("GET", "/signed/h2", now + 4, None),
+            h2("POST", "/signed-body/h2", now + 4, Some(body.as_bytes())),
+        ],
+    );
+    assert_eq!(
+        r[0].status,
+        200,
+        "{engine}: {}",
+        String::from_utf8_lossy(&r[0].body)
+    );
+    assert_eq!(
+        r[1].status,
+        200,
+        "{engine}: {}",
+        String::from_utf8_lossy(&r[1].body)
+    );
+    // (Pingora sends a body of unknown length on chunked.)
+    assert!(
+        String::from_utf8_lossy(&r[1].body).contains(body),
+        "{engine}"
+    );
+
+    // Logged as the consumer.
+    let logged = wait_for_paths(&log_got, &["/signed/deploy"]);
+    let e = logged
+        .iter()
+        .find(|e| e["path"] == "/signed/deploy" && e["status"] == 200)
+        .unwrap();
+    assert_eq!(e["consumer"], "ci-bot", "{e}");
+
+    let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+    for series in [
+        "dwarpal_hmac_auth_total{result=\"ok\"}",
+        "dwarpal_hmac_auth_total{result=\"replayed\"}",
+        "dwarpal_hmac_auth_total{result=\"bad_signature\"}",
+        "dwarpal_hmac_auth_total{result=\"stale\"}",
+        "dwarpal_hmac_auth_total{result=\"bad_algorithm\"}",
+        "dwarpal_hmac_auth_total{result=\"missing\"}",
+        "dwarpal_hmac_auth_total{result=\"bad_digest\"}",
+    ] {
+        assert!(metric(&m, series).is_some_and(|n| n > 0), "{series}: {m}");
+    }
+    assert!(
+        m.contains("dwarpal_auth_failed_total{route=\"signed\"}"),
+        "{m}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn terminated_routes_and_maintenance_core() {
+    terminated_routes_and_maintenance("core");
+}
+
+#[test]
+fn terminated_routes_and_maintenance_pingora() {
+    terminated_routes_and_maintenance("pingora");
+}
+
+fn terminated_routes_and_maintenance(engine: &str) {
+    let dir = std::env::temp_dir().join(format!("dwarpal-term-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bypass = dir.join("bypass");
+    let tester = "a-tester-bypass-value-of-32-bytes-at-least";
+    std::fs::write(&bypass, tester).unwrap();
+    let (collector, log_got) = start_log_collector(false);
+    let viewer = "viewer-token-123";
+    let extra = format!(
+        r#"
+[[admin.user]]
+email = "vic@example.com"
+token_sha256 = "{viewer_hash}"
+role = "viewer"
+
+[[log_sink]]
+name = "term-log"
+kind = "http"
+url = "http://127.0.0.1:{collector}/ingest"
+flush_ms = 100
+
+[[route]]
+name = "closed"
+path_prefix = "/closed"
+upstream = "echo"
+[route.terminate]
+retry_after_secs = 30
+allow_ips = ["10.9.9.9"]
+allow_header = {{ name = "x-tester", value_file = "{bypass}" }}
+
+[[route]]
+name = "ops"
+path_prefix = "/ops"
+upstream = "echo"
+[route.terminate]
+allow_ips = ["127.0.0.0/8"]
+
+[[route]]
+name = "gone"
+path_prefix = "/gone"
+upstream = "echo"
+[route.terminate]
+status = 410
+body = "moved to /v2"
+content_type = "text/plain"
+
+[maintenance]
+enabled = false
+"#,
+        viewer_hash = dwarpal::auth::hash_key_hex(viewer),
+        bypass = bypass.display()
+    );
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), &extra);
+    let get = |path: &str, h: &[(&str, &str)]| request(gw.port, "GET", path, h).unwrap();
+
+    // A terminated route answers itself: 503, retry-after, the gateway's
+    // JSON error; the upstream (which echoes the request) never sees it.
+    let r = get("/closed/x", &[]);
+    assert_eq!(r.status, 503, "{engine}: {}", r.body);
+    assert_eq!(r.header("retry-after"), Some("30"));
+    assert!(r.body.contains("\"error\":\"terminated\""), "{}", r.body);
+    assert!(r.body.contains("maintenance"), "{}", r.body);
+    assert!(!r.body.contains("GET /closed"), "{}", r.body);
+    // The tester's header lets a request through, and stays here.
+    let r = get("/closed/x", &[("x-tester", tester)]);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("GET /closed/x"), "{}", r.body);
+    assert!(echoed(&r.body, "x-tester").is_empty(), "{}", r.body);
+    assert_eq!(get("/closed/x", &[("x-tester", "guess")]).status, 503);
+    // So does an address on the list (this client is on loopback).
+    let r = get("/ops", &[]);
+    assert_eq!(r.status, 200, "{}", r.body);
+    // A route's own answer.
+    let r = get("/gone", &[]);
+    assert_eq!(r.status, 410, "{}", r.body);
+    assert_eq!(r.body, "moved to /v2");
+    assert_eq!(r.header("content-type"), Some("text/plain"));
+
+    // Maintenance for the whole gateway, through the admin API: a Viewer
+    // may not, the Owner may; the history says who.
+    let admin = |token: &str, body: &str| {
+        let auth = format!("Bearer {token}");
+        request_with_body(
+            gw.admin,
+            "POST",
+            "/api/maintenance",
+            &[("authorization", auth.as_str())],
+            body,
+        )
+        .unwrap()
+    };
+    assert_eq!(get("/public/x", &[]).status, 200);
+    let r = admin(viewer, r#"{"enabled":true}"#);
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(get("/public/x", &[]).status, 200);
+    let r = admin(ADMIN_TOKEN, r#"{"enabled":true,"retry_after_secs":60}"#);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = get("/public/x", &[]);
+    assert_eq!(r.status, 503, "{engine}: {}", r.body);
+    assert_eq!(r.header("retry-after"), Some("60"));
+    assert!(r.body.contains("terminated"), "{}", r.body);
+    // Also over HTTP/2.
+    let (_, h2) = h2_requests(
+        gw.tls_port,
+        vec![("GET", "/public/h2".to_string(), Vec::new(), None)],
+    );
+    assert_eq!(h2[0].status, 503, "{engine}");
+    // A route with its own terminate keeps it.
+    assert_eq!(get("/closed", &[]).header("retry-after"), Some("30"));
+    // The health check and the admin listener are never terminated.
+    assert_eq!(get("/__dwarpal/health", &[]).status, 200);
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let audit = request(
+        gw.admin,
+        "GET",
+        "/api/audit",
+        &[("authorization", auth.as_str())],
+    )
+    .unwrap();
+    assert_eq!(audit.status, 200);
+    let log: serde_json::Value = serde_json::from_str(&audit.body).unwrap();
+    let log = log.as_array().unwrap();
+    assert!(
+        log.iter()
+            .any(|e| e["action"] == "maintenance_on" && e["ok"] == true),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|e| e["user"] == "vic@example.com" && e["action"] == "denied"),
+        "{log:?}"
+    );
+    // Saved to the config file, so it outlives a restart.
+    let saved = std::fs::read_to_string(&gw.config).unwrap();
+    assert!(
+        saved.contains("[maintenance]") && saved.contains("enabled = true"),
+        "{saved}"
+    );
+    let r = admin(ADMIN_TOKEN, r#"{"enabled":false}"#);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(get("/public/x", &[]).status, 200);
+
+    // Logged as terminated.
+    let wait = Instant::now() + Duration::from_secs(10);
+    loop {
+        let all = shipped(&log_got);
+        let found = |path: &str, status: u16| {
+            all.iter()
+                .any(|e| e["path"] == path && e["status"] == status && e["outcome"] == "terminated")
+        };
+        if found("/public/x", 503) && found("/gone", 410) && found("/closed/x", 503) {
+            break;
+        }
+        assert!(Instant::now() < wait, "{engine}: {all:#?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+    assert!(
+        metric(&m, "dwarpal_terminated_total").is_some_and(|n| n >= 5),
+        "{m}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bot_rules_core() {
+    bot_rules("core");
+}
+
+#[test]
+fn bot_rules_pingora() {
+    bot_rules("pingora");
+}
+
+fn bot_rules(engine: &str) {
+    let extra = r#"
+[[route]]
+name = "guarded"
+path_prefix = "/guarded"
+upstream = "echo"
+[route.bots]
+deny = ["(?i)evilbot", "^Scrapy/"]
+allow = ["^PartnerBot/"]
+block_known = true
+deny_empty = true
+
+[[route]]
+name = "scanned"
+path_prefix = "/scanned"
+upstream = "echo"
+auth = "api_key"
+[route.bots]
+block_known = true
+"#;
+    let gw = start_gateway_with(engine, start_echo_backend(), free_port(), extra);
+    let ua = |path: &str, agent: Option<&str>| {
+        let h: Vec<(&str, &str)> = agent.map(|a| ("user-agent", a)).into_iter().collect();
+        request(gw.port, "GET", path, &h).unwrap()
+    };
+    for agent in [
+        None,
+        Some(""),
+        Some("EvilBot/2.0"),
+        Some("Scrapy/2.11 (+https://scrapy.org)"),
+        Some("sqlmap/1.8#stable (https://sqlmap.org)"),
+        Some("Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)"),
+    ] {
+        let r = ua("/guarded", agent);
+        assert_eq!(r.status, 403, "{engine} {agent:?}: {}", r.body);
+        assert!(r.body.contains("bot_blocked"), "{}", r.body);
+    }
+    // Allow is checked first; generic clients are not on the built-in list.
+    for agent in [
+        "PartnerBot/1.0 (evilbot compatible)",
+        "curl/8.5.0",
+        "python-requests/2.32.3",
+        "Mozilla/5.0 (X11; Linux x86_64) Firefox/130.0",
+    ] {
+        let r = ua("/guarded", Some(agent));
+        assert_eq!(r.status, 200, "{engine} {agent}: {}", r.body);
+    }
+    // Routes without rules take any agent, or none.
+    assert_eq!(ua("/public", None).status, 200);
+    // Bot rules run before sign-in: a scanner gets 403, not 401.
+    assert_eq!(ua("/scanned", Some("Nikto/2.5")).status, 403);
+    assert_eq!(ua("/scanned", Some("curl/8")).status, 401);
+    // Over HTTP/2 too.
+    let (_, r) = h2_requests(
+        gw.tls_port,
+        vec![
+            (
+                "GET",
+                "/guarded/h2".to_string(),
+                vec![("user-agent", "masscan/1.3".to_string())],
+                None,
+            ),
+            (
+                "GET",
+                "/guarded/h2".to_string(),
+                vec![("user-agent", "curl/8".to_string())],
+                None,
+            ),
+        ],
+    );
+    assert_eq!((r[0].status, r[1].status), (403, 200), "{engine}");
+
+    let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+    for reason in ["deny", "known", "empty"] {
+        let series = format!("dwarpal_bot_blocked_total{{reason=\"{reason}\"}}");
+        assert!(metric(&m, &series).is_some_and(|n| n > 0), "{series}: {m}");
+    }
+}

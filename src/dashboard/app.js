@@ -280,10 +280,12 @@ async function loadConfig() {
     cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : "") + (r.idempotency ? " · idempotency keys" + (r.idempotency.required ? " (required)" : "") : "") + (r.grpc_web ? " · gRPC-Web" : "") + (r.grpc_json ? " · JSON to gRPC" : ""));
     cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : "") + (r.ext_auth ? " (" + r.ext_auth + ")" : "") + (r.oauth_introspection ? " (" + r.oauth_introspection + ")" : "")
       + (r.auth === "basic" && r.forward_credentials ? " · passes password on" : "")
+      + (r.auth === "hmac" && r.hmac_validate_body ? " · body digest" : "")
+      + (r.auth === "hmac" && r.forward_credentials ? " · passes signature on" : "")
       + (r.allow_groups && r.allow_groups.length ? " · groups " + r.allow_groups.join(", ") : "")
       + (r.deny_groups && r.deny_groups.length ? " · not " + r.deny_groups.join(", ") : ""));
     cell(tr, limitText(r.rate_limit));
-    const shaped = [window.dwarpalShaping ? window.dwarpalShaping.summary(r) : "",
+    const shaped = [guardSummary(r), window.dwarpalShaping ? window.dwarpalShaping.summary(r) : "",
       window.dwarpalOpenApi ? window.dwarpalOpenApi.summary(r) : ""].filter(Boolean).join(", ");
     cell(tr, shaped || "–", shaped ? "" : "muted");
     if (r.kubernetes) {
@@ -376,6 +378,75 @@ async function loadConfig() {
     cell(tr, u.groups.length ? u.groups.join(", ") : "–", u.groups.length ? "" : "muted");
     cell(tr, limitText(u.rate_limit) || "route's limit");
   });
+  fill($("#t-hmac-list tbody"), (c.hmac_credentials || []).filter((k) => servesProject(k.routes)), (tr, k) => {
+    cell(tr, k.name);
+    cell(tr, k.key_id);
+    cell(tr, k.routes.length ? k.routes.join(", ") : "all hmac routes");
+    cell(tr, k.groups.length ? k.groups.join(", ") : "–", k.groups.length ? "" : "muted");
+    cell(tr, limitText(k.rate_limit) || "route's limit");
+  });
+}
+
+// What a route's [route.terminate] and [route.bots] do, in a few words.
+function guardSummary(r) {
+  const s = [];
+  if (r.terminate) s.push("terminated (" + (r.terminate.status || 503) + ")");
+  if (r.bots) {
+    const b = r.bots;
+    const parts = [(b.deny || []).length ? (b.deny.length + " denied") : "", b.block_known ? "known bots" : "", b.deny_empty ? "no empty agent" : ""].filter(Boolean);
+    s.push("bots: " + (parts.join(", ") || "allow list only"));
+  }
+  return s.join(", ");
+}
+
+const lines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
+
+$("#route-form").addEventListener("reset", () => {
+  $("#route-guard [data-guard-summary]").textContent = "";
+  $("#route-guard").open = false;
+});
+
+function fillGuard(f, r) {
+  const t = r.terminate || null;
+  el(f, "term").checked = !!t;
+  el(f, "term_status").value = t && t.status ? t.status : "";
+  el(f, "term_retry").value = t && t.retry_after_secs ? t.retry_after_secs : "";
+  el(f, "term_allow_ips").value = t ? (t.allow_ips || []).join(", ") : "";
+  el(f, "term_body").value = t && t.body ? t.body : "";
+  el(f, "term_content_type").value = t && t.content_type ? t.content_type : "";
+  el(f, "term_header").value = t && t.allow_header ? t.allow_header.name : "";
+  const b = r.bots || {};
+  el(f, "bots_deny").value = (b.deny || []).join("\n");
+  el(f, "bots_allow").value = (b.allow || []).join("\n");
+  el(f, "bots_known").checked = !!b.block_known;
+  el(f, "bots_empty").checked = !!b.deny_empty;
+  const s = guardSummary(r);
+  $("#route-guard [data-guard-summary]").textContent = s ? "· " + s : "";
+  $("#route-guard").open = !!s;
+}
+
+// Puts the form's terminate and bot settings on `route`. A bypass header
+// keeps its value_file on the gateway (the API never shows it).
+function readGuard(f, route) {
+  delete route.terminate;
+  delete route.bots;
+  if (el(f, "term").checked) {
+    const t = {};
+    if (el(f, "term_status").value !== "") t.status = Number(el(f, "term_status").value);
+    if (el(f, "term_retry").value !== "") t.retry_after_secs = Number(el(f, "term_retry").value);
+    const ips = list(el(f, "term_allow_ips").value);
+    if (ips.length) t.allow_ips = ips;
+    if (el(f, "term_body").value !== "") t.body = el(f, "term_body").value;
+    if (el(f, "term_content_type").value.trim()) t.content_type = el(f, "term_content_type").value.trim();
+    if (el(f, "term_header").value.trim()) t.allow_header = { name: el(f, "term_header").value.trim() };
+    route.terminate = t;
+  }
+  const b = { deny: lines(el(f, "bots_deny").value), allow: lines(el(f, "bots_allow").value), block_known: el(f, "bots_known").checked, deny_empty: el(f, "bots_empty").checked };
+  if (b.deny.length || b.allow.length || b.block_known || b.deny_empty) {
+    for (const k of ["deny", "allow"]) if (!b[k].length) delete b[k];
+    for (const k of ["block_known", "deny_empty"]) if (!b[k]) delete b[k];
+    route.bots = b;
+  }
 }
 
 async function remove(kind, name) {
@@ -408,6 +479,9 @@ function editRoute(r) {
   el(f, "deny_groups").value = (r.deny_groups || []).join(", ");
   el(f, "realm").value = r.realm || "";
   el(f, "forward_credentials").checked = !!r.forward_credentials;
+  el(f, "hmac_validate_body").checked = !!r.hmac_validate_body;
+  el(f, "clock_skew_secs").value = r.clock_skew_secs || "";
+  fillGuard(f, r);
   if (window.dwarpalShaping) window.dwarpalShaping.fill(r);
   if (window.dwarpalOpenApi) window.dwarpalOpenApi.fill(r);
   const cn = r.canary || {};
@@ -430,7 +504,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  for (const k of ["host", "rate_limit", "jwt_issuers", "ext_auth", "oauth_introspection", "allow_ips", "deny_ips", "allow_groups", "deny_groups", "realm", "forward_credentials", "project", "canary", "mirror", "idempotency"]) delete orig[k];
+  for (const k of ["host", "rate_limit", "jwt_issuers", "ext_auth", "oauth_introspection", "allow_ips", "deny_ips", "allow_groups", "deny_groups", "realm", "forward_credentials", "hmac_validate_body", "clock_skew_secs", "project", "canary", "mirror", "idempotency"]) delete orig[k];
   const origIdem = f._orig && f._orig.name === name ? f._orig.idempotency : null;
   const route = {
     ...orig,
@@ -449,11 +523,16 @@ $("#route-form").addEventListener("submit", async (e) => {
     const v = list(el(f, k).value);
     if (v.length) route[k] = v;
   }
-  // Basic settings only go with basic auth, which the gateway checks.
-  if (route.auth === "basic") {
+  // Basic and HMAC settings only go with those, which the gateway checks.
+  if (route.auth === "basic" || route.auth === "hmac") {
     if (el(f, "realm").value.trim()) route.realm = el(f, "realm").value.trim();
     if (el(f, "forward_credentials").checked) route.forward_credentials = true;
   }
+  if (route.auth === "hmac") {
+    if (el(f, "hmac_validate_body").checked) route.hmac_validate_body = true;
+    if (el(f, "clock_skew_secs").value !== "") route.clock_skew_secs = Number(el(f, "clock_skew_secs").value);
+  }
+  readGuard(f, route);
   const l = limitFrom(f);
   if (l) route.rate_limit = l;
   if (window.dwarpalShaping) window.dwarpalShaping.read(route);

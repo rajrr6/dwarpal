@@ -45,6 +45,15 @@ pub struct Runtime {
     /// refresh, key edit, certificate renewal, cluster sync) keeps the
     /// cache of checked passwords.
     pub basic: Arc<crate::auth::BasicStore>,
+    /// Key ids and secrets for `auth = "hmac"` routes. The replay cache is
+    /// in [`Shared`], so it outlives reloads.
+    pub hmac: crate::hmacauth::Store,
+    /// What terminates each route (its `[route.terminate]` or
+    /// `[maintenance]`), by route index; `None` for a route that passes.
+    pub terminate: Vec<Option<Arc<crate::terminate::Terminator>>>,
+    /// Each route's bot rules, by route index; `None` for a route without
+    /// any.
+    pub bots: Vec<Option<crate::bots::Bots>>,
     /// Every `[[ext_auth]]` service, in config order.
     pub ext_auth: Vec<Arc<crate::extauth::Service>>,
     /// Each route's ext_auth service, by route index; `None` for a route
@@ -233,12 +242,26 @@ impl Runtime {
             .map(|p| crate::iplist::Block::parse(p))
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
+        let hmac = crate::hmacauth::Store::new(&cfg.hmac_credentials, cfg.hmac_auth.as_ref())?;
+        let terminate = crate::terminate::build_all(&cfg.routes, cfg.maintenance.as_ref())?;
+        let bots = cfg
+            .routes
+            .iter()
+            .map(|r| match &r.bots {
+                Some(b) => crate::bots::Bots::build(b)
+                    .map_err(|e| std::io::Error::other(format!("route '{}' {e}", r.name))),
+                None => Ok(None),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let log_sinks = crate::logship::Sinks::build(
             &cfg.log_sinks,
             &cfg.routes,
             previous.map(|p| &p.log_sinks),
         )?;
         let rt = Runtime {
+            hmac,
+            terminate,
+            bots,
             ext_auth,
             route_ext_auth,
             oauth_introspection,
@@ -473,6 +496,9 @@ pub struct Shared {
     pub attacks: crate::attacks::Detector,
     /// Idempotency keys and their answers, kept across reloads.
     pub idempotency: Arc<crate::idempotency::Store>,
+    /// Signatures `auth = "hmac"` routes have accepted, against replay;
+    /// kept across reloads.
+    pub hmac_replay: crate::hmacauth::ReplayCache,
     /// The HTTP response cache, kept across reloads.
     pub cache: crate::cache::Store,
     /// Where admin changes are saved. `None` keeps changes in memory only.
@@ -502,6 +528,7 @@ impl Shared {
             slo: crate::slo::Board::default(),
             attacks: crate::attacks::Detector::default(),
             idempotency: Arc::new(crate::idempotency::Store::new()),
+            hmac_replay: crate::hmacauth::ReplayCache::new(),
             cache: crate::cache::Store::new(),
             config_path,
             write_lock: tokio::sync::Mutex::new(()),

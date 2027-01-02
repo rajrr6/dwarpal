@@ -1086,3 +1086,174 @@ async fn oauth_routes_are_route_work_and_the_config_hides_the_client_secret() {
     assert!(!text.contains("very-secret-client-value"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn maintenance_is_for_owners_and_admins_and_the_config_hides_secrets() {
+    let dir = std::env::temp_dir().join(format!("dwarpal-roles-maint-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bypass = dir.join("bypass");
+    std::fs::write(&bypass, "a-bypass-value-that-is-32-bytes-long").unwrap();
+    let other = dir.join("other");
+    std::fs::write(&other, "another-bypass-value-of-32-bytes-or-more").unwrap();
+    let hmac = dir.join("hmac");
+    std::fs::write(&hmac, "an-hmac-secret-that-is-32-bytes-long!").unwrap();
+    let ada = format!(
+        "[[admin.user]]\nemail = \"ada@example.com\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n",
+        auth::hash_key_hex(&tok("ada"))
+    );
+    let extra = format!(
+        r#"
+[[route]]
+name = "signed"
+path_prefix = "/signed"
+upstream = "pay-up"
+project = "pay"
+auth = "hmac"
+hmac_validate_body = true
+
+[[route]]
+name = "closed"
+path_prefix = "/closed"
+upstream = "pay-up"
+project = "pay"
+[route.terminate]
+retry_after_secs = 30
+allow_header = {{ name = "x-tester", value_file = "{bypass}" }}
+
+[[hmac_credential]]
+name = "ci"
+key_id = "ci-key"
+secret_file = "{hmac}"
+routes = ["signed"]
+
+[[hmac_credential]]
+name = "web-ci"
+key_id = "web-key-id"
+secret_file = "{hmac}"
+routes = ["home"]
+
+[maintenance]
+allow_header = {{ name = "x-ops", value_file = "{bypass}" }}
+"#,
+        bypass = bypass.display(),
+        hmac = hmac.display(),
+    );
+    let cfg = Config::from_toml(&(config(&ada) + &extra)).unwrap();
+    let a = AdminApp::new(Arc::new(Shared::new(Runtime::build(cfg).unwrap(), None)));
+    let on = json!({ "enabled": true, "retry_after_secs": 120 });
+
+    // Only Owners and Admins on every project switch it.
+    for who in ["vic", "ed", "pam", "aud", "sam"] {
+        let r = call(&a, &tok(who), "POST", "/api/maintenance", on.clone()).await;
+        assert_eq!(r.status, 403, "{who}");
+    }
+    let r = call(&a, &tok("olga"), "POST", "/api/maintenance", on.clone()).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let m = json_of(&call(&a, &tok("vic"), "GET", "/api/maintenance", Value::Null).await);
+    assert_eq!(m["enabled"], true);
+    assert_eq!(m["status"], 503);
+    assert_eq!(m["retry_after_secs"], 120);
+    assert_eq!(m["allow_header"]["name"], "x-ops");
+    assert_eq!(m["allow_header"]["value_set"], true);
+    assert!(m["allow_header"].get("value_file").is_none(), "{m}");
+    // The bypass header's file can't be set through the API, and a bad
+    // status is refused by the config check.
+    let r = call(
+        &a,
+        &tok("olga"),
+        "POST",
+        "/api/maintenance",
+        json!({ "enabled": true, "allow_header": { "name": "x", "value_file": "/etc/passwd" } }),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    let r = call(
+        &a,
+        &tok("olga"),
+        "POST",
+        "/api/maintenance",
+        json!({ "enabled": true, "status": 42 }),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    let r = call(
+        &a,
+        &tok("ada"),
+        "POST",
+        "/api/maintenance",
+        json!({ "enabled": false }),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let m = json_of(&call(&a, &tok("ada"), "GET", "/api/maintenance", Value::Null).await);
+    assert_eq!(
+        (m["enabled"].as_bool(), m["retry_after_secs"].as_u64()),
+        (Some(false), Some(120))
+    );
+
+    // The history names who did it, and who was refused.
+    let log = json_of(&call(&a, &tok("aud"), "GET", "/api/audit", Value::Null).await);
+    let log = log.as_array().unwrap();
+    let has = |user: &str, action: &str, ok: bool| {
+        log.iter()
+            .any(|e| e["user"] == user && e["action"] == action && e["ok"] == ok)
+    };
+    assert!(has("olga@example.com", "maintenance_on", true), "{log:?}");
+    assert!(has("ada@example.com", "maintenance_off", true), "{log:?}");
+    assert!(has("vic@example.com", "denied", false), "{log:?}");
+
+    // The config view has no secret, nor where one is kept; HMAC
+    // credentials are listed by key id, per project.
+    let cfg = json_of(&call(&a, &tok("olga"), "GET", "/api/config", Value::Null).await);
+    let text = cfg.to_string();
+    for hidden in [
+        bypass.display().to_string(),
+        hmac.display().to_string(),
+        "value_file".into(),
+        "secret_file".into(),
+        "32-bytes".into(),
+    ] {
+        assert!(!text.contains(&hidden), "{hidden}: {text}");
+    }
+    let closed = cfg["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "closed")
+        .unwrap()
+        .clone();
+    assert_eq!(closed["terminate"]["allow_header"]["value_set"], true);
+    assert_eq!(cfg["maintenance"]["allow_header"]["value_set"], true);
+    let ids = |v: &Value| -> Vec<String> {
+        v["hmac_credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["key_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&cfg), ["ci-key", "web-key-id"]);
+    let ed = json_of(&call(&a, &tok("ed"), "GET", "/api/config", Value::Null).await);
+    assert_eq!(ids(&ed), ["ci-key"]);
+
+    // An Editor saves the route back as the dashboard does, without the
+    // file: it stays. Naming another file needs an Owner.
+    let mut body = closed.clone();
+    body["terminate"]["status"] = json!(410);
+    body["terminate"]["allow_header"]
+        .as_object_mut()
+        .unwrap()
+        .remove("value_set");
+    let r = call(&a, &tok("ed"), "PUT", "/api/routes/closed", body.clone()).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let mut moved = body.clone();
+    moved["terminate"]["allow_header"]["value_file"] = json!(other.display().to_string());
+    let r = call(&a, &tok("ed"), "PUT", "/api/routes/closed", moved.clone()).await;
+    assert_eq!(r.status, 403);
+    let r = call(&a, &tok("olga"), "PUT", "/api/routes/closed", moved).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    // A Viewer changes no route.
+    let r = call(&a, &tok("vic"), "PUT", "/api/routes/closed", body).await;
+    assert_eq!(r.status, 403);
+    let _ = std::fs::remove_dir_all(&dir);
+}

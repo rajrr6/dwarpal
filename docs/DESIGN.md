@@ -266,6 +266,9 @@ JavaScript under a CSP that allows only its own files.
 | `config` | TOML types and validation |
 | `router` | compile routes, match host/method/path, strip prefixes |
 | `auth` | SHA-256 key store, client certificates, Basic users with PBKDF2 and a short cache, consumer groups |
+| `hmacauth` | `auth = "hmac"`: draft-cavage signature parsing, signing string, date skew, body digest, replay cache |
+| `terminate` | `[route.terminate]` and `[maintenance]`: answers without the upstream, and who still passes |
+| `bots` | `[route.bots]`: user-agent regex sets and the built-in list |
 | `ratelimit` | token buckets in a concurrent map, bounded memory |
 | `otel` | W3C trace context, spans, and the OTLP/HTTP JSON exporter |
 | `fastcore` | the `core` engine: workers, HTTP/1.x parsing, pools |
@@ -732,7 +735,90 @@ route with group lists whose endpoint has no `groups_claim` is refused in
 config: it could only refuse everyone. The groups are part of the cached
 answer, so they follow the same cache lifetime as the other claims. The
 client's `Authorization` header still goes upstream on `oauth` routes;
-`strips_authorization` is true only for `basic` routes.
+`strips_authorization` is true only for `basic` and `hmac` routes.
+
+HMAC request signing (`src/hmacauth.rs`, `auth = "hmac"`) runs where the
+other sign-ins do, in both engines, after Basic and before ext_auth.
+`hmacauth::Store` holds the `[[hmac_credential]]`s by `key_id`, with their
+secrets read (32 bytes or more, like signing secrets) when the runtime is
+built. A request is checked in this order, so the cheap refusals come
+first and an old capture costs no HMAC: parse `Authorization: Signature`
+(quoted values, no escapes, duplicate parameters refused, at most 32
+signed headers, 8 KiB), look the key id up, refuse any algorithm but
+`hmac-sha256`/`hmac-sha512` (`hmac-sha1` by name), require
+`(request-target)` and `date` or `x-date` (and `digest` with
+`hmac_validate_body`) among the signed headers, check every signed date
+against the route's skew, build the signing string (`name: value` lines;
+`(request-target)` is the lower-case method and the target as sent; `host`
+is the routed host, so HTTP/2's `:authority` works; repeated headers are
+joined with `, `), and `ring::hmac::verify` it, which is constant time.
+
+Replays: `Shared::hmac_replay` (a `hmacauth::ReplayCache`, in `Shared` so it
+outlives reloads) maps the first 16 bytes of HMAC-SHA256(key id, 0,
+signature) under a random per-process key to the second the entry may go:
+the oldest signed date plus the skew. Only signatures that checked out are
+recorded, so a client without a secret can't fill it. A live entry means
+replay (401); an expired one is reused. Its size is an `AtomicUsize`, so
+checking it costs no shard locks; expired entries are dropped every 30 s,
+or at most once a second while it is full, and a cache still full of live
+entries answers 503 rather than forget one (fail closed). The bound is
+`[hmac_auth] replay_cache_entries` (1,000,000 by default, about 30 MB).
+
+The body digest is the one check that needs the body. With
+`hmac_validate_body` the verifier returns the SHA-256 the signed
+`digest: SHA-256=<base64>` names. A request with no body is compared with
+the empty body's digest at once. Otherwise the core engine sets
+`Forward::hmac_digest`, which makes `whole_body` true, so `body_gate` (the
+same reader `sign_body`, idempotency keys and OpenAPI use) reads the body
+up to the route's `max_body_bytes` (1 MiB without one) and compares before
+anything goes upstream. The Pingora engine reads it in
+`Gateway::hmac_body_check` after the OpenAPI check, with replay buffering
+on (at most 64 KiB, as for `sign_body`), under the same gateway-wide body
+permit, and leaves it in `Ctx::read_body` for idempotency, gRPC JSON and
+signing to start from. LLM and MCP routes read bodies on their own path,
+so `hmac_validate_body` is refused there in config. Outcomes are counted
+in `dwarpal_hmac_auth_total{result}`.
+
+### Request termination and bots
+
+`[route.terminate]` and `[maintenance]` (`src/terminate.rs`) are resolved
+once per config into `Runtime::terminate`, one `Option<Arc<Terminator>>`
+per route: the route's own, else the global one when it is enabled and
+lists the route (or lists none), else `None`. So a route that is not
+terminated pays one `Option` check; maintenance costs nothing until it is
+on. Both engines check it right after the early shaping answers (so a
+CORS preflight still works and errors keep their CORS headers) and before
+bots and sign-in. `allow_ips` are parsed blocks matched against the
+address past `trusted_proxies`, worked out only when the list is not empty;
+`allow_header`'s value is read from its file at build time and compared in
+constant time (`subtle`). The bypass header is dropped from the upstream
+request in both engines. Without a `body` the answer is the gateway's JSON
+error with code and outcome `terminated`; with one, the body and its
+content type as given. The health path and ACME challenges are answered
+before a route is found, and the admin, portal and metrics listeners
+never look at routes, so none of them is ever terminated.
+`POST /api/maintenance` changes `[maintenance]` through `Shared::apply` like
+every admin change: validated, built, saved, swapped, synced to the fleet
+and written to the history (`maintenance_on`/`maintenance_off`). It needs
+`Access` on all projects (Owner or Admin). It does not take `allow_header`:
+naming a file would pick which of the gateway's secrets is compared with
+requests, so that stays in the config file; for the same reason a route
+saved through the API with a new `terminate.allow_header.value_file`
+needs Gateway on all projects, one without it keeps the old one, and the
+config view shows `value_set` instead of the path.
+
+`[route.bots]` (`src/bots.rs`) compiles `allow` and `deny` once per config
+into one `regex::bytes::RegexSet` each (at most 32 patterns of 512 bytes,
+1 MiB compiled, as `redact_patterns`), so a check is one pass over the
+`user-agent` bytes, UTF-8 or not. `block_known` adds one process-wide
+ASCII-case-insensitive Aho-Corasick automaton over `bots::KNOWN`: scanners
+and two abusive crawlers, no generic HTTP clients. Order: `allow`, then an
+empty agent (`deny_empty`), `deny`, the built-in list. Rules that can never
+refuse (only `allow`) build to `None`. It runs after termination and
+before sign-in, and answers 403 `bot_blocked`, counted in
+`dwarpal_bot_blocked_total{reason}`. Attack detection treats a
+`bot_blocked` outcome with a user agent as a `scanner_tool` signature hit,
+so the usual three-hits rule can block the address.
 
 Signed upstream requests (`src/signing.rs`) are an HMAC over the parts of
 the request the gateway decided or wrote: method, target as sent, host,

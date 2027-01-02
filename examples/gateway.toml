@@ -148,6 +148,68 @@ groups = ["merchants"]                                     # for routes' allow_g
 # routes = ["reports"]            # empty = all basic routes
 # groups = ["finance"]
 
+# HMAC request signing (Kong's hmac-auth), for routes with auth = "hmac".
+# Clients send Authorization: Signature keyId="...",algorithm="hmac-sha256",
+# headers="(request-target) host date digest",signature="<base64>".
+# (request-target) and date (or x-date) must be signed; the date must be
+# within clock_skew_secs; a signature is good once. hmac-sha1 is refused.
+# [[route]]
+# name = "deploys"
+# path_prefix = "/deploys"
+# upstream = "payments"
+# auth = "hmac"
+# hmac_validate_body = true       # digest must be signed and match the body
+# max_body_bytes = 65536          # bodies read whole up to this (1 MiB without it)
+# clock_skew_secs = 120           # default: [hmac_auth]'s, or 300
+# forward_credentials = false     # true passes the Authorization header upstream
+#
+# [[hmac_credential]]
+# name = "ci-bot"                 # the consumer name; several keys may share one
+# key_id = "ci-2027"              # the keyId clients send; unique
+# secret_file = "secret:CI_HMAC"  # or a path; 32 bytes or more; never inline
+# routes = ["deploys"]            # empty = all hmac routes
+# groups = ["deploy"]
+#
+# [hmac_auth]
+# clock_skew_secs = 300
+# replay_cache_entries = 1000000  # signatures remembered against replay
+
+# Maintenance (Kong's request-termination): a route answers every request
+# itself, without its upstream, except for listed addresses and requests
+# with the secret bypass header.
+# [[route]]
+# name = "billing"
+# path_prefix = "/billing"
+# upstream = "payments"
+# [route.terminate]
+# status = 503                                # default
+# retry_after_secs = 600
+# allow_ips = ["10.20.0.0/16"]                # the ops team
+# allow_header = { name = "x-maintenance-bypass", value_file = "secret:BYPASS" }
+# body = "{\"message\":\"back at 14:00 UTC\"}"  # default: the gateway's JSON error
+# content_type = "application/json; charset=utf-8"
+#
+# The whole gateway (or the routes listed). Owners and Admins turn it on
+# and off on the dashboard's Settings page or with POST /api/maintenance.
+# The health path and the admin listener are never terminated.
+# [maintenance]
+# enabled = false
+# routes = []                                 # empty = every route
+# retry_after_secs = 300
+# allow_ips = ["10.20.0.0/16"]
+# allow_header = { name = "x-maintenance-bypass", value_file = "secret:BYPASS" }
+
+# Bot blocking (Kong's bot-detection), before sign-in: 403 bot_blocked.
+# [[route]]
+# name = "catalog"
+# path_prefix = "/catalog"
+# upstream = "payments"
+# [route.bots]
+# deny = ["(?i)badbot", "^Scrapy/"]           # regexes of user agents to refuse
+# allow = ["^PartnerBot/"]                    # checked first
+# block_known = true                          # built-in scanners and abusive crawlers
+# deny_empty = true                           # refuse requests without a user-agent
+
 # External authorization: your own auth service (or OPA, or an LDAP or
 # OAuth bridge) decides each request on routes with auth = "ext" and
 # ext_auth = "sso". It gets the method, the path (after the URL's path),

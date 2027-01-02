@@ -13,6 +13,8 @@ listener, a secret, a header the gateway trusts, or a way to change config.
 | Upstream services | behind the gateway | calls that skip a route's key check or limits |
 | API keys | config holds SHA-256 hashes; clients hold the keys | someone calls APIs as another user |
 | Basic passwords | config holds salted PBKDF2-SHA256 hashes; users hold the passwords | someone calls APIs as another user |
+| HMAC signing secrets | files or `secret:NAME` the config points at; clients hold copies | someone signs requests as that client |
+| Maintenance bypass values | files or `secret:NAME` the config points at; testers hold copies | someone reaches a route that is closed for maintenance |
 | Admin token | config holds its hash; operators hold the token | full control: routes, upstreams, keys |
 | Portal invites | config holds hashes and expiry; links hold the token | someone gets a key meant for another user |
 | The config file | disk, written by the gateway | every hash above, all routes and upstream addresses |
@@ -72,6 +74,13 @@ to serve their own APIs, not to be honest about framing.
 | Guessing keys or the admin token | 256-bit random secrets (`dwarpal new-key`), SHA-256 hashed, compared in constant time against every entry |
 | Guessing Basic passwords, or which user names exist | PBKDF2-SHA256 (600,000 iterations by default) compared in constant time; an unknown user costs a dummy hash; `ip_rate_limit` checked first; 401s count for brute-force blocking. Passwords are chosen by people, so the operator should set `ip_rate_limit` and `[attacks] brute_force` on public `basic` routes |
 | A Basic password reaching the upstream or a plugin | the `Authorization` header is removed on `basic` routes unless `forward_credentials = true` |
+| Replaying a captured signed request (`auth = "hmac"`) | the signed date must be within `clock_skew_secs` (300 s by default), and each signature that checks out is remembered (a keyed hash) until its date leaves the window, so it is good once; a full cache refuses new signatures with 503 instead of forgetting live ones. The method and target are always signed, so a signature can't be moved to another path |
+| Replaying it to another gateway of a fleet | not stopped: each gateway keeps its own replay cache, so one capture can be sent once to each gateway within the skew window. Keep the skew short, use TLS so requests can't be captured, and have the upstream refuse a repeated `date`+`digest` for writes that matter |
+| Changing a signed request's body | with `hmac_validate_body`, the signed `digest` must match the body read whole before anything goes upstream; without it, only the signed headers are covered, so set it on routes that take writes |
+| Downgrading the signature | only `hmac-sha256` and `hmac-sha512`; `hmac-sha1` and everything else refused; signatures compared in constant time |
+| An HMAC signature reaching the upstream or a plugin | the `Authorization` header is removed on `hmac` routes unless `forward_credentials = true` |
+| Guessing a maintenance bypass value | at least 32 bytes from a file, compared in constant time; the header is removed before the upstream; the admin API never shows where it is kept, and only an Owner may point a route at a new file |
+| Bots and scanners pretending to be something else | `[route.bots]` matches the `user-agent`, which the client writes: it keeps out honest bots and default scanner settings, not a determined attacker. Refusals feed attack detection (`scanner_tool`), and rate limits and `[attacks]` do the rest |
 | A consumer reaching a route its group is kept from | `deny_groups` then `allow_groups`, checked on both engines after sign-in; lists on a route without sign-in are refused in config |
 | Guessing invite tokens | the same 256-bit tokens; failed portal sign-ins and invite uses throttled per IP |
 | Reusing an invite | used invites are removed in the same config change that adds the key, under the config lock |
@@ -98,6 +107,8 @@ to serve their own APIs, not to be honest about framing.
 | Slow clients and huge heads | read timeouts; request heads capped at 64 KiB and 100 headers (431 past that); body size limits on admin (1 MiB) and portal (4 KiB) | no per-IP connection cap |
 | A slow or dead upstream | health checks, timeouts, 502/503 | no circuit breaker yet |
 | Floods of spans | bounded span queue that drops rather than blocks | |
+| Floods of signed requests filling the replay cache | only signatures that check out are recorded, so it takes a valid secret; the cache is bounded (`replay_cache_entries`) and fails closed with 503 | one client with a secret can fill it within the window and keep other signed clients out. A consumer's `rate_limit` is checked after the signature, so it does not bound this; the route's `ip_rate_limit`, checked before, does |
+| Slow bot regexes | linear-time `regex` sets with a 1 MiB compiled limit, at most 32 patterns of 512 bytes per list | |
 | Floods of wrong Basic passwords, each costing a slow hash | hashes run on blocking threads, at most half the cores at once across the gateway (503 `busy` after a 2 s wait); passwords that checked out are cached 60 s, at most 10,000, so good users skip the hash | a flood without `ip_rate_limit` can keep good users' first sign-in waiting |
 
 ### Network attackers

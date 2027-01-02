@@ -1671,6 +1671,34 @@ async fn prepare<'r>(
         .filter(|s| s.has_compress())
         .and_then(|_| find_header("accept-encoding"))
         .map(str::to_string);
+    let header_bytes = |n: &str| {
+        head.hdrs
+            .iter()
+            .find(|h| eq_ic(slice(b, h.name), n))
+            .map(|h| slice(b, h.value))
+    };
+
+    // A terminated route (maintenance) answers here, without its upstream,
+    // unless the client is one let through by address or secret header.
+    let terminate = rt.terminate[route_idx].as_deref();
+    if let Some(t) = terminate {
+        let client = if t.checks_ip() { client_addr() } else { None };
+        if t.stops(client, t.header_name().and_then(header_bytes)) {
+            return Plan::Answer(terminated(t, can_reuse));
+        }
+    }
+    // Bot rules, before any sign-in.
+    if let Some(bots) = rt.bots[route_idx].as_ref()
+        && bots.refuses(header_bytes("user-agent")).is_some()
+    {
+        return Plan::Answer(Answer::Error {
+            status: 403,
+            error: crate::bots::ERROR,
+            message: crate::bots::MESSAGE,
+            extra: Vec::new(),
+            reuse: can_reuse,
+        });
+    }
 
     // API key or token, and rate limit, as in the Pingora engine.
     let mut consumer_limit = None;
@@ -1830,6 +1858,95 @@ async fn prepare<'r>(
                 consumer_limit = k.rate_limit;
                 consumer_groups = &k.groups;
             }
+        }
+    }
+    // With `hmac_validate_body`: the SHA-256 the body must have, checked
+    // once it is read whole.
+    let mut hmac_digest = None;
+    if route.auth == AuthMode::Hmac {
+        let value_of = |n: &str| -> Option<String> {
+            // HTTP/2's `:authority` is the host here, as routing sees it.
+            if n == "host" {
+                return Some(host_str.to_string());
+            }
+            let mut out: Option<String> = None;
+            for h in head.hdrs.iter().filter(|h| eq_ic(slice(b, h.name), n)) {
+                let v = String::from_utf8_lossy(slice(b, h.value));
+                match &mut out {
+                    Some(o) => {
+                        o.push_str(", ");
+                        o.push_str(v.trim());
+                    }
+                    None => out = Some(v.trim().to_string()),
+                }
+            }
+            out
+        };
+        let checked = rt.hmac.verify(
+            &crate::hmacauth::Request {
+                authorization: header_bytes("authorization"),
+                method: method_str,
+                target: target_str,
+                value_of: &value_of,
+                clock_skew_secs: route.hmac_skew(rt.cfg.hmac_auth.as_ref()),
+                validate_body: route.hmac_validate_body,
+                now: crate::hmacauth::now_secs(),
+            },
+            &shared.hmac_replay,
+        );
+        match checked {
+            Err(crate::hmacauth::Refusal::Busy) => {
+                return Plan::Answer(Answer::Error {
+                    status: 503,
+                    error: "busy",
+                    message: crate::hmacauth::Refusal::Busy.message(),
+                    extra: vec![("retry-after", "1".to_string())],
+                    reuse: can_reuse,
+                });
+            }
+            Err(why) => {
+                return Plan::Answer(Answer::Error {
+                    status: 401,
+                    error: "unauthorized",
+                    message: why.message(),
+                    extra: vec![("www-authenticate", route.hmac_challenge())],
+                    reuse: can_reuse,
+                });
+            }
+            Ok(v) => {
+                log.consumer = Some(v.consumer.name.clone());
+                log.consumer_auth = Some("hmac".into());
+                if !v.consumer.may_call(&route.name) {
+                    return Plan::Answer(Answer::Error {
+                        status: 403,
+                        error: "forbidden",
+                        message: "this credential may not call this route",
+                        extra: Vec::new(),
+                        reuse: can_reuse,
+                    });
+                }
+                rate_who = Some(format!("hmac:{}", v.consumer.name));
+                consumer_limit = v.consumer.rate_limit;
+                consumer_groups = &v.consumer.groups;
+                hmac_digest = v.digest;
+            }
+        }
+        // A request without a body is checked now; an upgrade's body is
+        // the tunnel, which can't be read whole.
+        if let Some(d) = hmac_digest
+            && (framing == Framing::None || upgrade_to.is_some())
+        {
+            if framing != Framing::None || d != crate::hmacauth::body_digest(b"") {
+                crate::hmacauth::count_refusal(crate::hmacauth::Refusal::BadDigest);
+                return Plan::Answer(Answer::Error {
+                    status: 401,
+                    error: "unauthorized",
+                    message: crate::hmacauth::Refusal::BadDigest.message(),
+                    extra: vec![("www-authenticate", route.hmac_challenge())],
+                    reuse: can_reuse,
+                });
+            }
+            hmac_digest = None;
         }
     }
     // What the ext_auth answer adds to the upstream request; plugins and
@@ -2350,6 +2467,8 @@ async fn prepare<'r>(
     let consumer_header = rt.cfg.server.consumer_header.as_str();
     // A Basic route's password stays here unless the route passes it on.
     let strip_auth = route.strips_authorization();
+    // So does a terminated route's bypass header.
+    let bypass_header = terminate.and_then(|t| t.header_name());
     let out = &mut c.out;
     out.clear();
     out.extend_from_slice(method);
@@ -2374,6 +2493,7 @@ async fn prepare<'r>(
             || eq_hdr(name, crate::signing::HEADER)
             || eq_hdr(name, CONSUMER_AUTH_HEADER)
             || (strip_auth && eq_ic(name, "authorization"))
+            || bypass_header.is_some_and(|n| eq_ic(name, n))
             || (llm && eq_hdr(name, "accept-encoding"))
             || plugin.as_ref().is_some_and(|a| {
                 a.remove_headers.iter().any(|n| eq_hdr(name, n))
@@ -2437,6 +2557,7 @@ async fn prepare<'r>(
             || idem_key.is_some()
             || openapi.is_some()
             || grpc_json.is_some()
+            || hmac_digest.is_some()
             || (framing == Framing::Chunked && shape.is_some_and(|s| s.max_body().is_some())));
     if let Some(secret) = rt.signers.get(up_name)
         && !whole_body
@@ -2490,6 +2611,7 @@ async fn prepare<'r>(
         cache,
         web,
         grpc_json,
+        hmac_digest,
     })
 }
 
@@ -2898,6 +3020,9 @@ struct Forward<'r> {
     web: Option<Box<h2up::WebCall>>,
     /// A JSON call the gateway makes to a gRPC method itself.
     grpc_json: Option<Box<JsonCall>>,
+    /// The SHA-256 an `auth = "hmac"` route's signature gives for the
+    /// body, checked once the body is read whole.
+    hmac_digest: Option<[u8; 32]>,
 }
 
 /// A JSON request matched to a gRPC method; its body is read whole first.
@@ -3084,6 +3209,26 @@ fn cache_max(rt: &Runtime) -> usize {
 }
 
 const HEALTH_BODY: &[u8] = b"{\"status\":\"ok\"}";
+
+/// A terminated route's answer: its own body, or the gateway's JSON error.
+fn terminated(t: &crate::terminate::Terminator, reuse: bool) -> Answer {
+    match &t.body {
+        Some((body, _)) => Answer::Plugin {
+            outcome: crate::terminate::OUTCOME,
+            status: t.status,
+            headers: t.headers(),
+            body: body.clone(),
+            reuse,
+        },
+        None => Answer::Error {
+            status: t.status,
+            error: crate::terminate::OUTCOME,
+            message: crate::terminate::MESSAGE,
+            extra: t.extra(),
+            reuse,
+        },
+    }
+}
 
 async fn answer_h1<C: AsyncWrite + Unpin>(
     client: &mut C,
@@ -3383,7 +3528,8 @@ fn write_whole_head(
 }
 
 /// For an upstream with `sign_body`: reads the body whole and writes the
-/// head with its digest and signature. The permit holds room for the body
+/// head with its digest and signature. Also checks an `auth = "hmac"`
+/// route's signed digest. The permit holds room for the body
 /// under the gateway-wide cap; keep it until the request is sent.
 async fn body_gate<R: AsyncRead + Unpin>(
     c: &mut Conn,
@@ -3406,7 +3552,9 @@ async fn body_gate<R: AsyncRead + Unpin>(
         (Some(u), Some(i)) => u.sign_body_max_bytes.min(i.max_body_bytes),
         (Some(u), None) => u.sign_body_max_bytes,
         (None, Some(i)) => i.max_body_bytes,
-        (None, None) => f.up.map_or(0, |u| u.sign_body_max_bytes),
+        // Only an `hmac_validate_body` route with no other reason to read
+        // the body whole, nor a `max_body_bytes`, keeps this.
+        (None, None) => crate::hmacauth::DEFAULT_MAX_BODY,
     };
     // The route's own body limit, when it has one.
     let route_max = f
@@ -3447,6 +3595,19 @@ async fn body_gate<R: AsyncRead + Unpin>(
         });
     };
     let body = match read_whole(f.framing, src, &mut c.buf, max).await {
+        Ok(Some(b))
+            if f.hmac_digest
+                .is_some_and(|d| d != crate::hmacauth::body_digest(&b)) =>
+        {
+            crate::hmacauth::count_refusal(crate::hmacauth::Refusal::BadDigest);
+            return Err(Answer::Error {
+                status: 401,
+                error: "unauthorized",
+                message: crate::hmacauth::Refusal::BadDigest.message(),
+                extra: vec![("www-authenticate", route.hmac_challenge())],
+                reuse: false,
+            });
+        }
         Ok(Some(b)) => b,
         Ok(None) => {
             return Err(Answer::Refused {

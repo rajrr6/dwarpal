@@ -235,7 +235,7 @@ fn public_config(cfg: &Config) -> Value {
         "server": cfg.server,
         "admin": cfg.admin.as_ref().map(|a| json!({ "listen": a.listen })),
         "upstreams": cfg.upstreams,
-        "routes": cfg.routes,
+        "routes": public_routes(&cfg.routes),
         "api_keys": cfg.api_keys.iter().map(|k| json!({
             "name": k.name,
             "routes": k.routes,
@@ -290,6 +290,16 @@ fn public_config(cfg: &Config) -> Value {
             "rate_limit": u.rate_limit,
             "groups": u.groups,
         })).collect::<Vec<_>>(),
+        // Never the secret, nor where it is kept.
+        "hmac_credentials": cfg.hmac_credentials.iter().map(|c| json!({
+            "name": c.name,
+            "key_id": c.key_id,
+            "routes": c.routes,
+            "rate_limit": c.rate_limit,
+            "groups": c.groups,
+        })).collect::<Vec<_>>(),
+        "hmac_auth": cfg.hmac_auth,
+        "maintenance": cfg.maintenance.as_ref().map(maintenance_view),
         "plugins": cfg.plugins,
         "projects": cfg.projects,
         "llm": cfg.llm.as_ref().map(|l| json!({
@@ -348,6 +358,51 @@ fn public_config(cfg: &Config) -> Value {
             "password": !s.password_env.is_empty(),
         })),
     })
+}
+
+/// The routes, with each terminate bypass header's `value_file` replaced
+/// by `value_set`: where a secret is kept is not shown.
+fn public_routes(routes: &[RouteConfig]) -> Value {
+    let mut v = serde_json::to_value(routes).unwrap_or_default();
+    for r in v.as_array_mut().into_iter().flatten() {
+        hide_value_file(r.pointer_mut("/terminate/allow_header"));
+    }
+    v
+}
+
+fn hide_value_file(h: Option<&mut Value>) {
+    if let Some(h) = h.and_then(Value::as_object_mut) {
+        let set = h
+            .remove("value_file")
+            .is_some_and(|f| f.as_str().is_some_and(|f| !f.is_empty()));
+        h.insert("value_set".into(), json!(set));
+    }
+}
+
+/// `[maintenance]` as the admin API shows it: no `value_file`.
+fn maintenance_view(m: &crate::terminate::MaintenanceConfig) -> Value {
+    let mut v = serde_json::to_value(m).unwrap_or_default();
+    v["enabled"] = json!(m.enabled);
+    v["status"] = json!(m.status);
+    hide_value_file(v.get_mut("allow_header"));
+    v
+}
+
+/// A route saved through the admin API without its terminate bypass
+/// header's `value_file` (which the API never shows) keeps the one it had
+/// for the same header name.
+fn keep_value_file(new: &mut RouteConfig, old: Option<&RouteConfig>) {
+    let old = old
+        .and_then(|o| o.terminate.as_ref())
+        .and_then(|t| t.allow_header.as_ref());
+    if let (Some(h), Some(o)) = (
+        new.terminate.as_mut().and_then(|t| t.allow_header.as_mut()),
+        old,
+    ) && h.value_file.is_empty()
+        && h.name.eq_ignore_ascii_case(&o.name)
+    {
+        h.value_file = o.value_file.clone();
+    }
 }
 
 fn summary(rt: &Runtime) -> Value {
@@ -942,6 +997,70 @@ impl AdminApp {
                     Err(e) => apply_error(e),
                 }
             }
+            ("GET", ["maintenance"]) => json_response(
+                200,
+                maintenance_view(&rt.cfg.maintenance.clone().unwrap_or_default()),
+            ),
+            ("POST", ["maintenance"]) => {
+                // Fields left out keep their values; "" (or 0 seconds)
+                // clears one. The bypass header is set in the config file
+                // only: whoever names its value_file picks which of the
+                // gateway's secrets is compared with requests.
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Switch {
+                    enabled: bool,
+                    #[serde(default)]
+                    routes: Option<Vec<String>>,
+                    #[serde(default)]
+                    status: Option<u16>,
+                    #[serde(default)]
+                    body: Option<String>,
+                    #[serde(default)]
+                    content_type: Option<String>,
+                    #[serde(default)]
+                    retry_after_secs: Option<u64>,
+                    #[serde(default)]
+                    allow_ips: Option<Vec<String>>,
+                }
+                let w: Switch = match parse(&req.body) {
+                    Ok(w) => w,
+                    Err(e) => return e,
+                };
+                let action = if w.enabled {
+                    "maintenance_on"
+                } else {
+                    "maintenance_off"
+                };
+                let target = match &w.routes {
+                    Some(r) if !r.is_empty() => r.join(","),
+                    _ => "all routes".to_string(),
+                };
+                self.change(ip, action, &target, move |c| {
+                    let m = c.maintenance.get_or_insert_with(Default::default);
+                    m.enabled = w.enabled;
+                    if let Some(v) = w.routes {
+                        m.routes = v;
+                    }
+                    if let Some(v) = w.status {
+                        m.status = v;
+                    }
+                    if let Some(v) = w.body {
+                        m.body = Some(v).filter(|v| !v.is_empty());
+                    }
+                    if let Some(v) = w.content_type {
+                        m.content_type = Some(v).filter(|v| !v.is_empty());
+                    }
+                    if let Some(v) = w.retry_after_secs {
+                        m.retry_after_secs = Some(v).filter(|v| *v > 0);
+                    }
+                    if let Some(v) = w.allow_ips {
+                        m.allow_ips = v;
+                    }
+                    Ok(())
+                })
+                .await
+            }
             ("POST", ["reload"]) => {
                 let r = self.shared.reload_from_file().await;
                 audit(
@@ -979,6 +1098,9 @@ impl AdminApp {
                 }
                 let name = name.to_string();
                 self.change(ip, "put_route", &name, move |c| {
+                    let mut route = route;
+                    let old = c.routes.iter().find(|r| r.name == route.name);
+                    keep_value_file(&mut route, old);
                     match c.routes.iter_mut().find(|r| r.name == route.name) {
                         Some(r) => *r = route,
                         None => c.routes.push(route),

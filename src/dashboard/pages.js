@@ -362,6 +362,7 @@
           ["Password", yesNo(s.password)],
         ]));
       }
+      out.push(...(await maintenanceCard()));
       out.push(...(await secretsCard()));
       const certs = await api("GET", "certificates");
       if (certs.length) {
@@ -378,6 +379,52 @@
       }
       return out;
     });
+  }
+
+  // Maintenance mode for the whole gateway (or the routes [maintenance]
+  // lists): a switch for Owners and Admins, who hold Access on every
+  // project. The bypass header's secret is set in the config file only.
+  async function maintenanceCard() {
+    const m = await api("GET", "maintenance");
+    const out = [make("h3", "Maintenance mode")];
+    out.push(make("p", "When on, the routes it covers answer every request themselves, without their upstreams, "
+      + "except for the listed addresses and requests with the bypass header. Routes with their own terminate "
+      + "settings keep them. The health check and this dashboard are never affected.", "muted"));
+    const me = state.me;
+    const may = !(window.dwarpalAccess && me) || me.permissions.all.includes("access");
+    const l = make("label", null, "check");
+    const cb = make("input");
+    cb.type = "checkbox";
+    cb.name = "maintenance";
+    cb.checked = !!m.enabled;
+    cb.disabled = !may;
+    l.append(cb, document.createTextNode(m.enabled ? " On: requests are answered with " + m.status : " Off"));
+    if (!may) l.title = "Turning maintenance mode on or off needs the Admin or Owner role on all projects.";
+    cb.addEventListener("change", async () => {
+      const on = cb.checked;
+      const what = (m.routes || []).length ? "routes " + m.routes.join(", ") : "every route";
+      if (!confirm((on ? "Turn maintenance mode on for " : "Turn maintenance mode off for ") + what + "? This takes effect at once.")) {
+        cb.checked = !on;
+        return;
+      }
+      try {
+        await api("POST", "maintenance", { enabled: on });
+        toast("Maintenance mode is " + (on ? "on." : "off."));
+      } catch (e) {
+        toast(e.message, true);
+      }
+      settings();
+    });
+    out.push(l);
+    out.push(details([
+      ["Routes", joinOr(m.routes, "all routes")],
+      ["Status", m.status],
+      ["Retry-After", m.retry_after_secs ? m.retry_after_secs + " s" : "not sent"],
+      ["Body", m.body ? "custom (" + (m.content_type || "application/json; charset=utf-8") + ")" : "the gateway's JSON error"],
+      ["Addresses that still pass", joinOr(m.allow_ips, "none")],
+      ["Bypass header", m.allow_header ? m.allow_header.name + (m.allow_header.value_set ? " (secret set)" : "") : "none"],
+    ]));
+    return out;
   }
 
   // Where each secret in [secrets.env] comes from, its version and last
