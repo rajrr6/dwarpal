@@ -55,6 +55,10 @@ and to prove each claim with numbers anyone can reproduce.
   site's gateways; OpenAPI checks on upstream answers; gRPC-Web, JSON to
   gRPC transcoding and Kubernetes GRPCRoute; load tests; faster API keys,
   routes, brotli and cached compression; security fixes.
+- **v0.20:** external authorization, HTTP Basic, OAuth 2.0 token
+  introspection and HMAC signing; consumer groups; JSON and query-string
+  transforms; log shipping; maintenance mode and bot blocking; faster
+  plugins and new HTTPS connections.
 
 ## Where Dwarpal can win
 
