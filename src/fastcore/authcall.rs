@@ -39,6 +39,28 @@ const POOL_PER_SERVICE: usize = 64;
 const MAX_IDLE: Duration = Duration::from_secs(30);
 /// Seconds a looked-up address is used before it is looked up again.
 const DNS_TTL: Duration = Duration::from_secs(30);
+/// Most calls one service may have under way at once. Past it a call
+/// fails at once with [`Busy`], so a flood of made-up credentials (each a
+/// cache miss) can't open connections to the service without bound. Its
+/// callers refuse such a request with 503 whatever `failure_mode` says.
+pub const MAX_IN_FLIGHT: usize = 1024;
+
+/// The error a call gets when [`MAX_IN_FLIGHT`] calls are under way.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{MAX_IN_FLIGHT} calls are already under way")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// Whether a call failed because too many were under way.
+pub fn is_busy(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<Busy>())
+}
 
 /// One thread's idle connections, by service, and the runtime they belong
 /// to.
@@ -78,6 +100,8 @@ pub struct Target {
     ip: Option<SocketAddr>,
     /// The last address looked up for a host name, and when.
     resolved: ArcSwapOption<(SocketAddr, Instant)>,
+    /// Calls that may still start now.
+    in_flight: tokio::sync::Semaphore,
 }
 
 impl Target {
@@ -98,7 +122,16 @@ impl Target {
             sni: url.tls.then(|| url.host.clone()),
             ip,
             resolved: ArcSwapOption::empty(),
+            in_flight: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
         }
+    }
+
+    /// Takes every call slot, as [`MAX_IN_FLIGHT`] calls under way would.
+    #[cfg(test)]
+    pub fn hold_all(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.in_flight
+            .try_acquire_many(MAX_IN_FLIGHT as u32)
+            .expect("no call under way")
     }
 
     /// The address to connect to: the IP, or the host name looked up (at
@@ -176,6 +209,9 @@ pub async fn call(
     max_body: usize,
     within: Duration,
 ) -> io::Result<Reply> {
+    let Ok(_slot) = target.in_flight.try_acquire() else {
+        return Err(io::Error::other(Busy));
+    };
     let mut ubuf = BytesMut::with_capacity(4096);
     let mut fresh_only = false;
     loop {
@@ -370,6 +406,19 @@ mod tests {
         assert_eq!(pooled(&first), 1);
         drop(first);
         assert_eq!(pooled(&rt()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_service_is_busy_at_once() {
+        let (addr, _task) = serve(b"HTTP/1.1 204 No Content\r\n\r\n", 1).await;
+        let t = target(addr);
+        let head = b"GET / HTTP/1.1\r\nhost: x\r\n\r\n";
+        let w = Duration::from_secs(2);
+        let all = t.hold_all();
+        let e = call(&t, head, false, 64, w).await.unwrap_err();
+        assert!(is_busy(&e), "{e}");
+        drop(all);
+        assert_eq!(call(&t, head, false, 64, w).await.unwrap().status, 204);
     }
 
     #[tokio::test]

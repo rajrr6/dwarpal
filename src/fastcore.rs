@@ -1707,6 +1707,22 @@ async fn prepare<'r>(
     // The signed-in consumer's groups, for the route's group lists.
     let mut consumer_groups: &[String] = &[];
     let mut jwt_groups = Vec::new();
+    if route.auth.reads_authorization()
+        && head
+            .hdrs
+            .iter()
+            .filter(|h| eq_ic(slice(b, h.name), "authorization"))
+            .nth(1)
+            .is_some()
+    {
+        return Plan::Answer(Answer::Error {
+            status: 400,
+            error: "bad_request",
+            message: crate::config::TWO_AUTHORIZATION,
+            extra: Vec::new(),
+            reuse: can_reuse,
+        });
+    }
     if route.auth == AuthMode::ApiKey {
         let key_header = rt.cfg.server.api_key_header.as_str();
         let presented = head
@@ -1821,7 +1837,7 @@ async fn prepare<'r>(
             .iter()
             .find(|h| eq_ic(slice(b, h.name), "authorization"))
             .map(|h| slice(b, h.value));
-        match rt.basic.authenticate(header).await {
+        match rt.basic.authenticate(header, &limit_ip).await {
             Err(crate::auth::BasicRefusal::Busy) => {
                 return Plan::Answer(Answer::Error {
                     status: 503,
@@ -1871,7 +1887,9 @@ async fn prepare<'r>(
             }
             let mut out: Option<String> = None;
             for h in head.hdrs.iter().filter(|h| eq_ic(slice(b, h.name), n)) {
-                let v = String::from_utf8_lossy(slice(b, h.value));
+                // A value that is not UTF-8 is not signed text: with a
+                // lossy decode, two different values would sign the same.
+                let v = std::str::from_utf8(slice(b, h.value)).ok()?;
                 match &mut out {
                     Some(o) => {
                         o.push_str(", ");

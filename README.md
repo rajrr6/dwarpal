@@ -1527,7 +1527,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `host`, `methods` | optional extra match rules |
 | | `path_exact` | match the path exactly instead of as a prefix (default `false`) |
 | | `strip_prefix` | remove `path_prefix` before forwarding |
-| | `auth` | `"none"` (default), `"api_key"`, `"jwt"`, `"mtls"`, `"basic"`, `"ext"`, `"oauth"` or `"hmac"` |
+| | `auth` | `"none"` (default), `"api_key"`, `"jwt"`, `"mtls"`, `"basic"`, `"ext"`, `"oauth"` or `"hmac"`. On `jwt`, `basic`, `oauth` and `hmac` routes a request with more than one `Authorization` header gets `400`: the gateway checks one, and an upstream reading the other would act on a credential nobody checked |
 | | `allow_groups`, `deny_groups` | consumer groups let in or kept out with `403`, after sign-in: a consumer in any `deny_groups` group is refused first, and a non-empty `allow_groups` admits only consumers in one of its groups. Not with `auth = "none"` or `"ext"` (an ext_auth service names no groups), nor with `"oauth"` unless the endpoint has a `groups_claim`. See [Consumer groups](#consumer-groups) |
 | | `realm` | with `auth = "basic"` or `"hmac"`: the realm of the `WWW-Authenticate` challenge (default: the route's name) |
 | | `forward_credentials` | with `auth = "basic"` or `"hmac"`: pass the client's `Authorization` header on to the upstream and plugins (default `false`: removed, so the upstream never sees the password or signature) |
@@ -1746,7 +1746,12 @@ can't send those itself, and the body never goes.
 - **No answer** (connection refused, `timeout_ms` passed, a body over
   64 KiB, a consumer name that can't go in a header): `503` with
   `auth_unavailable`, or with `failure_mode = "allow"` the request goes
-  through with no consumer and none of the `response_headers`. Failures are
+  through with no consumer and none of the `response_headers`. With 1,024
+  calls to the service already under way the request gets `503` at once,
+  whatever `failure_mode` says. That bounds the load a flood of made-up
+  credentials puts on the service, but with `"allow"` the calls within
+  the cap that time out under that load still let their requests through:
+  prefer `"deny"`, with an `ip_rate_limit` on the route. Failures are
   logged at most every 10 seconds per service.
 
 The client's address lists (`allow_ips`, `deny_ips`), blocks after an
@@ -1839,6 +1844,13 @@ Basic header, form-encoded first as RFC 6749 section 2.3.1 asks; with
   checked right after (403 on refusal; see
   [Consumer groups](#consumer-groups)). The `Authorization` header goes
   upstream as it came (only `auth = "basic"` removes it).
+- **Not a bearer access token**: many servers answer `"active": true` for
+  refresh tokens too, whatever `token_type_hint` says. An answer with a
+  `token_type` other than `Bearer`, a `token_use` other than
+  `access_token` (Ory Hydra), a `typ` of `Refresh`, `Offline` or `ID`
+  (Keycloak), or a `cnf` (a token bound to a DPoP key or client
+  certificate, whose proof the gateway does not check) gets `401` and
+  `Bearer error="invalid_token"`.
 - **Refused**, with `WWW-Authenticate` as RFC 6750 says: no token gets
   `401` and `Bearer`; an inactive, expired or not-yet-valid token, or one
   for another audience, gets `401` and `Bearer error="invalid_token"`; a
@@ -1846,7 +1858,8 @@ Basic header, form-encoded first as RFC 6749 section 2.3.1 asks; with
   error="insufficient_scope", scope="<required_scopes>"`. These count as
   failed sign-ins.
 - **Endpoint failure** (connection refused, `timeout_ms` passed, a status
-  other than 200, an answer that is not JSON or names no consumer): always
+  other than 200, an answer that is not JSON or names no consumer, or
+  1,024 calls to the endpoint already under way): always
   `503` with `auth_unavailable`. There is no setting to let requests
   through when the endpoint fails. Failures are logged at most every 10
   seconds per endpoint.
@@ -1929,7 +1942,9 @@ Authorization: Signature keyId="ci-2027",algorithm="hmac-sha256",
 in `headers`, in that order, joined by `\n`. `(request-target)` is the
 method in lower case, a space, and the path with its query as sent:
 `(request-target): post /deploys?env=prod`. `host` is the host the
-request was routed by (HTTP/2's `:authority`). For example, in a shell:
+request was routed by (HTTP/2's `:authority`). A header sent more than
+once is signed as its values joined by `, `; a signed value that is not
+UTF-8 is refused. For example, in a shell:
 
 ```sh
 date=$(date -u '+%a, %d %b %Y %H:%M:%S GMT')

@@ -8531,3 +8531,222 @@ allow_header = {{ name = "x-maintenance-bypass", value_file = "{bypass}" }}
     assert!(ok, "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn two_authorization_headers_are_refused_core() {
+    two_authorization_headers_are_refused("core");
+}
+
+#[test]
+fn two_authorization_headers_are_refused_pingora() {
+    two_authorization_headers_are_refused("pingora");
+}
+
+/// A route that reads `Authorization` refuses a request with two: the
+/// gateway would check the first, and the upstream (which gets both on an
+/// `oauth` or `jwt` route) might act on the other, never checked.
+fn two_authorization_headers_are_refused(engine: &str) {
+    let (idp, _seen) = start_introspection_server();
+    let dir = std::env::temp_dir().join(format!("dwarpal-twoauth-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = TempDir(dir.clone());
+    let secret = dir.join("client-secret");
+    std::fs::write(&secret, format!("{OAUTH_SECRET}\n")).unwrap();
+    let hash = dwarpal::auth::hash_password_with("pw", b"saltsalt", dwarpal::auth::MIN_ITERATIONS);
+    let hmac = dir.join("hmac-secret");
+    std::fs::write(&hmac, format!("{HMAC_SECRET}\n")).unwrap();
+    let hmac = hmac.display();
+    let extra = format!(
+        r#"
+[[route]]
+name = "oauth"
+path_prefix = "/oauth"
+upstream = "echo"
+auth = "oauth"
+oauth_introspection = "kc"
+
+[[route]]
+name = "basic"
+path_prefix = "/basic"
+upstream = "echo"
+auth = "basic"
+
+[[basic_auth_user]]
+name = "ann"
+password_hash = "{hash}"
+
+[[route]]
+name = "jwt"
+path_prefix = "/jwt"
+upstream = "echo"
+auth = "jwt"
+
+[[jwt_issuer]]
+name = "idp"
+issuer = "https://idp.example"
+hmac_secret_file = "{hmac}"
+
+[[route]]
+name = "hmac"
+path_prefix = "/hmac"
+upstream = "echo"
+auth = "hmac"
+forward_credentials = true
+
+[[hmac_credential]]
+name = "ci-bot"
+key_id = "ci"
+secret_file = "{hmac}"
+
+[[oauth_introspection]]
+name = "kc"
+url = "http://127.0.0.1:{idp}/introspect"
+client_id = "gateway"
+client_secret_file = "{}"
+cache_secs = 0
+"#,
+        secret.display()
+    );
+    let backend = start_echo_backend();
+    let gw = start_gateway_with(engine, backend, free_port(), &extra);
+    let p = gw.port;
+    let one = request(p, "GET", "/oauth/x", &[("authorization", "Bearer alice")]).unwrap();
+    assert_eq!(one.status, 200, "{engine}: {}", one.body);
+    let two = request(
+        p,
+        "GET",
+        "/oauth/x",
+        &[
+            ("authorization", "Bearer alice"),
+            ("authorization", "Bearer forged.jwt.value"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(two.status, 400, "{engine}: {}", two.body);
+    assert!(
+        two.body.contains("one Authorization header"),
+        "{}",
+        two.body
+    );
+    assert!(!two.body.contains("forged"), "{}", two.body);
+    let ann = basic("ann", "pw");
+    assert_eq!(
+        request(p, "GET", "/basic/x", &[("authorization", &ann)])
+            .unwrap()
+            .status,
+        200
+    );
+    let two = request(
+        p,
+        "GET",
+        "/basic/x",
+        &[("authorization", &ann), ("Authorization", "Bearer x")],
+    )
+    .unwrap();
+    assert_eq!(two.status, 400, "{engine}: {}", two.body);
+    // jwt and hmac routes too, refused before any check of either.
+    for path in ["/jwt/x", "/hmac/x"] {
+        let two = request(
+            p,
+            "GET",
+            path,
+            &[
+                ("authorization", "Bearer a.b.c"),
+                ("authorization", "Signature x"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(two.status, 400, "{engine} {path}: {}", two.body);
+        assert!(
+            two.body.contains("one Authorization header"),
+            "{}",
+            two.body
+        );
+    }
+    // A signed request with one Authorization header still passes.
+    let now = now_secs();
+    let mut req = hmac_headers(
+        "GET",
+        "/hmac/x",
+        None,
+        now,
+        None,
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    let signed: Vec<(&str, &str)> = req
+        .iter_mut()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(request(p, "GET", "/hmac/x", &signed).unwrap().status, 200);
+}
+
+#[test]
+fn hmac_signed_values_must_be_text_core() {
+    hmac_signed_values_must_be_text("core");
+}
+
+#[test]
+fn hmac_signed_values_must_be_text_pingora() {
+    hmac_signed_values_must_be_text("pingora");
+}
+
+/// A signed header whose value is not UTF-8 is refused. Read lossily, as
+/// before, `\xff` and `\xfe` both read as U+FFFD, so a signature over one
+/// value passed for another.
+fn hmac_signed_values_must_be_text(engine: &str) {
+    use dwarpal::hmacauth as h;
+    let dir =
+        std::env::temp_dir().join(format!("dwarpal-hmac-utf8-{engine}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = TempDir(dir.clone());
+    let secret = dir.join("ci-secret");
+    std::fs::write(&secret, format!("{HMAC_SECRET}\n")).unwrap();
+    let extra = format!(
+        r#"
+[[route]]
+name = "signed"
+path_prefix = "/signed"
+upstream = "echo"
+auth = "hmac"
+
+[[hmac_credential]]
+name = "ci-bot"
+key_id = "ci"
+secret_file = "{}"
+"#,
+        secret.display()
+    );
+    let backend = start_echo_backend();
+    let gw = start_gateway_with(engine, backend, free_port(), &extra);
+    let send = |tenant: &[u8], date: &str, value_signed: &str| {
+        let list: Vec<String> = ["(request-target)", "date", "x-tenant"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let text = h::signing_string(&list, "GET", "/signed/x", &|n| match n {
+            "date" => Some(date.to_string()),
+            _ => Some(value_signed.to_string()),
+        })
+        .unwrap();
+        let sig = h::sign(h::Algorithm::Sha256, HMAC_SECRET.as_bytes(), &text);
+        let mut req = format!(
+            "GET /signed/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\ndate: {date}\r\nauthorization: Signature keyId=\"ci\",algorithm=\"hmac-sha256\",headers=\"(request-target) date x-tenant\",signature=\"{sig}\"\r\nx-tenant: "
+        )
+        .into_bytes();
+        req.extend_from_slice(tenant);
+        req.extend_from_slice(b"\r\n\r\n");
+        let mut s = TcpStream::connect(("127.0.0.1", gw.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(&req).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        String::from_utf8_lossy(&raw).to_string()
+    };
+    // Each request its own second: the replay check keeps signatures.
+    let now = now_secs();
+    let ok = send(b"acme", &h::http_date(now), "acme");
+    assert!(ok.starts_with("HTTP/1.1 200"), "{engine}: {ok}");
+    let lossy = send(b"\xfe", &h::http_date(now - 1), "\u{fffd}");
+    assert!(lossy.starts_with("HTTP/1.1 401"), "{engine}: {lossy}");
+}
