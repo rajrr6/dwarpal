@@ -2014,7 +2014,10 @@ allow_header = { name = "x-maintenance-bypass", value_file = "secret:BYPASS" }
   `secret:NAME`, 32 bytes or more, compared in constant time) pass as
   usual. The bypass header never reaches the upstream, whether or not the
   route is terminated at the time (so a tester who keeps sending it after
-  maintenance ends doesn't hand its value to an upstream's logs). It may
+  maintenance ends doesn't hand its value to an upstream's logs). Plugins,
+  gRPC services behind `grpc_json`, transform rules (`$header.<name>`) and
+  mirrors don't get it either, and an `ext_auth` service's
+  `forward_headers` may not list it. It may
   not be a header the gateway or the upstream relies on, such as
   `authorization`, `cookie`, `user-agent`, `connection`,
   `x-forwarded-for` or the API key header.

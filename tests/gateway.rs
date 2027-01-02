@@ -7404,6 +7404,13 @@ status = 410
 body = "moved to /v2"
 content_type = "text/plain"
 
+[[route]]
+name = "xf"
+path_prefix = "/xf"
+upstream = "echo"
+[route.request_transform]
+query = {{ add = {{ "copied" = "$header.x-maintenance-bypass" }} }}
+
 [maintenance]
 enabled = false
 allow_header = {{ name = "x-maintenance-bypass", value_file = "{ops_bypass}" }}
@@ -7485,6 +7492,10 @@ allow_header = {{ name = "x-maintenance-bypass", value_file = "{ops_bypass}" }}
             "/public/x",
             &[("x-maintenance-bypass", ops), ("x_maintenance_bypass", ops)],
         );
+        assert_eq!(r.status, 200, "{engine} {when}: {}", r.body);
+        assert!(!r.body.contains(ops), "{engine} {when}: {}", r.body);
+        // Nor can a transform rule copy its value into the request.
+        let r = get("/xf/x", &[("x-maintenance-bypass", ops)]);
         assert_eq!(r.status, 200, "{engine} {when}: {}", r.body);
         assert!(!r.body.contains(ops), "{engine} {when}: {}", r.body);
     };

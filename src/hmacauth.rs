@@ -656,7 +656,10 @@ impl ReplayCache {
 
     /// Records a signature as used until `until` (seconds since the
     /// epoch): `Replayed` when it is already held and live, `Busy` when
-    /// `max` live ones are held.
+    /// `max` live ones are held. The cap is approximate under concurrency:
+    /// the size is read, then the entry added, under one shard's lock, so
+    /// checks on other shards at the same moment may each add one past
+    /// `max` (at most one per shard, [`REPLAY_SHARDS`] in all).
     pub fn first_use(
         &self,
         key_id: &str,

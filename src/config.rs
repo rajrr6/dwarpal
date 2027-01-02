@@ -4477,6 +4477,32 @@ impl Config {
                 }
             }
         }
+        // Nor may an ext_auth service be sent one: its value would leave
+        // the gateway.
+        let bypass: Vec<&str> = self
+            .routes
+            .iter()
+            .filter_map(|r| r.terminate.as_ref()?.allow_header.as_ref())
+            .chain(
+                self.maintenance
+                    .iter()
+                    .filter_map(|m| m.allow_header.as_ref()),
+            )
+            .map(|h| h.name.as_str())
+            .collect();
+        for e in &self.ext_auth {
+            if let Some(h) = e.forward_headers.iter().find(|f| {
+                bypass
+                    .iter()
+                    .any(|b| crate::fastcore::eq_hdr(f.as_bytes(), b))
+            }) {
+                return err(format!(
+                    "ext_auth '{}' forward_headers lists '{h}', a maintenance bypass header, \
+                     which never leaves the gateway",
+                    e.name
+                ));
+            }
+        }
         for k in &self.api_keys {
             check_groups(&k.groups, &format!("api_key '{}'", k.name))?;
         }
@@ -5748,6 +5774,14 @@ upstream = "u"
                 route("none", "")
             ),
             "maintenance allow_header may not be x_api_key",
+        );
+        // Nor may an ext_auth service be sent it.
+        bad(
+            format!(
+                "{base}{}[maintenance]\nallow_header = {{ name = \"X-Maintenance-Bypass\", value_file = \"secret:BYPASS\" }}\n[[ext_auth]]\nname = \"authz\"\nurl = \"http://127.0.0.1:9/check\"\nforward_headers = [\"x_maintenance_bypass\"]\n[secrets.env]\nBYPASS = \"env:X\"\n",
+                route("none", "")
+            ),
+            "ext_auth 'authz' forward_headers lists 'x_maintenance_bypass'",
         );
         bad(format!("{base}{}", term("status = 42")), "status must be");
         bad(

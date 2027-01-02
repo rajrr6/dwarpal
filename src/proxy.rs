@@ -208,6 +208,14 @@ fn safe_to_resend(req: &RequestHeader) -> bool {
 const PINGORA_LLM_BODY: usize = 64 * 1024;
 const _: () = assert!(crate::hmacauth::PINGORA_MAX_BODY == PINGORA_LLM_BODY);
 
+/// The maintenance bypass header names kept from the request's route's
+/// upstream, plugins and gRPC metadata (see `Runtime::bypass_headers`).
+fn bypass_headers(ctx: &Ctx) -> &[String] {
+    ctx.route
+        .and_then(|i| ctx.rt.bypass_headers[i].as_deref())
+        .unwrap_or(&[])
+}
+
 /// Accepts a client's request id only if it is short and plain, so it is
 /// safe to echo in headers and logs.
 fn valid_request_id(v: &str) -> bool {
@@ -444,6 +452,8 @@ impl Gateway {
             "tracestate",
             crate::signing::HEADER,
         ];
+        // Nor the maintenance bypass headers.
+        let bypass = bypass_headers(ctx);
         let req = session.req_header();
         let strip_auth = ctx.route().is_some_and(RouteConfig::strips_authorization);
         let mut out: Vec<(String, String)> = req
@@ -454,6 +464,7 @@ impl Gateway {
                 let n = n.as_str().as_bytes();
                 // `eq_hdr` takes `_` for `-`, so spoofed spellings go too.
                 !ours.iter().any(|h| crate::fastcore::eq_hdr(n, h))
+                    && !bypass.iter().any(|h| crate::fastcore::eq_hdr(n, h))
             })
             .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
             .collect();
@@ -747,6 +758,19 @@ impl Gateway {
         let header = |n: &str| req.headers.get(n).and_then(|v| v.to_str().ok());
         let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
         let route = ctx.route().map_or("", |r| r.name.as_str());
+        // A rule's `$header.<name>` never reads a maintenance bypass header,
+        // which would put its value in what goes upstream.
+        let bypass = bypass_headers(ctx);
+        let rule_header = |n: &str| {
+            if bypass
+                .iter()
+                .any(|b| crate::fastcore::eq_hdr(n.as_bytes(), b))
+            {
+                None
+            } else {
+                header(n)
+            }
+        };
         let env = t.env(
             &crate::shaping::Vars {
                 consumer: ctx.consumer.as_deref(),
@@ -754,7 +778,7 @@ impl Gateway {
                 request_id: &ctx.request_id,
                 route,
             },
-            header,
+            rule_header,
             req.uri.query(),
         );
         if t.has_query() {
@@ -1978,11 +2002,18 @@ impl ProxyHttp for Gateway {
         if rt.plugins.applies_to(&route.name) {
             let key_header = rt.cfg.server.api_key_header.as_str();
             let strip_auth = route.strips_authorization();
+            // Nor a maintenance bypass header, under either spelling.
+            let bypass = bypass_headers(ctx);
             let req = session.req_header();
             let headers: Vec<(String, String)> = req
                 .headers
                 .iter()
                 .filter(|(n, _)| !crate::fastcore::eq_hdr(n.as_str().as_bytes(), key_header))
+                .filter(|(n, _)| {
+                    !bypass
+                        .iter()
+                        .any(|h| crate::fastcore::eq_hdr(n.as_str().as_bytes(), h))
+                })
                 .filter(|(n, _)| !(strip_auth && *n == http::header::AUTHORIZATION))
                 .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
                 .collect();
@@ -2360,10 +2391,7 @@ impl ProxyHttp for Gateway {
         }
         // So do the maintenance bypass headers, whether or not the route is
         // terminated now (their `_` spellings go with the spoofs below).
-        let bypass = ctx
-            .route
-            .and_then(|i| ctx.rt.bypass_headers[i].as_deref())
-            .unwrap_or(&[]);
+        let bypass = bypass_headers(ctx);
         for n in bypass {
             upstream_request.remove_header(n.as_str());
         }

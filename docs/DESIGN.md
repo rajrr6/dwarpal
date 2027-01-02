@@ -877,7 +877,13 @@ request in both engines, under either spelling, whether or not the route
 is terminated now: `Runtime::bypass_headers` lists, per route, its own
 `allow_header` and `[maintenance]`'s (enabled or not, listing the route or
 not), so a tester who keeps sending one never hands its value to an
-upstream. `allow_header` may not name a header the gateway or an upstream
+upstream. The same list keeps them from plugins (`on_request`, like the
+API key), from a JSON call's gRPC metadata on Pingora (core's reuses the
+stripped head), and from a transform rule's `$header.<name>`, which reads
+as absent; an `ext_auth` service's `forward_headers` may not name one.
+Mirrors copy the stripped upstream head on both engines; logs, traces and
+attack detection record no header but fixed ones (user agent, referer,
+forwarded-for), which a bypass header may not be. `allow_header` may not name a header the gateway or an upstream
 relies on (framing and hop-by-hop headers, `authorization`, `cookie`,
 `user-agent`, the forwarding and tracing headers, the API key and consumer
 headers). A HEAD answer has no body on either engine. Without a `body` the answer is the gateway's JSON

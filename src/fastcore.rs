@@ -2156,15 +2156,18 @@ async fn prepare<'r>(
     }
 
     // Plugins, after auth and rate limits: they may change the request
-    // head or answer it themselves. They never see the gateway's API key.
+    // head or answer it themselves. They never see the gateway's API key,
+    // nor a maintenance bypass header.
     let plugins = rt.plugins.applies_to(&route.name);
     if plugins {
         let key_header = rt.cfg.server.api_key_header.as_str();
         let strip_auth = route.strips_authorization();
+        let bypass = rt.bypass_headers[route_idx].as_deref().unwrap_or(&[]);
         let headers: Vec<(String, String)> = head
             .hdrs
             .iter()
             .filter(|h| !eq_hdr(slice(b, h.name), key_header))
+            .filter(|h| !bypass.iter().any(|n| eq_hdr(slice(b, h.name), n)))
             .filter(|h| !(strip_auth && eq_ic(slice(b, h.name), "authorization")))
             .filter_map(|h| {
                 Some((
@@ -2272,6 +2275,9 @@ async fn prepare<'r>(
         && upgrade_to.is_none()
     {
         let query = target_str.split_once('?').map(|(_, q)| q);
+        // A rule's `$header.<name>` never reads a maintenance bypass header,
+        // which would put its value in what goes upstream.
+        let bypass = rt.bypass_headers[route_idx].as_deref().unwrap_or(&[]);
         let env = t.env(
             &crate::shaping::Vars {
                 consumer: log.consumer.as_deref(),
@@ -2279,7 +2285,13 @@ async fn prepare<'r>(
                 request_id: &log.request_id,
                 route: &route.name,
             },
-            find_header,
+            |n: &str| {
+                if bypass.iter().any(|b| eq_hdr(n.as_bytes(), b)) {
+                    None
+                } else {
+                    find_header(n)
+                }
+            },
             query,
         );
         let mut client_target = None;
