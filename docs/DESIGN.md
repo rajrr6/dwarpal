@@ -651,8 +651,9 @@ CPU second, and wrong passwords a cheap way to burn the gateway's CPU. So:
   at most those cores. When every permit is taken, a client address (as
   rate limits key it, IPv6 by /64) that already has half the permits'
   worth of checks under way doesn't join the queue: it polls (every 5 ms,
-  backing off to 50 ms) for a permit that is free with nobody queued (tokio's semaphore hands a
-  freed permit to the queue first), for up to the same 2 seconds. So one
+  backing off to 50 ms) for a permit that is free with nobody queued
+  (tokio's semaphore hands a freed permit to the queue first), for up to
+  the same 2 seconds. So one
   address flooding guesses can't keep the others waiting, while an app
   sending parallel sign-ins, or many users behind one proxy, still gets
   every permit the others leave.

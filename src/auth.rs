@@ -1067,7 +1067,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn one_client_cannot_keep_others_waiting() {
+    async fn parallel_sign_ins_from_one_address_succeed() {
         let store = BasicStore::new(&[user("erin", "erin-pw", &[])]);
         let right = basic(b"erin:erin-pw");
         // Each sign-in its own fresh store, so none is answered from the
@@ -1107,8 +1107,8 @@ mod tests {
         let mut held = slots.acquire_many(2).await.unwrap();
         let wait = Duration::from_secs(30);
         // The client over its share asks first, another client after.
-        let mut low = Box::pin(take_slot(&slots, true, wait));
-        let mut high = Box::pin(take_slot(&slots, false, wait));
+        let mut low = std::pin::pin!(take_slot(&slots, true, wait));
+        let mut high = std::pin::pin!(take_slot(&slots, false, wait));
         assert!(poll_once(low.as_mut()).is_none());
         assert!(poll_once(high.as_mut()).is_none());
         // One slot frees: it goes to the queued client, however long the
