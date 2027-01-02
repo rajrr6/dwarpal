@@ -201,7 +201,8 @@ dashboard already keeps (`src/stats.rs`); the one cost per request is a
 latency histogram bucket. Requests in flight come from the core engine's
 own count; the Pingora engine has none to report.
 External authorization services add their own counters and call latency
-histogram, by service, kept in `extauth::Counters`.
+histogram, by service, kept in `extauth::Counters`; token introspection
+endpoints likewise, in `introspect::Counters`.
 
 ### Tracing
 
@@ -702,6 +703,84 @@ first. Only 2xx, 401 and 403 answers
 without `set-cookie` are kept. Counters (allowed, denied, errors, cache
 hits, latency buckets) and an unchanged service's cache carry over config
 reloads by service name.
+
+OAuth 2.0 token introspection (`src/introspect.rs`, `auth = "oauth"`,
+RFC 7662) sits right after external authorization in both engines, in the
+same place among the checks, and is looked up by route index
+(`Runtime::route_oauth`) in the same way, so other routes pay one more
+auth-mode comparison and nothing else. It sends its call over the same
+`authcall` client and pool: the request is a form POST whose head and
+body go out in one write, which `authcall::call` takes as one buffer.
+Introspection only reads the server's state, so the one resend on a
+pooled connection found closed is as safe as for `ext`. The head, with
+the client's Basic credentials for `client_secret_basic`, is built once
+per config build; per call the gateway only form-encodes the token and
+writes the length. The client secret is read when the config loads (so a
+reload picks up a new one), kept in that prebuilt head or body tail, and
+never in the config the admin API shows or in `Debug` output.
+
+An answer is parsed into `Inactive` or an `Active` token: the consumer
+(`consumer_claim`, then `client_id`, then `username`), `exp`, `nbf`,
+whether `aud` and `scope` pass the endpoint's `audience` and
+`required_scopes`, and the `forward_claims` header values, which must be
+valid header values of at most 4 KiB or are left out. The time checks run
+on every request, cached answers included, so a cached token is refused
+the moment its `exp` passes (with the same 60 s leeway as JWTs) and a
+cached not-yet-valid one starts working at its `nbf`. An active answer
+that names no consumer is an endpoint failure (503), not a pass: every
+allowed request has a consumer, so the response cache keys `oauth`
+routes per consumer and needs no `unnamed` case. There is deliberately no
+`failure_mode`: an endpoint that can't be asked always denies.
+
+The cache maps an HMAC-SHA256 of the token, under a key drawn from the
+system RNG when the cache is made, to the parsed answer. Keying by a plain
+hash would let anyone who could read memory or a dump test guessed tokens
+against it; the keyed hash can't be checked without the key, and the map
+never holds the token. An entry lives `cache_secs`, capped by the token's
+`exp`, and an inactive answer at most 10 seconds. Bounds and eviction are
+those of the `ext` cache (10,000 entries, a tenth dropped when all are
+fresh). The cache (with its key) and the counters carry over reloads that
+leave the endpoint's settings unchanged.
+
+Misses for one token are merged: the first request registers a
+`tokio::sync::watch` receiver under the token's HMAC in a second map and
+keeps the sender in a guard; later requests clone the receiver and wait.
+The guard removes the entry when the asking request finishes or is
+dropped (a client gone mid-call), and the sender's drop wakes every
+waiter, so none can hang. A woken waiter uses the cached answer, or, if
+none was kept (the call failed, or the token had already expired), asks
+itself in what is left of its `timeout_ms`, so no request waits longer
+than that in all. The map only holds tokens being asked about right now.
+
+Both engines remove a client's headers named by a `RequestAction`'s
+`remove_headers` or `set_headers` under any spelling (`_` for `-`, any
+case; `fastcore::eq_hdr`), since many frameworks read `x_user_id` as
+`x-user-id`. This covers `forward_claims` and `ext_auth`'s
+`response_headers` and `consumer_header`.
+
+Refusals follow RFC 6750: `401` with `Bearer` when there is no token,
+`Bearer error="invalid_token"` for an inactive, expired, not-yet-valid or
+wrong-audience one, and `403` with `error="insufficient_scope"` and the
+required scopes, precomputed per endpoint. Their outcomes are
+`unauthorized` and `forbidden`, as for the other sign-ins, so they count
+as failed sign-ins. What the upstream gets is, as for `ext`, a plugin
+`RequestAction`: the client's copies of every `forward_claims` header are
+removed and the claims set; config validation refuses headers the gateway
+writes itself and framing headers. The consumer counts under
+`oauth:<endpoint>:<name>` for rate limits, with
+`x-consumer-auth: oauth:<endpoint>`.
+
+Consumer groups on `oauth` routes come from the answer's `groups_claim`,
+read with the JWT verifier's `claim_groups` (a list of strings or one
+space-separated string, at most 64). Both engines put them where a JWT's
+groups go, and the route's `allow_groups`/`deny_groups` check runs right
+after the oauth block, before the rate limit, in the same order in both.
+An endpoint has no static `groups` list (unlike a `[[jwt_issuer]]`), so a
+route with group lists whose endpoint has no `groups_claim` is refused in
+config: it could only refuse everyone. The groups are part of the cached
+answer, so they follow the same cache lifetime as the other claims. The
+client's `Authorization` header still goes upstream on `oauth` routes;
+`strips_authorization` is true only for `basic` routes.
 
 Signed upstream requests (`src/signing.rs`) are an HMAC over the parts of
 the request the gateway decided or wrote: method, target as sent, host,

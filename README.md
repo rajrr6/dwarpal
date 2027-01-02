@@ -120,6 +120,14 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   headers of your choice and a consumer; any other answer, a login
   redirect included, goes back to the client. Answers can be cached. Both
   engines. See [External authorization](#external-authorization).
+- **OAuth 2.0 token introspection** (`auth = "oauth"`): opaque access
+  tokens from Keycloak, Okta, Auth0, Ory Hydra or any RFC 7662 server,
+  checked with its introspection endpoint, as Kong's
+  `oauth2-introspection` does. `active`, `exp`, `nbf`, the audience and
+  required scopes are checked; a claim names the consumer and others
+  become upstream headers. Answers are cached by a keyed hash of the
+  token. Both engines. See
+  [OAuth token introspection](#oauth-token-introspection).
 - **Signed upstream requests** (`sign_secret_file`): every request to that
   upstream carries `x-dwarpal-signature`, an HMAC over the request line,
   host, request id and consumer, so the service can refuse anything that
@@ -1483,16 +1491,17 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `host`, `methods` | optional extra match rules |
 | | `path_exact` | match the path exactly instead of as a prefix (default `false`) |
 | | `strip_prefix` | remove `path_prefix` before forwarding |
-| | `auth` | `"none"` (default), `"api_key"`, `"jwt"`, `"mtls"`, `"basic"` or `"ext"` |
-| | `allow_groups`, `deny_groups` | consumer groups let in or kept out with `403`, after sign-in: a consumer in any `deny_groups` group is refused first, and a non-empty `allow_groups` admits only consumers in one of its groups. Not with `auth = "none"` or `"ext"` (an ext_auth service names no groups). See [Consumer groups](#consumer-groups) |
+| | `auth` | `"none"` (default), `"api_key"`, `"jwt"`, `"mtls"`, `"basic"`, `"ext"` or `"oauth"` |
+| | `allow_groups`, `deny_groups` | consumer groups let in or kept out with `403`, after sign-in: a consumer in any `deny_groups` group is refused first, and a non-empty `allow_groups` admits only consumers in one of its groups. Not with `auth = "none"` or `"ext"` (an ext_auth service names no groups), nor with `"oauth"` unless the endpoint has a `groups_claim`. See [Consumer groups](#consumer-groups) |
 | | `realm` | with `auth = "basic"`: the realm of the `WWW-Authenticate: Basic` challenge (default: the route's name) |
 | | `forward_credentials` | with `auth = "basic"`: pass the client's `Authorization` header on to the upstream and plugins (default `false`: removed, so the upstream never sees the password) |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
 | | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory, and with `[cluster]` also in the site's store, so every gateway of the site sees them and the per-caller quota counts across all of them. Not on LLM or MCP routes |
-| | `cache` | `{ ttl_secs = 60, statuses = [200, 203, 204, 300, 301, 308, 404, 410], key_headers = [], ignore_query = false, shared = false, respect_cache_control = true, max_body_bytes = 1048576, stale_if_error_secs = 0 }` (these are the defaults): `GET` answers with a listed status are kept in the gateway's memory and sent again with `x-cache: HIT` and `age`; the upstream's answer goes out with `x-cache: MISS`. The key is route, host, path and query (path alone with `ignore_query`), the `key_headers` values, and the signed-in consumer (unless `shared`). An answer is kept for its `s-maxage` or `max-age` less `Age`, or `ttl_secs` when it gives neither; one with `no-store`, `private`, `no-cache`, `Set-Cookie` or `Vary: *` is not kept (`respect_cache_control = false` keeps any listed status for `ttl_secs`, still never one with `Set-Cookie`). `Vary` keeps one answer per set of values; an answer the upstream compressed always varies by `accept-encoding`. A request with a cookie or an `Authorization` header the gateway didn't check goes upstream, unless that header is in `key_headers`. On an `auth = "ext"` route whose service named no consumer, every request goes upstream (unless `shared`). A client's own `Cache-Control: no-cache` is not obeyed, so no client can send every request through; empty the cache with `POST /api/cache/purge`. With `stale_if_error_secs`, an expired answer is kept that much longer and sent with `x-cache: STALE` when the upstream can't be reached, has no healthy target or answers 5xx. Answers larger than `max_body_bytes` are passed on, not kept. On a route that compresses, kept answers are compressed for each client. Each gateway keeps its cache in its own memory, `[cache] max_bytes` in all (default 256 MiB), least recently used dropped first. With `[cluster]` the gateways of a site share it: an answer one gateway keeps (body up to 1 MiB) is copied, in the background and signed with the fleet's secret, through the site's store to the others, so it is a hit on every gateway within about a second, and a purge on one empties all. A request never waits for the store; when it is down each gateway caches on its own. `[cache] fleet = false` turns sharing off. Not on LLM or redirect routes |
+| | `cache` | `{ ttl_secs = 60, statuses = [200, 203, 204, 300, 301, 308, 404, 410], key_headers = [], ignore_query = false, shared = false, respect_cache_control = true, max_body_bytes = 1048576, stale_if_error_secs = 0 }` (these are the defaults): `GET` answers with a listed status are kept in the gateway's memory and sent again with `x-cache: HIT` and `age`; the upstream's answer goes out with `x-cache: MISS`. The key is route, host, path and query (path alone with `ignore_query`), the `key_headers` values, and the signed-in consumer (unless `shared`). An answer is kept for its `s-maxage` or `max-age` less `Age`, or `ttl_secs` when it gives neither; one with `no-store`, `private`, `no-cache`, `Set-Cookie` or `Vary: *` is not kept (`respect_cache_control = false` keeps any listed status for `ttl_secs`, still never one with `Set-Cookie`). `Vary` keeps one answer per set of values; an answer the upstream compressed always varies by `accept-encoding`. A request with a cookie or an `Authorization` header the gateway didn't check goes upstream, unless that header is in `key_headers`. On an `auth = "ext"` route whose service named no consumer, every request goes upstream (unless `shared`); `auth = "oauth"` routes always have a consumer. A client's own `Cache-Control: no-cache` is not obeyed, so no client can send every request through; empty the cache with `POST /api/cache/purge`. With `stale_if_error_secs`, an expired answer is kept that much longer and sent with `x-cache: STALE` when the upstream can't be reached, has no healthy target or answers 5xx. Answers larger than `max_body_bytes` are passed on, not kept. On a route that compresses, kept answers are compressed for each client. Each gateway keeps its cache in its own memory, `[cache] max_bytes` in all (default 256 MiB), least recently used dropped first. With `[cluster]` the gateways of a site share it: an answer one gateway keeps (body up to 1 MiB) is copied, in the background and signed with the fleet's secret, through the site's store to the others, so it is a hit on every gateway within about a second, and a purge on one empties all. A request never waits for the store; when it is down each gateway caches on its own. `[cache] fleet = false` turns sharing off. Not on LLM or redirect routes |
 | | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. Only GET, HEAD and OPTIONS without a body are copied, so a write is never carried out twice; the copy has no `x-dwarpal-signature`, and a TLS mirror gets its own name as `host`. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
 | | `ext_auth` | with `auth = "ext"`, the `[[ext_auth]]` service that decides (required) |
+| | `oauth_introspection` | with `auth = "oauth"`, the `[[oauth_introspection]]` endpoint that checks the bearer token (required) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
 | | `ip_rate_limit` | a limit for each client address, checked before the API key, token, certificate or password, so failed sign-ins count too |
 | | `total_rate_limit` | one limit for the whole route, shared by every caller, on top of each caller's own; a caller it refuses keeps its own token |
@@ -1531,6 +1540,16 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `failure_mode` | when it can't be reached, times out or answers something unreadable: `"deny"` (default, 503) or `"allow"` (through, with no consumer) |
 | | `cache_secs` | keep allowed and refused answers this long for the same request (default `0`, off; at most `3600`) |
 | | `header_files` | `{ header = "path" }`: headers sent to it with the value read from a file or `secret:NAME`, such as a token it checks |
+| `[[oauth_introspection]]` | `name`, `url` | an OAuth 2.0 token introspection endpoint (RFC 7662) for `auth = "oauth"` routes, `http://` or `https://` (no query). See [OAuth token introspection](#oauth-token-introspection) |
+| | `client_id`, `client_secret_file` | the gateway's client credentials at the authorization server; the secret comes from a file or `secret:NAME`, never inline (both required) |
+| | `auth_method` | `"client_secret_basic"` (default, HTTP Basic) or `"client_secret_post"` (in the form body) |
+| | `timeout_ms` | longest wait for its answer, connecting included, 1 to 60000 (default `500`); a failing or slow endpoint always gives `503` |
+| | `audience` | a name or a list: the answer's `aud` must hold one of them (optional) |
+| | `required_scopes` | scopes the answer's `scope` must all hold; a token short of one gets `403` `insufficient_scope` (optional) |
+| | `consumer_claim` | the claim naming the consumer (default `"sub"`; then `client_id`, then `username`) |
+| | `forward_claims` | `{ claim = "header" }`, such as `{ sub = "x-user-id", scope = "x-scopes" }`: claims set on the upstream request; a client's own headers of these names are always removed |
+| | `cache_secs` | keep answers this long, never past the token's `exp` (default `60`, `0` = off, at most `3600`); inactive tokens at most 10 seconds |
+| | `groups_claim` | a claim (a list of strings, or one string of space-separated names) giving the consumer's groups for routes' `allow_groups` and `deny_groups`, as for `[[jwt_issuer]]` (optional; without it, group lists are refused on the endpoint's routes) |
 
 ## HTTP Basic auth
 
@@ -1621,7 +1640,8 @@ deny_groups = ["suspended"]       # checked first
 ```
 
 `groups` works on `[[api_key]]`, `[[basic_auth_user]]`, `[[client_cert]]`
-and `[[jwt_issuer]]`. After the consumer signs in, and after its `routes`
+and `[[jwt_issuer]]`; `groups_claim` on `[[jwt_issuer]]` and
+`[[oauth_introspection]]`. After the consumer signs in, and after its `routes`
 are checked, a consumer in any `deny_groups` group gets `403` ("this
 consumer is in a group this route denies"), and with `allow_groups` set,
 one in none of them gets `403` ("this consumer is in no group this route
@@ -1629,7 +1649,10 @@ allows"). A route with neither list works as before. Group lists need a
 signed-in consumer, so they are refused on a route with `auth = "none"`.
 They are refused on `auth = "ext"` routes too: an ext_auth service names a
 consumer but no groups, so let the service itself decide who may call the
-route. `dwarpal_group_denied_total` counts the refusals. The developer
+route. On `auth = "oauth"` routes the groups come only from the
+introspection answer's `groups_claim`, so group lists are refused on a
+route whose endpoint has none. `dwarpal_group_denied_total` counts the
+refusals. The developer
 portal lists an `api_key` route only for keys its groups let in.
 
 ## External authorization
@@ -1719,6 +1742,105 @@ Metrics, per service: `dwarpal_ext_auth_allowed_total`,
 `ext` and the configured services. The developer portal leaves `ext`
 routes out, as it does `jwt` ones, since portal users sign in with API
 keys.
+
+## OAuth token introspection
+
+A route with `auth = "oauth"` takes opaque (non-JWT) access tokens from an
+authorization server such as Keycloak, Okta, Auth0, Ory Hydra or any
+server with an [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)
+introspection endpoint, as Kong's `oauth2-introspection` and APISIX's
+`openid-connect` (introspection mode) do, on both engines.
+
+```toml
+[[oauth_introspection]]
+name = "keycloak"
+url = "https://sso.example.com/realms/main/protocol/openid-connect/token/introspect"
+client_id = "dwarpal"
+client_secret_file = "secret:KEYCLOAK_CLIENT_SECRET"
+audience = "orders-api"
+required_scopes = ["orders:read"]
+forward_claims = { sub = "x-user-id", scope = "x-scopes" }
+
+[[route]]
+name = "orders"
+path_prefix = "/orders"
+upstream = "orders"
+auth = "oauth"
+oauth_introspection = "keycloak"
+```
+
+The token comes from `Authorization: Bearer <token>`. The gateway POSTs
+`token=<token>&token_type_hint=access_token` (form-encoded) to `url`,
+signed in with `client_id` and the secret read from `client_secret_file`
+(a file or `secret:NAME`, see [docs/SECRETS.md](docs/SECRETS.md); it is
+read when the config loads, and never shown by the admin API). With
+`auth_method = "client_secret_basic"` (the default) they go in an HTTP
+Basic header, form-encoded first as RFC 6749 section 2.3.1 asks; with
+`"client_secret_post"` they go in the body.
+
+- **Allowed**: the answer says `"active": true`, its `exp` has not passed
+  and its `nbf` has (both with 60 seconds' leeway), its `aud` (a string or
+  a list) holds one of `audience` when that is set, and its
+  space-separated `scope` holds every one of `required_scopes`. The claim
+  `consumer_claim` (default `sub`, then `client_id`, then `username`)
+  becomes the consumer: it is in the access log, counts for the route's
+  `rate_limit` (each consumer in its own bucket) and reaches the upstream
+  in `x-consumer-name`, with `x-consumer-auth: oauth:<name>`. Each
+  `forward_claims` claim is set as its header (lists joined with `, `); a
+  client's own headers of those names are always removed, under any
+  spelling (`x_user_id` too, which many frameworks read as `x-user-id`),
+  on both engines, so none can be forged. With `groups_claim`, that claim gives the consumer's groups, read
+  as a JWT's are, and the route's `allow_groups` and `deny_groups` are
+  checked right after (403 on refusal; see
+  [Consumer groups](#consumer-groups)). The `Authorization` header goes
+  upstream as it came (only `auth = "basic"` removes it).
+- **Refused**, with `WWW-Authenticate` as RFC 6750 says: no token gets
+  `401` and `Bearer`; an inactive, expired or not-yet-valid token, or one
+  for another audience, gets `401` and `Bearer error="invalid_token"`; a
+  token short of a scope gets `403` and `Bearer
+  error="insufficient_scope", scope="<required_scopes>"`. These count as
+  failed sign-ins.
+- **Endpoint failure** (connection refused, `timeout_ms` passed, a status
+  other than 200, an answer that is not JSON or names no consumer): always
+  `503` with `auth_unavailable`. There is no setting to let requests
+  through when the endpoint fails. Failures are logged at most every 10
+  seconds per endpoint.
+
+The client's address lists, blocks after an attack and `ip_rate_limit`
+are checked first, so the endpoint is never asked about a request the
+gateway would refuse anyway. Plugins and `request_headers` run after it.
+
+Answers are kept for `cache_secs` (default 60; `0` turns the cache off),
+never past the token's `exp`; answers that a token is inactive are kept at
+most 10 seconds, so a new token works soon. The checks above run again on
+every request, cached answers included. The cache key is an HMAC-SHA256 of
+the token under a random key made when the gateway starts, so the cache
+never holds a token or anything to test guesses against. It holds at most
+10,000 answers per endpoint; when full of fresh ones a tenth are dropped.
+A reload that leaves an endpoint's settings unchanged keeps its cache.
+Requests that arrive together with the same uncached token make one call:
+the others wait for its answer (within their own `timeout_ms`), and ask
+themselves only if it could not be kept.
+
+Every allowed request has a consumer, so a route's response `cache` keeps
+answers per consumer, as for API keys and JWTs. Two tokens of the same
+consumer share its cached answers, as two JWTs with one subject do: if the
+upstream's answer depends on a forwarded claim that can differ between a
+consumer's tokens (such as `x-scopes`), don't give that route a `cache`.
+
+Connections to the endpoint are kept alive and reused, as for
+`[[ext_auth]]`. Use `https://` unless it is on the same host or a private
+network: tokens and the client secret travel on this connection.
+
+Metrics, per endpoint: `dwarpal_oauth_introspection_active_total`
+(requests let through), `dwarpal_oauth_introspection_inactive_total`
+(refused: inactive, expired, wrong audience or short of a scope; a request
+with no token asks no one and is not counted),
+`dwarpal_oauth_introspection_errors_total`,
+`dwarpal_oauth_introspection_cache_hits_total` and the histogram
+`dwarpal_oauth_introspection_duration_seconds`. The dashboard's route
+editor offers `oauth` and the configured endpoints. The developer portal
+leaves `oauth` routes out, since portal users sign in with API keys.
 
 ## Signed requests
 

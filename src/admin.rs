@@ -263,6 +263,20 @@ fn public_config(cfg: &Config) -> Value {
             "cache_secs": e.cache_secs,
             "header_files": e.header_files.keys().collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
+        // Never the client secret, nor where it is kept.
+        "oauth_introspection": cfg.oauth_introspection.iter().map(|o| json!({
+            "name": o.name,
+            "url": o.url,
+            "client_id": o.client_id,
+            "auth_method": o.auth_method,
+            "timeout_ms": o.timeout_ms,
+            "audience": o.audience,
+            "required_scopes": o.required_scopes,
+            "consumer_claim": o.consumer_claim,
+            "forward_claims": o.forward_claims,
+            "groups_claim": o.groups_claim,
+            "cache_secs": o.cache_secs,
+        })).collect::<Vec<_>>(),
         "client_certs": cfg.client_certs.iter().map(|c| json!({
             "name": c.name,
             "routes": c.routes,

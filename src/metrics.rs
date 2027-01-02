@@ -287,6 +287,7 @@ pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64
     }
 
     render_ext_auth(&mut out, &rt.ext_auth);
+    render_oauth_introspection(&mut out, &rt.oauth_introspection);
     crate::transform::render_metrics(&mut out, &rt.cfg.routes, &rt.transforms);
 
     header(
@@ -374,29 +375,104 @@ fn render_ext_auth(out: &mut String, services: &[Arc<crate::extauth::Service>]) 
         "Time an external authorization service took to answer, by service.",
     );
     for s in services {
-        let name = label(s.name());
         let c = &s.counters;
-        let mut cumulative = 0;
-        for (i, bound) in LATENCY_BOUNDS.iter().enumerate() {
-            cumulative += c.latency[i].load(Relaxed);
+        service_latency(
+            out,
+            "dwarpal_ext_auth_duration_seconds",
+            s.name(),
+            &c.latency,
+            c.calls.load(Relaxed),
+            c.latency_micros.load(Relaxed),
+        );
+    }
+}
+
+/// One service's rows of a latency histogram: `latency` holds calls per
+/// `LATENCY_BOUNDS` bucket, not cumulative.
+fn service_latency(
+    out: &mut String,
+    metric: &str,
+    service: &str,
+    latency: &[std::sync::atomic::AtomicU64],
+    calls: u64,
+    micros: u64,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let name = label(service);
+    let mut cumulative = 0;
+    for (i, bound) in LATENCY_BOUNDS.iter().enumerate() {
+        cumulative += latency[i].load(Relaxed);
+        let _ = writeln!(
+            out,
+            "{metric}_bucket{{service=\"{name}\",le=\"{bound}\"}} {cumulative}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{metric}_bucket{{service=\"{name}\",le=\"+Inf\"}} {calls}"
+    );
+    let _ = writeln!(
+        out,
+        "{metric}_sum{{service=\"{name}\"}} {}",
+        micros as f64 / 1e6
+    );
+    let _ = writeln!(out, "{metric}_count{{service=\"{name}\"}} {calls}");
+}
+
+/// Adds each `[[oauth_introspection]]` endpoint's answers and call
+/// latency. Nothing without endpoints.
+fn render_oauth_introspection(out: &mut String, services: &[Arc<crate::introspect::Service>]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if services.is_empty() {
+        return;
+    }
+    for (name, help, pick) in [
+        (
+            "dwarpal_oauth_introspection_active_total",
+            "Requests let through with an active token that passed every check (cached answers included).",
+            (|c: &crate::introspect::Counters| c.active.load(Relaxed)) as fn(&_) -> u64,
+        ),
+        (
+            "dwarpal_oauth_introspection_inactive_total",
+            "Requests refused because the token was inactive, expired, not yet valid, for another audience or short of a scope (cached answers included).",
+            |c| c.inactive.load(Relaxed),
+        ),
+        (
+            "dwarpal_oauth_introspection_errors_total",
+            "Calls to an introspection endpoint that failed, timed out or got an unusable answer (each a 503).",
+            |c| c.errors.load(Relaxed),
+        ),
+        (
+            "dwarpal_oauth_introspection_cache_hits_total",
+            "Requests answered from an introspection endpoint's cache.",
+            |c| c.cache_hits.load(Relaxed),
+        ),
+    ] {
+        header(out, name, "counter", help);
+        for s in services {
             let _ = writeln!(
                 out,
-                "dwarpal_ext_auth_duration_seconds_bucket{{service=\"{name}\",le=\"{bound}\"}} {cumulative}"
+                "{name}{{service=\"{}\"}} {}",
+                label(s.name()),
+                pick(&s.counters)
             );
         }
-        let calls = c.calls.load(Relaxed);
-        let _ = writeln!(
+    }
+    header(
+        out,
+        "dwarpal_oauth_introspection_duration_seconds",
+        "histogram",
+        "Time an introspection endpoint took to answer, by endpoint.",
+    );
+    for s in services {
+        let c = &s.counters;
+        service_latency(
             out,
-            "dwarpal_ext_auth_duration_seconds_bucket{{service=\"{name}\",le=\"+Inf\"}} {calls}"
-        );
-        let _ = writeln!(
-            out,
-            "dwarpal_ext_auth_duration_seconds_sum{{service=\"{name}\"}} {}",
-            c.latency_micros.load(Relaxed) as f64 / 1e6
-        );
-        let _ = writeln!(
-            out,
-            "dwarpal_ext_auth_duration_seconds_count{{service=\"{name}\"}} {calls}"
+            "dwarpal_oauth_introspection_duration_seconds",
+            s.name(),
+            &c.latency,
+            c.calls.load(Relaxed),
+            c.latency_micros.load(Relaxed),
         );
     }
 }
@@ -626,6 +702,44 @@ upstream = "users"
         let (again, _) = Runtime::build_reusing(rt.cfg.clone(), Some(&rt)).unwrap();
         assert_eq!(again.ext_auth[0].counters.allowed.load(Relaxed), 3);
         assert!(!render(&runtime(), &Stats::new().snapshot(), "core", None).contains("ext_auth"));
+    }
+
+    #[test]
+    fn renders_oauth_introspection_counts_and_latency() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let secret =
+            std::env::temp_dir().join(format!("dwarpal-metrics-oauth-{}", std::process::id()));
+        std::fs::write(&secret, "s").unwrap();
+        let cfg = Config::from_toml(&format!(
+            "[server]\nlisten = \"127.0.0.1:1\"\n\n[[oauth_introspection]]\nname = \"kc\"\nurl = \"http://127.0.0.1:9/\"\nclient_id = \"gw\"\nclient_secret_file = \"{}\"\n",
+            secret.display()
+        ))
+        .unwrap();
+        let rt = Runtime::build(cfg).unwrap();
+        let _ = std::fs::remove_file(&secret);
+        let c = &rt.oauth_introspection[0].counters;
+        c.active.fetch_add(3, Relaxed);
+        c.inactive.fetch_add(2, Relaxed);
+        c.errors.fetch_add(1, Relaxed);
+        c.cache_hits.fetch_add(5, Relaxed);
+        c.latency[1].fetch_add(4, Relaxed);
+        c.calls.fetch_add(4, Relaxed);
+        c.latency_micros.fetch_add(2_000, Relaxed);
+        let text = render(&rt, &Stats::new().snapshot(), "core", None);
+        for line in [
+            "dwarpal_oauth_introspection_active_total{service=\"kc\"} 3",
+            "dwarpal_oauth_introspection_inactive_total{service=\"kc\"} 2",
+            "dwarpal_oauth_introspection_errors_total{service=\"kc\"} 1",
+            "dwarpal_oauth_introspection_cache_hits_total{service=\"kc\"} 5",
+            "dwarpal_oauth_introspection_duration_seconds_bucket{service=\"kc\",le=\"0.0005\"} 0",
+            "dwarpal_oauth_introspection_duration_seconds_bucket{service=\"kc\",le=\"0.001\"} 4",
+            "dwarpal_oauth_introspection_duration_seconds_bucket{service=\"kc\",le=\"+Inf\"} 4",
+            "dwarpal_oauth_introspection_duration_seconds_sum{service=\"kc\"} 0.002",
+            "dwarpal_oauth_introspection_duration_seconds_count{service=\"kc\"} 4",
+        ] {
+            assert!(text.contains(line), "missing {line}\n{text}");
+        }
+        assert!(!render(&runtime(), &Stats::new().snapshot(), "core", None).contains("oauth"));
     }
 
     #[test]

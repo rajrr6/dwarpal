@@ -47,7 +47,7 @@ const GATEWAY_WRITES: [&str; 6] = [
     "x-request-id",
 ];
 /// Headers that describe a connection or a body, not the request.
-const FRAMING: [&str; 11] = [
+pub(crate) const FRAMING: [&str; 11] = [
     "host",
     "content-length",
     "transfer-encoding",
@@ -61,11 +61,11 @@ const FRAMING: [&str; 11] = [
     "expect",
 ];
 
-fn header_name(n: &str) -> bool {
+pub(crate) fn header_name(n: &str) -> bool {
     http::HeaderName::from_bytes(n.as_bytes()).is_ok()
 }
 
-fn in_list(list: &[&str], n: &str) -> bool {
+pub(crate) fn in_list(list: &[&str], n: &str) -> bool {
     list.iter().any(|h| h.eq_ignore_ascii_case(n))
 }
 
@@ -592,7 +592,7 @@ impl Service {
 
 /// A consumer name must be safe in a header and a log line, as a token's
 /// subject is.
-fn valid_consumer(c: &str) -> bool {
+pub(crate) fn valid_consumer(c: &str) -> bool {
     !c.is_empty() && c.len() <= 256 && c.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
 }
 

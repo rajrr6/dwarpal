@@ -1418,6 +1418,21 @@ mod tests {
         assert!(f(&[("x-session", "s1")], &unnamed).is_none());
         assert!(f(&[], &unnamed).is_none());
         assert!(fill(&shared, "r", "h", "/me", &unnamed, Vec::new()).is_some());
+        // An `oauth` route always names the consumer (an answer naming no
+        // one is a 503), so its answers are kept per consumer, and apart
+        // from a JWT subject or an API key of the same name.
+        let oauth = |who| Caller {
+            consumer: Some(who),
+            auth: Some("oauth:kc"),
+            unnamed: false,
+        };
+        let a = f(&[("authorization", "Bearer t1")], &oauth("alice")).unwrap();
+        let a2 = f(&[("authorization", "Bearer t2")], &oauth("alice")).unwrap();
+        let b = f(&[("authorization", "Bearer t3")], &oauth("bob")).unwrap();
+        let jwt_alice = f(&[("authorization", "Bearer x")], &alice).unwrap();
+        assert_eq!(a.key, a2.key);
+        assert_ne!(a.key, b.key);
+        assert_ne!(a.key, jwt_alice.key);
     }
 
     #[test]

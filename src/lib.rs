@@ -31,6 +31,7 @@ pub mod grpc;
 pub mod grpc_json;
 pub mod http_client;
 pub mod idempotency;
+pub mod introspect;
 pub mod iplist;
 pub mod jwt;
 pub mod kube;

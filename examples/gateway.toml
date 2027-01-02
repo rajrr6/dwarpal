@@ -188,6 +188,34 @@ groups = ["merchants"]                                     # for routes' allow_g
 # auth = "ext"
 # ext_auth = "sso"
 
+# OAuth 2.0 token introspection (RFC 7662): opaque access tokens from
+# Keycloak, Okta, Auth0, Ory Hydra or another authorization server, for
+# routes with auth = "oauth" and oauth_introspection = "keycloak". The
+# gateway POSTs token=<bearer token>&token_type_hint=access_token to the
+# endpoint. Active tokens that pass exp, nbf, audience and required_scopes
+# go through; others get 401 (invalid_token) or 403 (insufficient_scope).
+# A failing or slow endpoint always gives 503.
+# [[oauth_introspection]]
+# name = "keycloak"
+# url = "https://sso.example.com/realms/main/protocol/openid-connect/token/introspect"
+# client_id = "dwarpal"
+# client_secret_file = "secret:KEYCLOAK_CLIENT_SECRET"   # or a file path; never inline
+# auth_method = "client_secret_basic"      # or "client_secret_post"
+# timeout_ms = 500
+# audience = "orders-api"                  # aud must hold one (a name or a list)
+# required_scopes = ["orders:read"]        # all must be in scope
+# consumer_claim = "sub"                   # then client_id, then username
+# forward_claims = { sub = "x-user-id", scope = "x-scopes" }   # claim = upstream header
+# groups_claim = "groups"                  # for routes' allow_groups / deny_groups
+# cache_secs = 60                          # never past exp; inactive at most 10 s; 0 = off
+#
+# [[route]]
+# name = "orders-oauth"
+# path_prefix = "/v2/orders"
+# upstream = "orders"
+# auth = "oauth"
+# oauth_introspection = "keycloak"
+
 # Mutual TLS: clients with a certificate from this CA, each pinned by its
 # SHA-256, for routes with auth = "mtls". Needs [server.tls].
 # [server.tls.client_auth]

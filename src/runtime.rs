@@ -50,6 +50,11 @@ pub struct Runtime {
     /// Each route's ext_auth service, by route index; `None` for a route
     /// without `auth = "ext"`.
     pub route_ext_auth: Vec<Option<Arc<crate::extauth::Service>>>,
+    /// Every `[[oauth_introspection]]` endpoint, in config order.
+    pub oauth_introspection: Vec<Arc<crate::introspect::Service>>,
+    /// Each route's introspection endpoint, by route index; `None` for a
+    /// route without `auth = "oauth"`.
+    pub route_oauth: Vec<Option<Arc<crate::introspect::Service>>>,
     /// Signing secrets, by upstream name.
     pub signers: HashMap<String, Arc<Vec<u8>>>,
     pub balancers: HashMap<String, Arc<Balancer>>,
@@ -206,6 +211,10 @@ impl Runtime {
         let grpc_json = crate::grpc_json::build_all(&cfg.routes).map_err(std::io::Error::other)?;
         let (ext_auth, route_ext_auth) =
             crate::extauth::build_all(&cfg, previous.map_or(&[][..], |p| &p.ext_auth))?;
+        let (oauth_introspection, route_oauth) = crate::introspect::build_all(
+            &cfg,
+            previous.map_or(&[][..], |p| &p.oauth_introspection),
+        )?;
         let route_limits = (0..cfg.routes.len())
             .map(|i| policy.for_route(i).rate_limit)
             .collect();
@@ -240,6 +249,8 @@ impl Runtime {
         let rt = Runtime {
             ext_auth,
             route_ext_auth,
+            oauth_introspection,
+            route_oauth,
             log_sinks,
             ip_rules,
             shapes,

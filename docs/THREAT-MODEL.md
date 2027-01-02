@@ -75,6 +75,9 @@ to serve their own APIs, not to be honest about framing.
 | A consumer reaching a route its group is kept from | `deny_groups` then `allow_groups`, checked on both engines after sign-in; lists on a route without sign-in are refused in config |
 | Guessing invite tokens | the same 256-bit tokens; failed portal sign-ins and invite uses throttled per IP |
 | Reusing an invite | used invites are removed in the same config change that adds the key, under the config lock |
+| Forging the claims an `auth = "oauth"` route passes upstream (`forward_claims`, such as `x-user-id`) | the client's own headers of those names are always removed, allowed or not, under any spelling (`x_user_id`, any case), on both engines, and the same holds for `ext_auth` `response_headers`; only the introspection answer's values are set; headers the gateway writes itself can't be targets (config check) |
+| Getting a request through an `oauth` route while the introspection endpoint is down or slow | there is no fail-open setting: any failure, timeout, non-200 status or unreadable answer is a 503; an active answer naming no consumer is a failure too |
+| Reusing a cached introspection answer past the token's life, or for another token | entries live at most `cache_secs` and never past `exp`; `exp`/`nbf` are checked again on every use; entries are keyed by the token's HMAC, so one token's answer is never found for another |
 
 ### Taking over the gateway's config
 
@@ -144,6 +147,13 @@ to the code they cover, weekly, and by hand. See [fuzz/README.md](../fuzz/README
   listener private.
 - **Trace ids are unique, not secret.** Don't use them for anything that
   needs to be unguessable.
+- **A revoked opaque token works until its cached answer expires.** With
+  `[[oauth_introspection]]` caching on (the default, 60 s), a token the
+  authorization server revokes is still accepted for up to `cache_secs`.
+  Set `cache_secs = 0` where revocation must take effect at once. The
+  cache key is an HMAC of the token under a random per-process key, so the
+  cache itself holds no token and nothing to test guesses against; the
+  introspection client secret lives in process memory like other secrets.
 - **Secrets from `[secrets]` live in process memory** in plain form, as
   environment variables do. Anyone who can read the gateway's memory or
   attach a debugger as its user can read them. The identity the gateway
