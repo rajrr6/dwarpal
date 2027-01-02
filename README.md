@@ -13,7 +13,7 @@ controls and payments-grade security built in rather than bolted on.
 Documentation: <https://rajrr6.github.io/dwarpal/>, with a
 [getting-started guide](https://rajrr6.github.io/dwarpal/getting-started.html).
 
-> Status: **v0.19.0.** The core request path works and is tested. It is not
+> Status: **v0.20.0.** The core request path works and is tested. It is not
 > production-hardened yet. See the [roadmap](#roadmap).
 
 ## What works today
@@ -203,13 +203,13 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   ```sh
   docker run --rm -p 8080:8080 \
     -v "$PWD/examples/gateway.toml:/etc/dwarpal/gateway.toml:ro" \
-    ghcr.io/rajrr6/dwarpal:0.19.0
+    ghcr.io/rajrr6/dwarpal:0.20.0
   ```
 
 - **Kubernetes**, with the Helm chart in [deploy/helm/dwarpal](deploy/helm/dwarpal/README.md):
 
   ```sh
-  helm install gw oci://ghcr.io/rajrr6/charts/dwarpal --version 0.19.0 -f my-values.yaml
+  helm install gw oci://ghcr.io/rajrr6/charts/dwarpal --version 0.20.0 -f my-values.yaml
   ```
 
   Pods run as a non-root user with a read-only root filesystem. CI installs
