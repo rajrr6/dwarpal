@@ -441,7 +441,7 @@ fn hash_slots() -> &'static tokio::sync::Semaphore {
 /// Slow hashes under way (or waiting for a slot) per client address. When
 /// every slot is busy, a client that already has [`per_client_slots`]
 /// checks under way does not join the queue: it takes a slot only when one
-/// is free with nobody queued (see [`low_priority_slot`]), so one client
+/// is free with nobody queued (see [`take_slot`]), so one client
 /// flooding wrong passwords can't keep the others waiting.
 fn client_checks() -> &'static dashmap::DashMap<String, usize> {
     static CHECKS: std::sync::OnceLock<dashmap::DashMap<String, usize>> =
@@ -460,22 +460,39 @@ fn hash_slots_total() -> usize {
     (n / 2).clamp(1, 16)
 }
 
-/// How often a client over its share looks for a free slot.
+/// How often a client over its share first looks for a free slot; the
+/// wait doubles after each miss, up to [`LOW_PRIORITY_POLL_MAX`].
 const LOW_PRIORITY_POLL: Duration = Duration::from_millis(5);
+const LOW_PRIORITY_POLL_MAX: Duration = Duration::from_millis(50);
 
-/// A slot for a client over its share: one found free while nobody is
-/// queued (the semaphore hands a freed slot to the queue first, so
-/// `try_acquire` only succeeds then), within [`BASIC_WAIT`].
-async fn low_priority_slot() -> Option<tokio::sync::SemaphorePermit<'static>> {
-    let until = Instant::now() + BASIC_WAIT;
+/// A slot from `slots` within `wait`. A client under its share queues
+/// for one, first come, first served. One over its share (`low`) takes a
+/// slot only when it finds one free with nobody queued: tokio's semaphore
+/// hands a freed slot to the queue first, so `try_acquire` only succeeds
+/// then.
+async fn take_slot(
+    slots: &tokio::sync::Semaphore,
+    low: bool,
+    wait: Duration,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    if let Ok(slot) = slots.try_acquire() {
+        return Some(slot);
+    }
+    if !low {
+        return tokio::time::timeout(wait, slots.acquire()).await.ok()?.ok();
+    }
+    let until = Instant::now() + wait;
+    let mut poll = LOW_PRIORITY_POLL;
     loop {
-        if let Ok(slot) = hash_slots().try_acquire() {
-            return Some(slot);
-        }
-        if Instant::now() >= until {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return None;
         }
-        tokio::time::sleep(LOW_PRIORITY_POLL).await;
+        tokio::time::sleep(poll.min(left)).await;
+        poll = (poll * 2).min(LOW_PRIORITY_POLL_MAX);
+        if let Ok(slot) = slots.try_acquire() {
+            return Some(slot);
+        }
     }
 }
 
@@ -631,23 +648,14 @@ impl BasicStore {
         let Some(hash) = user.map(|u| &u.hash).or(self.dummy.as_ref()).cloned() else {
             return Err(BasicRefusal::Wrong);
         };
+        // A client that already has its share under way waits behind the
+        // others, so one client flooding guesses can't keep them waiting,
+        // while a busy client (or many behind one proxy) still gets every
+        // slot the others leave.
         let (mine, before) = ClientCheck::enter(&client());
-        let slot = match hash_slots().try_acquire() {
-            Ok(slot) => slot,
-            // Every slot is busy: queue for one (first come, first served),
-            // unless this client already has its share under way. Then it
-            // takes a slot only when it finds one free with nobody queued,
-            // so one client flooding guesses can't keep others waiting,
-            // and a busy client (or many behind one proxy) still gets every
-            // slot the others leave.
-            Err(_) if before >= per_client_slots() => {
-                low_priority_slot().await.ok_or(BasicRefusal::Busy)?
-            }
-            Err(_) => match tokio::time::timeout(BASIC_WAIT, hash_slots().acquire()).await {
-                Ok(Ok(slot)) => slot,
-                _ => return Err(BasicRefusal::Busy),
-            },
-        };
+        let slot = take_slot(hash_slots(), before >= per_client_slots(), BASIC_WAIT)
+            .await
+            .ok_or(BasicRefusal::Busy)?;
         // The slot goes with the hash: if this request is dropped while
         // the hash runs, the slot (and the client's place) stays taken
         // until the hash ends.
@@ -1089,43 +1097,50 @@ mod tests {
         }
         drop(store);
 
-        // Every slot busy, and the flooding client already has its share
-        // under way: another client queued after it still goes first.
-        let flooder = "198.51.100.77";
-        let held: Vec<(ClientCheck, usize)> = (0..per_client_slots())
-            .map(|_| ClientCheck::enter(flooder))
-            .collect();
-        let mut slots: Vec<_> = Vec::new();
-        for _ in 0..hash_slots_total() {
-            slots.push(hash_slots().acquire().await.unwrap());
-        }
-        let order = std::sync::Mutex::new(Vec::new());
-        let first = async {
-            let r = sign_in(flooder).await;
-            order.lock().unwrap().push("flooder");
-            r
-        };
-        let second = async {
-            // Queued after the flooder's request.
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let r = sign_in("198.51.100.78").await;
-            order.lock().unwrap().push("other");
-            r
-        };
-        let free = async {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            // One slot frees: it goes to the queued client.
-            drop(slots.pop());
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            slots.clear();
-        };
-        let (f, o, ()) = tokio::join!(first, second, free);
-        assert!(f.is_ok() && o.is_ok());
-        assert_eq!(*order.lock().unwrap(), ["other", "flooder"]);
+        assert!(!client_checks().contains_key("198.51.100.70"));
+    }
+
+    #[tokio::test]
+    async fn a_client_over_its_share_waits_behind_the_others() {
+        // A pool of its own, so no other test's checks take its slots.
+        let slots = tokio::sync::Semaphore::new(2);
+        let mut held = slots.acquire_many(2).await.unwrap();
+        let wait = Duration::from_secs(30);
+        // The client over its share asks first, another client after.
+        let mut low = Box::pin(take_slot(&slots, true, wait));
+        let mut high = Box::pin(take_slot(&slots, false, wait));
+        assert!(poll_once(low.as_mut()).is_none());
+        assert!(poll_once(high.as_mut()).is_none());
+        // One slot frees: it goes to the queued client, however long the
+        // other keeps looking.
+        drop(held.split(1));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            poll_once(low.as_mut()).is_none(),
+            "the client over its share took the slot"
+        );
+        let other = poll_once(high.as_mut())
+            .flatten()
+            .expect("the queued client got the freed slot");
+        // With a slot free and nobody queued, it gets one.
+        drop(other);
+        assert!(low.await.is_some());
+        // Within its wait, or refused.
         drop(held);
-        // Its places come back, and the entries go, when checks end.
-        for c in ["198.51.100.70", flooder, "198.51.100.78"] {
-            assert!(!client_checks().contains_key(c), "{c}");
+        let _all = slots.acquire_many(2).await.unwrap();
+        assert!(
+            take_slot(&slots, true, Duration::from_millis(20))
+                .await
+                .is_none()
+        );
+    }
+
+    /// Polls a future once: its output if it is ready.
+    fn poll_once<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> Option<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match f.poll(&mut cx) {
+            std::task::Poll::Ready(v) => Some(v),
+            std::task::Poll::Pending => None,
         }
     }
 
