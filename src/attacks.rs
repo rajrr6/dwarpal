@@ -806,8 +806,17 @@ pub fn inspect(r: &Seen) -> Option<(Attack, &'static str)> {
     if let Some(hit) = m.tools.find(&ua) {
         return Some((Attack::ScannerTool, TOOLS[hit.pattern().as_usize()]));
     }
+    // A route's bot rules refused its user agent: a signal like a tool's
+    // name, so a client that keeps coming back can be blocked. A missing
+    // agent (`deny_empty`) is more often a careless client than an attack.
+    if r.outcome == crate::bots::ERROR && !r.user_agent.trim().is_empty() {
+        return Some((Attack::ScannerTool, BOT_RULES));
+    }
     None
 }
+
+/// The pattern shown for a request a route's `[route.bots]` refused.
+pub const BOT_RULES: &str = "a route's bot rules";
 
 // ---- behaviour -------------------------------------------------------------
 
@@ -1768,6 +1777,22 @@ mod tests {
         s.user_agent = "Mozilla/5.0";
         s.referer = "${${lower:j}ndi:rmi://x}";
         assert_eq!(inspect(&s).map(|x| x.0), Some(Attack::Log4shell));
+    }
+
+    #[test]
+    fn bot_refusals_are_a_signal() {
+        let mut s = seen("/api", "");
+        s.user_agent = "MyCrawler/1.0";
+        assert_eq!(inspect(&s), None);
+        s.status = 403;
+        s.outcome = crate::bots::ERROR;
+        assert_eq!(inspect(&s), Some((Attack::ScannerTool, BOT_RULES)));
+        // A known tool's own name still shows first.
+        s.user_agent = "sqlmap/1.8";
+        assert_eq!(inspect(&s), Some((Attack::ScannerTool, "sqlmap")));
+        // No agent at all is not one.
+        s.user_agent = "";
+        assert_eq!(inspect(&s), None);
     }
 
     #[test]

@@ -97,6 +97,9 @@ pub struct Ctx {
     /// The body, already read whole for the route's OpenAPI check; what
     /// reads it whole again starts from here.
     read_body: Option<Vec<u8>>,
+    /// The SHA-256 an `auth = "hmac"` route's signature gives for the
+    /// body, with `hmac_validate_body`.
+    hmac_digest: Option<[u8; 32]>,
     /// The answer to check against the route's OpenAPI spec, and the copy
     /// of its body being kept for the check.
     openapi_resp: Option<Box<crate::openapi::ResponseCheck>>,
@@ -203,6 +206,14 @@ fn safe_to_resend(req: &RequestHeader) -> bool {
 /// Largest request body an LLM route takes on this engine: Pingora replays
 /// a body it has read only from a buffer of this size.
 const PINGORA_LLM_BODY: usize = 64 * 1024;
+const _: () = assert!(crate::hmacauth::PINGORA_MAX_BODY == PINGORA_LLM_BODY);
+
+/// The maintenance bypass header names kept from upstreams, plugins,
+/// request shaping, transforms and gRPC metadata (see
+/// `Runtime::bypass_headers`): one list for every route.
+fn bypass_headers(ctx: &Ctx) -> &[String] {
+    &ctx.rt.bypass_headers
+}
 
 /// Accepts a client's request id only if it is short and plain, so it is
 /// safe to echo in headers and logs.
@@ -440,6 +451,8 @@ impl Gateway {
             "tracestate",
             crate::signing::HEADER,
         ];
+        // Nor the maintenance bypass headers.
+        let bypass = bypass_headers(ctx);
         let req = session.req_header();
         let strip_auth = ctx.route().is_some_and(RouteConfig::strips_authorization);
         let mut out: Vec<(String, String)> = req
@@ -450,6 +463,7 @@ impl Gateway {
                 let n = n.as_str().as_bytes();
                 // `eq_hdr` takes `_` for `-`, so spoofed spellings go too.
                 !ours.iter().any(|h| crate::fastcore::eq_hdr(n, h))
+                    && !bypass.iter().any(|h| crate::fastcore::eq_hdr(n, h))
             })
             .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
             .collect();
@@ -525,6 +539,137 @@ impl Gateway {
         }
         ctx.body_digest = Some(crate::signing::content_digest(&body));
         ctx.signed_body_len = Some(body.len());
+        Ok(false)
+    }
+
+    /// A terminated route's answer: its own body, or the gateway's JSON
+    /// error. Always `true`: the request was answered.
+    async fn terminated(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        t: &crate::terminate::Terminator,
+    ) -> Result<bool> {
+        let Some((body, _)) = &t.body else {
+            return self
+                .respond_json(
+                    session,
+                    ctx,
+                    t.status,
+                    crate::terminate::OUTCOME,
+                    crate::terminate::MESSAGE,
+                    &t.extra(),
+                )
+                .await;
+        };
+        ctx.outcome = crate::terminate::OUTCOME;
+        let headers = t.headers();
+        let mut h = ResponseHeader::build(t.status, Some(headers.len() + ctx.cors.len() + 2))?;
+        for (k, v) in headers {
+            h.insert_header(k, v)?;
+        }
+        for (k, v) in &ctx.cors {
+            h.insert_header(k.clone(), v.as_str())?;
+        }
+        h.insert_header("content-length", body.len().to_string())?;
+        h.insert_header("x-request-id", ctx.request_id.as_str())?;
+        // A HEAD answer has no body.
+        let end = body.is_empty() || session.req_header().method == http::Method::HEAD;
+        session.write_response_header(Box::new(h), end).await?;
+        if !end {
+            session
+                .write_response_body(Some(Bytes::from(body.clone())), true)
+                .await?;
+        }
+        Ok(true)
+    }
+
+    /// With `hmac_validate_body`: reads the body whole (up to the route's
+    /// `max_body_bytes`, and what Pingora can replay) and compares it with
+    /// the signed digest. `true`: it was refused. Later checks that read
+    /// the body start from what was read here.
+    async fn hmac_body_check(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        want: [u8; 32],
+    ) -> Result<bool> {
+        let challenge = ctx
+            .route()
+            .map(RouteConfig::hmac_challenge)
+            .unwrap_or_default();
+        let refuse = |challenge: String| [("www-authenticate", challenge)];
+        let bad = crate::hmacauth::Refusal::BadDigest;
+        if session.is_upgrade_req() {
+            // An upgrade's body is the tunnel, which can't be read whole.
+            let req = session.req_header();
+            let has_body = req.headers.contains_key("transfer-encoding")
+                || req
+                    .headers
+                    .get("content-length")
+                    .is_some_and(|v| v.as_bytes() != b"0");
+            if has_body || want != crate::hmacauth::body_digest(b"") {
+                crate::hmacauth::count_refusal(bad);
+                return self
+                    .respond_json(
+                        session,
+                        ctx,
+                        401,
+                        "unauthorized",
+                        bad.message(),
+                        &refuse(challenge),
+                    )
+                    .await;
+            }
+            return Ok(false);
+        }
+        let max = ctx
+            .route()
+            .and_then(|r| r.max_body_bytes)
+            .map_or(crate::hmacauth::DEFAULT_MAX_BODY, |m| {
+                usize::try_from(m).unwrap_or(usize::MAX)
+            })
+            .min(PINGORA_LLM_BODY);
+        if ctx.sign_permit.is_none() {
+            let Some(permit) = crate::signing::reserve_body(max) else {
+                return self
+                    .respond_json(
+                        session,
+                        ctx,
+                        503,
+                        "busy",
+                        "too many large requests are in progress; try again shortly",
+                        &[("retry-after", "1".to_string())],
+                    )
+                    .await;
+            };
+            ctx.sign_permit = Some(permit);
+        }
+        session.enable_retry_buffering();
+        let mut body = ctx.read_body.take().unwrap_or_default();
+        while let Some(chunk) = session.read_request_body().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > max {
+                let message = format!("the request body is larger than {max} bytes");
+                return self
+                    .respond_json(session, ctx, 413, "body_too_large", &message, &[])
+                    .await;
+            }
+        }
+        if crate::hmacauth::body_digest(&body) != want {
+            crate::hmacauth::count_refusal(bad);
+            return self
+                .respond_json(
+                    session,
+                    ctx,
+                    401,
+                    "unauthorized",
+                    bad.message(),
+                    &refuse(challenge),
+                )
+                .await;
+        }
+        ctx.read_body = Some(body);
         Ok(false)
     }
 
@@ -612,6 +757,19 @@ impl Gateway {
         let header = |n: &str| req.headers.get(n).and_then(|v| v.to_str().ok());
         let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
         let route = ctx.route().map_or("", |r| r.name.as_str());
+        // A rule's `$header.<name>` never reads a maintenance bypass header,
+        // which would put its value in what goes upstream.
+        let bypass = bypass_headers(ctx);
+        let rule_header = |n: &str| {
+            if bypass
+                .iter()
+                .any(|b| crate::fastcore::eq_hdr(n.as_bytes(), b))
+            {
+                None
+            } else {
+                header(n)
+            }
+        };
         let env = t.env(
             &crate::shaping::Vars {
                 consumer: ctx.consumer.as_deref(),
@@ -619,7 +777,7 @@ impl Gateway {
                 request_id: &ctx.request_id,
                 route,
             },
-            header,
+            rule_header,
             req.uri.query(),
         );
         if t.has_query() {
@@ -1044,6 +1202,7 @@ impl ProxyHttp for Gateway {
             mirrored: false,
             idem: None,
             read_body: None,
+            hmac_digest: None,
             openapi_resp: None,
             openapi_tap: None,
             cache: None,
@@ -1331,6 +1490,42 @@ impl ProxyHttp for Gateway {
             }
         }
 
+        // A terminated route (maintenance) answers here, without its
+        // upstream, unless the client is one let through by address or
+        // secret header.
+        if let Some(t) = rt.terminate[index].as_deref() {
+            let header = t
+                .header_name()
+                .and_then(|n| session.req_header().headers.get(n))
+                .map(|v| v.as_bytes());
+            if t.stops(client, header) {
+                return self.terminated(session, ctx, t).await;
+            }
+        }
+        // Bot rules, before any sign-in.
+        if let Some(bots) = rt.bots[index].as_ref()
+            && bots
+                .refuses(
+                    session
+                        .req_header()
+                        .headers
+                        .get("user-agent")
+                        .map(|v| v.as_bytes()),
+                )
+                .is_some()
+        {
+            return self
+                .respond_json(
+                    session,
+                    ctx,
+                    403,
+                    crate::bots::ERROR,
+                    crate::bots::MESSAGE,
+                    &[],
+                )
+                .await;
+        }
+
         let mut consumer_limit = None;
         // The signed-in consumer's groups, for the route's group lists.
         let mut consumer_groups: &[String] = &[];
@@ -1522,6 +1717,88 @@ impl ProxyHttp for Gateway {
                     ctx.consumer_auth = Some("basic".into());
                     consumer_limit = k.rate_limit;
                     consumer_groups = &k.groups;
+                }
+            }
+        }
+        if route.auth == AuthMode::Hmac {
+            let checked = {
+                let req = session.req_header();
+                // HTTP/2's `:authority` is the host here, as routing sees it.
+                let host = request_host(req);
+                let value_of = |n: &str| -> Option<String> {
+                    if n == "host" {
+                        return Some(host.to_string());
+                    }
+                    let mut out: Option<String> = None;
+                    for v in req.headers.get_all(n) {
+                        let v = String::from_utf8_lossy(v.as_bytes());
+                        match &mut out {
+                            Some(o) => {
+                                o.push_str(", ");
+                                o.push_str(v.trim());
+                            }
+                            None => out = Some(v.trim().to_string()),
+                        }
+                    }
+                    out
+                };
+                rt.hmac.verify(
+                    &crate::hmacauth::Request {
+                        authorization: req.headers.get("authorization").map(|v| v.as_bytes()),
+                        method: req.method.as_str(),
+                        target: req.uri.path_and_query().map_or("/", |p| p.as_str()),
+                        value_of: &value_of,
+                        clock_skew_secs: route.hmac_skew(rt.cfg.hmac_auth.as_ref()),
+                        validate_body: route.hmac_validate_body,
+                        now: crate::hmacauth::now_secs(),
+                    },
+                    &self.shared.hmac_replay,
+                )
+            };
+            match checked {
+                Err(crate::hmacauth::Refusal::Busy) => {
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            503,
+                            "busy",
+                            crate::hmacauth::Refusal::Busy.message(),
+                            &[("retry-after", "1".to_string())],
+                        )
+                        .await;
+                }
+                Err(why) => {
+                    return self
+                        .respond_json(
+                            session,
+                            ctx,
+                            401,
+                            "unauthorized",
+                            why.message(),
+                            &[("www-authenticate", route.hmac_challenge())],
+                        )
+                        .await;
+                }
+                Ok(v) => {
+                    ctx.consumer = Some(v.consumer.name.clone());
+                    ctx.consumer_auth = Some("hmac".into());
+                    if !v.consumer.may_call(&route.name) {
+                        return self
+                            .respond_json(
+                                session,
+                                ctx,
+                                403,
+                                "forbidden",
+                                "this credential may not call this route",
+                                &[],
+                            )
+                            .await;
+                    }
+                    rate_who = Some(format!("hmac:{}", v.consumer.name));
+                    consumer_limit = v.consumer.rate_limit;
+                    consumer_groups = &v.consumer.groups;
+                    ctx.hmac_digest = v.digest;
                 }
             }
         }
@@ -1724,11 +2001,18 @@ impl ProxyHttp for Gateway {
         if rt.plugins.applies_to(&route.name) {
             let key_header = rt.cfg.server.api_key_header.as_str();
             let strip_auth = route.strips_authorization();
+            // Nor a maintenance bypass header, under either spelling.
+            let bypass = bypass_headers(ctx);
             let req = session.req_header();
             let headers: Vec<(String, String)> = req
                 .headers
                 .iter()
                 .filter(|(n, _)| !crate::fastcore::eq_hdr(n.as_str().as_bytes(), key_header))
+                .filter(|(n, _)| {
+                    !bypass
+                        .iter()
+                        .any(|h| crate::fastcore::eq_hdr(n.as_str().as_bytes(), h))
+                })
                 .filter(|(n, _)| !(strip_auth && *n == http::header::AUTHORIZATION))
                 .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
                 .collect();
@@ -1773,9 +2057,17 @@ impl ProxyHttp for Gateway {
         if let Some(s) = rt.shapes[index].as_ref().filter(|s| s.has_request_rules()) {
             let req = session.req_header();
             let ip = ctx.client_ip.map(|i| i.to_string()).unwrap_or_default();
+            // Shaping never sees a maintenance bypass header, so no rule
+            // can copy its value to another name.
+            let bypass = bypass_headers(ctx);
             let headers = req
                 .headers
                 .iter()
+                .filter(|(n, _)| {
+                    !bypass
+                        .iter()
+                        .any(|h| crate::fastcore::eq_hdr(n.as_str().as_bytes(), h))
+                })
                 .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?)))
                 .collect::<Vec<_>>();
             let a = s.request(
@@ -1791,6 +2083,14 @@ impl ProxyHttp for Gateway {
         }
         if let Some(v) = rt.openapi[index].as_ref()
             && self.openapi_check(session, ctx, v).await?
+        {
+            return Ok(true);
+        }
+        // An `hmac_validate_body` route checks the client's own body, before
+        // any transform rewrites it; the body stays in `ctx.read_body` for
+        // the readers after.
+        if let Some(want) = ctx.hmac_digest.take()
+            && self.hmac_body_check(session, ctx, want).await?
         {
             return Ok(true);
         }
@@ -2096,6 +2396,13 @@ impl ProxyHttp for Gateway {
         if ctx.route().is_some_and(RouteConfig::strips_authorization) {
             upstream_request.remove_header("authorization");
         }
+        // So do the maintenance bypass headers (every route's and
+        // `[maintenance]`'s), whether or not a route is terminated now
+        // (their `_` spellings go with the spoofs below).
+        let bypass = bypass_headers(ctx);
+        for n in bypass {
+            upstream_request.remove_header(n.as_str());
+        }
         // Many upstreams read `x_consumer_name` as `x-consumer-name`, so the
         // underscore spellings of the headers the gateway sets go too.
         let spoofs: Vec<_> = upstream_request
@@ -2104,7 +2411,7 @@ impl ProxyHttp for Gateway {
             .filter(|n| {
                 let n = n.as_str().as_bytes();
                 n.contains(&b'_')
-                    && [
+                    && ([
                         server.api_key_header.as_str(),
                         server.consumer_header.as_str(),
                         "x-request-id",
@@ -2117,6 +2424,7 @@ impl ProxyHttp for Gateway {
                     ]
                     .iter()
                     .any(|h| crate::fastcore::eq_hdr(n, h))
+                        || bypass.iter().any(|h| crate::fastcore::eq_hdr(n, h)))
             })
             .cloned()
             .collect();

@@ -52,6 +52,22 @@ pub struct Config {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub basic_auth_users: Vec<BasicAuthUserConfig>,
+    /// Key ids and shared secrets for routes with `auth = "hmac"` (signed
+    /// requests). Config file only, like Basic users. See
+    /// [`crate::hmacauth`].
+    #[serde(
+        default,
+        rename = "hmac_credential",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub hmac_credentials: Vec<crate::hmacauth::HmacCredentialConfig>,
+    /// Gateway-wide settings for `auth = "hmac"` routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hmac_auth: Option<crate::hmacauth::HmacAuthConfig>,
+    /// Maintenance mode for the whole gateway, or some routes: requests are
+    /// answered without calling upstreams. See [`crate::terminate`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<crate::terminate::MaintenanceConfig>,
     /// External authorization services that routes with `auth = "ext"`
     /// ask about each request. See [`crate::extauth`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2096,6 +2112,10 @@ pub enum AuthMode {
     /// `oauth_introspection`.
     #[serde(rename = "oauth")]
     OAuth,
+    /// A request signed with a shared secret (draft-cavage HTTP
+    /// Signatures, as Kong's hmac-auth) from one of the
+    /// `[[hmac_credential]]`s.
+    Hmac,
 }
 
 /// An OAuth 2.0 token introspection endpoint (RFC 7662,
@@ -2351,15 +2371,31 @@ pub struct RouteConfig {
     /// Consumer groups refused on this route, checked first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_groups: Vec<String>,
-    /// With `auth = "basic"`: the realm in the `WWW-Authenticate`
-    /// challenge. Empty means the route's name.
+    /// With `auth = "basic"` or `"hmac"`: the realm in the
+    /// `WWW-Authenticate` challenge. Empty means the route's name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub realm: String,
-    /// With `auth = "basic"`: pass the client's `Authorization` header on
-    /// to the upstream. Off by default, so the upstream never sees the
-    /// password.
+    /// With `auth = "basic"` or `"hmac"`: pass the client's
+    /// `Authorization` header on to the upstream. Off by default, so the
+    /// upstream never sees the password or signature.
     #[serde(default, skip_serializing_if = "is_false")]
     pub forward_credentials: bool,
+    /// With `auth = "hmac"`: the signature must cover a `digest:
+    /// SHA-256=<base64>` header, and the body (read whole, up to
+    /// `max_body_bytes`) must match it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hmac_validate_body: bool,
+    /// With `auth = "hmac"`: seconds a signed date may be off, either
+    /// way. Unset: `[hmac_auth]`'s, or 300.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_skew_secs: Option<u64>,
+    /// Answer every request without calling the upstream (maintenance),
+    /// except for listed addresses or a secret header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminate: Option<crate::terminate::TerminateConfig>,
+    /// Refuse requests by `user-agent`, before sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bots: Option<crate::bots::BotsConfig>,
     /// The project this route belongs to, a label the dashboard groups and
     /// filters by. Empty means no project.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -2432,19 +2468,45 @@ impl RouteConfig {
     /// The `WWW-Authenticate` challenge an `auth = "basic"` route answers a
     /// missing or wrong password with.
     pub fn basic_challenge(&self) -> String {
-        let realm = if self.realm.is_empty() {
+        format!("Basic realm=\"{}\", charset=\"UTF-8\"", self.realm_name())
+    }
+
+    /// The `WWW-Authenticate` challenge an `auth = "hmac"` route answers a
+    /// missing or bad signature with: the headers it must cover.
+    pub fn hmac_challenge(&self) -> String {
+        format!(
+            "Signature realm=\"{}\",headers=\"(request-target) date{}\"",
+            self.realm_name(),
+            if self.hmac_validate_body {
+                " digest"
+            } else {
+                ""
+            }
+        )
+    }
+
+    fn realm_name(&self) -> &str {
+        if self.realm.is_empty() {
             &self.name
         } else {
             &self.realm
-        };
-        format!("Basic realm=\"{realm}\", charset=\"UTF-8\"")
+        }
     }
 
     /// Whether the client's `Authorization` header is kept from the
-    /// upstream (and from plugins): on `basic` routes, unless
+    /// upstream (and from plugins): on `basic` and `hmac` routes, unless
     /// `forward_credentials` is set.
     pub fn strips_authorization(&self) -> bool {
-        self.auth == AuthMode::Basic && !self.forward_credentials
+        matches!(self.auth, AuthMode::Basic | AuthMode::Hmac) && !self.forward_credentials
+    }
+
+    /// With `auth = "hmac"`: seconds a signed date may be off.
+    pub fn hmac_skew(&self, global: Option<&crate::hmacauth::HmacAuthConfig>) -> u64 {
+        self.clock_skew_secs.unwrap_or_else(|| {
+            global.map_or(crate::hmacauth::DEFAULT_CLOCK_SKEW_SECS, |g| {
+                g.clock_skew_secs
+            })
+        })
     }
 }
 
@@ -3422,6 +3484,30 @@ impl Config {
                 o.client_secret_file.as_str(),
             ));
         }
+        for c in &self.hmac_credentials {
+            v.push((
+                format!("hmac_credential '{}' secret_file", c.name),
+                c.secret_file.as_str(),
+            ));
+        }
+        for r in &self.routes {
+            if let Some(h) = r.terminate.as_ref().and_then(|t| t.allow_header.as_ref()) {
+                v.push((
+                    format!("route '{}' terminate.allow_header.value_file", r.name),
+                    h.value_file.as_str(),
+                ));
+            }
+        }
+        if let Some(h) = self
+            .maintenance
+            .as_ref()
+            .and_then(|m| m.allow_header.as_ref())
+        {
+            v.push((
+                "maintenance.allow_header.value_file".into(),
+                h.value_file.as_str(),
+            ));
+        }
         if let Some(s) = self.admin.as_ref().and_then(|a| a.sso.as_ref()) {
             v.push((
                 "admin.sso.client_secret_file".into(),
@@ -4175,6 +4261,7 @@ impl Config {
                 }
             }
             validate_route_basic_and_groups(r, self.basic_auth_users.is_empty())?;
+            self.validate_route_hmac_terminate_bots(r, llm_route)?;
             if r.auth == AuthMode::Ext && r.ext_auth.is_empty() {
                 return err(format!(
                     "route '{}' uses auth = \"ext\" but names no ext_auth service",
@@ -4344,6 +4431,87 @@ impl Config {
                 }
             }
             check_groups(&u.groups, &format!("basic_auth_user '{}'", u.name))?;
+        }
+        crate::hmacauth::check_config(
+            &self.hmac_credentials,
+            self.hmac_auth.as_ref(),
+            &route_names,
+        )
+        .map_err(ConfigError)?;
+        for c in &self.hmac_credentials {
+            if let Some(rl) = &c.rate_limit {
+                check_limit(rl, &format!("hmac_credential '{}'", c.name))?;
+            }
+            check_groups(&c.groups, &format!("hmac_credential '{}'", c.name))?;
+        }
+        // A bypass header may not be the server's API key or consumer
+        // header: it is kept from the upstream.
+        let gateway_header = |h: Option<&crate::terminate::AllowHeader>, what: &str| {
+            let server = &self.server;
+            match h {
+                Some(h)
+                    if [&server.api_key_header, &server.consumer_header]
+                        .iter()
+                        .any(|n| crate::fastcore::eq_hdr(h.name.as_bytes(), n)) =>
+                {
+                    err(format!(
+                        "{what} allow_header may not be {}: the gateway relies on it",
+                        h.name.to_ascii_lowercase()
+                    ))
+                }
+                _ => Ok(()),
+            }
+        };
+        for r in &self.routes {
+            gateway_header(
+                r.terminate.as_ref().and_then(|t| t.allow_header.as_ref()),
+                &format!("route '{}' terminate", r.name),
+            )?;
+        }
+        if let Some(m) = &self.maintenance {
+            crate::terminate::check_config(&m.rules(), "maintenance").map_err(ConfigError)?;
+            gateway_header(m.allow_header.as_ref(), "maintenance")?;
+            for r in &m.routes {
+                if !route_names.contains(r.as_str()) {
+                    return err(format!("maintenance names unknown route '{r}'"));
+                }
+            }
+        }
+        // Nor may an ext_auth service be sent one, nor a route's request
+        // shaping copy one to another name (or write one): its value would
+        // leave the gateway.
+        let bypass = crate::terminate::bypass_headers(&self.routes, self.maintenance.as_ref());
+        let is_bypass = |n: &str| {
+            bypass
+                .iter()
+                .any(|b| crate::fastcore::eq_hdr(n.as_bytes(), b))
+        };
+        for e in &self.ext_auth {
+            if let Some(h) = e.forward_headers.iter().find(|f| is_bypass(f)) {
+                return err(format!(
+                    "ext_auth '{}' forward_headers lists '{h}', a maintenance bypass header, \
+                     which never leaves the gateway",
+                    e.name
+                ));
+            }
+        }
+        for r in &self.routes {
+            let Some(h) = &r.request_headers else {
+                continue;
+            };
+            if let Some(n) = h
+                .set
+                .keys()
+                .chain(h.rename.keys())
+                .chain(h.rename.values())
+                .find(|n| is_bypass(n))
+            {
+                return err(format!(
+                    "route '{}' request_headers names '{n}', a maintenance bypass header, \
+                     which never leaves the gateway",
+                    r.name
+                ));
+            }
         }
         for k in &self.api_keys {
             check_groups(&k.groups, &format!("api_key '{}'", k.name))?;
@@ -4757,16 +4925,16 @@ fn validate_route_basic_and_groups(r: &RouteConfig, no_users: bool) -> Result<()
             r.name
         ));
     }
-    if r.auth != AuthMode::Basic {
+    if !matches!(r.auth, AuthMode::Basic | AuthMode::Hmac) {
         if r.forward_credentials {
             return err(format!(
-                "route '{}' sets forward_credentials but does not use auth = \"basic\"",
+                "route '{}' sets forward_credentials but does not use auth = \"basic\" or \"hmac\"",
                 r.name
             ));
         }
         if !r.realm.is_empty() {
             return err(format!(
-                "route '{}' sets realm but does not use auth = \"basic\"",
+                "route '{}' sets realm but does not use auth = \"basic\" or \"hmac\"",
                 r.name
             ));
         }
@@ -4810,6 +4978,82 @@ fn validate_route_basic_and_groups(r: &RouteConfig, no_users: bool) -> Result<()
         ));
     }
     Ok(())
+}
+
+impl Config {
+    /// Settings that load but may not do what they say, for
+    /// `dwarpal validate` and startup to print.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.server.engine == Engine::Pingora {
+            let max = crate::hmacauth::PINGORA_MAX_BODY;
+            for r in &self.routes {
+                if r.hmac_validate_body && r.max_body_bytes.is_some_and(|m| m > max as u64) {
+                    out.push(format!(
+                        "route '{}' has hmac_validate_body with max_body_bytes {}, but the Pingora \
+                         engine checks bodies of at most {max} bytes: larger ones get 413",
+                        r.name,
+                        r.max_body_bytes.unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// A route's HMAC settings, `[route.terminate]` and `[route.bots]`.
+    fn validate_route_hmac_terminate_bots(
+        &self,
+        r: &RouteConfig,
+        llm_route: bool,
+    ) -> Result<(), ConfigError> {
+        if r.auth == AuthMode::Hmac {
+            if self.hmac_credentials.is_empty() {
+                return err(format!(
+                    "route '{}' uses auth = \"hmac\" but no [[hmac_credential]] is defined",
+                    r.name
+                ));
+            }
+            if let Some(s) = r.clock_skew_secs {
+                crate::hmacauth::check_skew(s, &format!("route '{}' clock_skew_secs", r.name))
+                    .map_err(ConfigError)?;
+            }
+            // An LLM or MCP route reads its body on its own path, which
+            // would skip the digest check.
+            let mcp = self
+                .mcp
+                .as_ref()
+                .is_some_and(|m| m.routes.iter().any(|mr| mr.route == r.name));
+            if r.hmac_validate_body && (llm_route || mcp) {
+                return err(format!(
+                    "route '{}' is an LLM or MCP route; hmac_validate_body is not supported there",
+                    r.name
+                ));
+            }
+        } else {
+            if r.hmac_validate_body {
+                return err(format!(
+                    "route '{}' sets hmac_validate_body but does not use auth = \"hmac\"",
+                    r.name
+                ));
+            }
+            if r.clock_skew_secs.is_some() {
+                return err(format!(
+                    "route '{}' sets clock_skew_secs but does not use auth = \"hmac\"",
+                    r.name
+                ));
+            }
+        }
+        if let Some(t) = &r.terminate {
+            crate::terminate::check_config(t, &format!("route '{}' terminate", r.name))
+                .map_err(ConfigError)?;
+        }
+        if let Some(b) = &r.bots {
+            crate::bots::check_config(b)
+                .map_err(|e| ConfigError(format!("route '{}' {e}", r.name)))?;
+        }
+        Ok(())
+    }
 }
 
 fn check_limit(rl: &RateLimitConfig, what: &str) -> Result<(), ConfigError> {
@@ -5370,6 +5614,250 @@ upstream = "u"
             let e = Config::from_toml(&with(tls)).unwrap_err();
             assert!(e.0.contains(want), "{e}");
         }
+    }
+
+    #[test]
+    fn checks_hmac_terminate_and_bot_settings() {
+        let base = "[server]\nlisten = \"127.0.0.1:8080\"\n[[upstream]]\nname = \"u\"\ntargets = [\"127.0.0.1:9\"]\n";
+        let route = |auth: &str, more: &str| {
+            format!(
+                "[[route]]\nname = \"r\"\npath_prefix = \"/r\"\nupstream = \"u\"\nauth = \"{auth}\"\n{more}\n"
+            )
+        };
+        let cred = |key: &str, more: &str| {
+            format!(
+                "[[hmac_credential]]\nname = \"ci\"\nkey_id = \"{key}\"\nsecret_file = \"secret:CI\"\n{more}\n"
+            )
+        };
+        let secrets = "[secrets.env]\nCI = \"env:DWARPAL_TEST_CI\"\n";
+        let ok = |t: String| match Config::from_toml(&t) {
+            Ok(c) => c,
+            Err(e) => panic!("{t}\n{e}"),
+        };
+        let bad = |t: String, want: &str| {
+            let e = Config::from_toml(&t).unwrap_err();
+            assert!(e.0.contains(want), "{want}: {e}");
+        };
+
+        // HMAC.
+        let c = ok(format!(
+            "{base}{}{}{secrets}",
+            route(
+                "hmac",
+                "hmac_validate_body = true\nclock_skew_secs = 60\nrealm = \"Deploys\"\nforward_credentials = true\nallow_groups = [\"deploy\"]"
+            ),
+            cred(
+                "ci-1",
+                "groups = [\"deploy\"]\nroutes = [\"r\"]\nrate_limit = { requests_per_second = 1.0, burst = 2 }"
+            )
+        ));
+        assert_eq!(c.routes[0].auth, AuthMode::Hmac);
+        assert_eq!(
+            c.routes[0].hmac_challenge(),
+            "Signature realm=\"Deploys\",headers=\"(request-target) date digest\""
+        );
+        assert!(!c.routes[0].strips_authorization());
+        assert_eq!(c.routes[0].hmac_skew(None), 60);
+        assert!(c.warnings().is_empty());
+        // A larger body limit than the Pingora engine can check: a warning
+        // there, nothing on core.
+        let big = |engine: &str| {
+            ok(format!(
+                "{}engine = \"{engine}\"\n{}{}{}{secrets}",
+                &base[..base.find("[[upstream]]").unwrap()],
+                &base[base.find("[[upstream]]").unwrap()..],
+                route(
+                    "hmac",
+                    "hmac_validate_body = true\nmax_body_bytes = 1000000"
+                ),
+                cred("k", "")
+            ))
+        };
+        let w = big("pingora").warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("65536"), "{w:?}");
+        assert!(big("core").warnings().is_empty());
+        let c = ok(format!(
+            "{base}{}{}{secrets}[hmac_auth]\nclock_skew_secs = 30\n",
+            route("hmac", ""),
+            cred("k", "")
+        ));
+        assert!(c.routes[0].strips_authorization());
+        assert_eq!(c.routes[0].hmac_skew(c.hmac_auth.as_ref()), 30);
+        assert_eq!(
+            c.routes[0].hmac_challenge(),
+            "Signature realm=\"r\",headers=\"(request-target) date\""
+        );
+        bad(
+            format!("{base}{}", route("hmac", "")),
+            "no [[hmac_credential]]",
+        );
+        bad(
+            format!(
+                "{base}{}{}{}{secrets}",
+                route("hmac", ""),
+                cred("k", ""),
+                cred("k", "")
+            ),
+            "key_id 'k' is used twice",
+        );
+        bad(
+            format!(
+                "{base}{}{}",
+                route("hmac", ""),
+                cred("k", "").replace("secret:CI", "")
+            ),
+            "needs secret_file",
+        );
+        bad(
+            format!("{base}{}{}", route("hmac", ""), cred("k", "")),
+            "CI",
+        );
+        bad(
+            format!(
+                "{base}{}{}{secrets}",
+                route("hmac", ""),
+                cred("k", "secret = \"inline\"")
+            ),
+            "unknown field",
+        );
+        bad(
+            format!(
+                "{base}{}{}{secrets}",
+                route("hmac", "clock_skew_secs = 0"),
+                cred("k", "")
+            ),
+            "clock_skew_secs must be 1 to 3600",
+        );
+        bad(
+            format!("{base}{}", route("none", "hmac_validate_body = true")),
+            "hmac_validate_body",
+        );
+        bad(
+            format!("{base}{}", route("none", "clock_skew_secs = 10")),
+            "clock_skew_secs",
+        );
+        bad(
+            format!(
+                "{base}{}{}{secrets}",
+                route("hmac", ""),
+                cred("k", "routes = [\"nope\"]")
+            ),
+            "unknown route 'nope'",
+        );
+
+        // Terminate and maintenance.
+        let term = |t: &str| route("none", &format!("[route.terminate]\n{t}"));
+        let c = ok(format!(
+            "{base}{}[secrets.env]\nBYPASS = \"env:X\"\n",
+            term(
+                "status = 503\nretry_after_secs = 60\nallow_ips = [\"10.0.0.0/8\"]\nallow_header = { name = \"x-bypass\", value_file = \"secret:BYPASS\" }"
+            )
+        ));
+        assert_eq!(c.routes[0].terminate.as_ref().unwrap().status, 503);
+        bad(
+            format!("{base}{}", term("allow_ips = [\"10.0.0.0/33\"]")),
+            "allow_ips",
+        );
+        bad(
+            format!("{base}{}", term("allow_header = { name = \"x-bypass\" }")),
+            "needs value_file",
+        );
+        bad(
+            format!(
+                "{base}{}",
+                term("allow_header = { name = \"x-bypass\", value = \"v\" }")
+            ),
+            "unknown field",
+        );
+        // Not the server's API key header, which the gateway reads.
+        bad(
+            format!(
+                "{base}{}[secrets.env]\nBYPASS = \"env:X\"\n",
+                term("allow_header = { name = \"X-Api-Key\", value_file = \"secret:BYPASS\" }")
+            ),
+            "the gateway relies on it",
+        );
+        bad(
+            format!(
+                "{base}{}[maintenance]\nallow_header = {{ name = \"x_api_key\", value_file = \"secret:BYPASS\" }}\n[secrets.env]\nBYPASS = \"env:X\"\n",
+                route("none", "")
+            ),
+            "maintenance allow_header may not be x_api_key",
+        );
+        // Nor may an ext_auth service be sent it.
+        bad(
+            format!(
+                "{base}{}[maintenance]\nallow_header = {{ name = \"X-Maintenance-Bypass\", value_file = \"secret:BYPASS\" }}\n[[ext_auth]]\nname = \"authz\"\nurl = \"http://127.0.0.1:9/check\"\nforward_headers = [\"x_maintenance_bypass\"]\n[secrets.env]\nBYPASS = \"env:X\"\n",
+                route("none", "")
+            ),
+            "ext_auth 'authz' forward_headers lists 'x_maintenance_bypass'",
+        );
+        // Nor may request shaping copy one to another name, or write one;
+        // removing one is fine. Another route's own header counts too.
+        let shaped = |rules: &str| {
+            format!(
+                "{base}{}{}[secrets.env]\nBYPASS = \"env:X\"\n",
+                term(
+                    "allow_header = { name = \"X-Maintenance-Bypass\", value_file = \"secret:BYPASS\" }"
+                ),
+                route("none", &format!("[route.request_headers]\n{rules}"))
+                    .replace("\"r\"", "\"s\"")
+                    .replace("\"/r\"", "\"/s\"")
+            )
+        };
+        bad(
+            shaped("rename = { \"x-maintenance-bypass\" = \"x-copied\" }"),
+            "route 's' request_headers names 'x-maintenance-bypass'",
+        );
+        bad(
+            shaped("rename = { \"x-a\" = \"X_Maintenance_Bypass\" }"),
+            "a maintenance bypass header",
+        );
+        bad(
+            shaped("set = { \"x-maintenance-bypass\" = \"v\" }"),
+            "a maintenance bypass header",
+        );
+        ok(shaped("remove = [\"x-maintenance-bypass\"]"));
+        bad(format!("{base}{}", term("status = 42")), "status must be");
+        bad(
+            format!("{base}{}", term("content_type = \"text/plain\"")),
+            "no body",
+        );
+        let m = ok(format!(
+            "{base}{}[maintenance]\nenabled = true\nroutes = [\"r\"]\nbody = \"back soon\"\ncontent_type = \"text/plain\"\n",
+            route("none", "")
+        ));
+        assert!(m.maintenance.unwrap().enabled);
+        bad(
+            format!(
+                "{base}{}[maintenance]\nroutes = [\"nope\"]\n",
+                route("none", "")
+            ),
+            "maintenance names unknown route 'nope'",
+        );
+        bad(
+            format!(
+                "{base}{}[maintenance]\nallow_ips = [\"x\"]\n",
+                route("none", "")
+            ),
+            "maintenance allow_ips",
+        );
+
+        // Bots.
+        let bots = |b: &str| route("none", &format!("[route.bots]\n{b}"));
+        let c = ok(format!(
+            "{base}{}",
+            bots(
+                "deny = [\"(?i)bot\"]\nallow = [\"^GoodBot/\"]\nblock_known = true\ndeny_empty = true"
+            )
+        ));
+        assert!(c.routes[0].bots.as_ref().unwrap().block_known);
+        bad(
+            format!("{base}{}", bots("deny = [\"(unclosed\"]")),
+            "route 'r' bots.deny has a regex that is not valid",
+        );
+        bad(format!("{base}{}", bots("block = true")), "unknown field");
     }
 
     #[test]

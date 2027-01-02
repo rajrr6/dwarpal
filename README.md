@@ -128,6 +128,22 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   become upstream headers. Answers are cached by a keyed hash of the
   token. Both engines. See
   [OAuth token introspection](#oauth-token-introspection).
+- **HMAC request signing** (`auth = "hmac"`): clients sign each request
+  with a shared secret in the draft-cavage HTTP Signatures form Kong's
+  `hmac-auth` accepts (`hmac-sha256` or `hmac-sha512`). The date must be
+  fresh, a signature is good once, and the body can be checked against a
+  signed digest. Both engines. See
+  [HMAC request signing](#hmac-request-signing).
+- **Maintenance mode** (`[route.terminate]`, `[maintenance]`): a route, or
+  the whole gateway at the flip of one switch in the dashboard or admin
+  API, answers `503` (or your own status and body) without calling the
+  upstream, while the ops team's addresses and testers with a secret
+  header still get through, as Kong's `request-termination` does. See
+  [Maintenance mode](#maintenance-mode).
+- **Bot blocking** (`[route.bots]`): refuse user agents by regex, a
+  built-in list of scanners and abusive crawlers, or no user agent at
+  all, before sign-in, as Kong's `bot-detection` does. Refusals feed
+  attack detection. See [Bot blocking](#bot-blocking).
 - **Signed upstream requests** (`sign_secret_file`): every request to that
   upstream carries `x-dwarpal-signature`, an HMAC over the request line,
   host, request id and consumer, so the service can refuse anything that
@@ -137,9 +153,9 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   `RateLimit-Remaining` and `Retry-After` headers.
 - **Prometheus metrics** on their own listener (`[metrics]`): requests by
   route and status class, a latency histogram per route, rate-limit, auth
-  and upstream failures, Basic sign-ins by result and consumer-group
-  refusals, requests in flight, and each upstream target's
-  health.
+  and upstream failures, Basic and HMAC sign-ins by result,
+  consumer-group and bot refusals, terminated requests, requests in
+  flight, and each upstream target's health.
 - **OpenTelemetry tracing** (`[tracing]`): one span per request, sent to
   any OTLP/HTTP collector (OpenTelemetry Collector, Jaeger, Grafana Tempo
   and hosted services). A caller's W3C `traceparent` is continued and the
@@ -432,6 +448,8 @@ so any language can check it.
 | `GET /api/openapi` / `GET /api/openapi/{name}` | every OpenAPI spec with the routes that check against it, what it let through, refused and reported, and its last 50 misfits / one spec with its operations |
 | `POST /api/openapi/preview` | what saving a spec would do: `{"name", "spec", "base_path"?, "import"?}`; changes nothing |
 | `PUT /api/openapi/{name}` / `DELETE` | save a spec in the config (`{"spec"?, "base_path"?, "max_body_bytes"?, "reject_unknown_query"?, "import"?: {"upstream", "layout"?, "project"?, "validate"?, "responses"?, "auth"?}}`), with `import` making its routes and replacing an earlier import's / remove one no route checks against |
+| `GET /api/maintenance` | `[maintenance]` as it stands: `enabled`, `routes`, `status`, `body`, `retry_after_secs`, `allow_ips`, and the bypass header's name with `value_set` (never its file) |
+| `POST /api/maintenance` | turn maintenance mode on or off: `{"enabled", "routes"?, "status"?, "body"?, "content_type"?, "retry_after_secs"?, "allow_ips"?}`; fields left out stay, `""` or `0` clears one. Saved to the config file and written to the history as `maintenance_on` or `maintenance_off`. Owner and Admin on all projects. The bypass header is set in the config file only |
 | `POST /api/reload` | re-read the config file |
 | `GET /api/secrets` / `POST /api/secrets/refresh` | where each `[secrets.env]` entry comes from, its version, last fetch and error (never values) / fetch them all now and apply any change (Owner) |
 | `GET /api/me` | who you are, your roles and what you may do, overall and per project |
@@ -1410,7 +1428,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `threads` | proxy worker threads (optional) |
 | | `health_path` | path the gateway answers itself (default `/__dwarpal/health`) |
 | | `api_key_header` | header that carries the key (default `x-api-key`) |
-| | `consumer_header` | header set for the upstream (default `x-consumer-name`). Beside it the gateway sets `x-consumer-auth` to `api_key`, `jwt:<issuer>`, `mtls`, `basic` or `ext:<service>`, because an API key, a token's subject, a client certificate, a Basic user and an ext_auth consumer can share a name: an upstream that authorizes by consumer should check both |
+| | `consumer_header` | header set for the upstream (default `x-consumer-name`). Beside it the gateway sets `x-consumer-auth` to `api_key`, `jwt:<issuer>`, `mtls`, `basic`, `hmac`, `oauth:<endpoint>` or `ext:<service>`, because an API key, a token's subject, a client certificate, a Basic user, an HMAC credential and an ext_auth consumer can share a name: an upstream that authorizes by consumer should check both |
 | | `trusted_proxies` | load balancers or proxies in front of the gateway, as addresses or CIDR blocks. For a connection from one of them, the client's address (for rate limits, `ip_rate_limit` and `allow_ips`/`deny_ips`) is the rightmost `X-Forwarded-For` entry that is not itself listed. Empty (default): the connection's peer |
 | | `grace_period_secs` | after SIGTERM, seconds to keep accepting connections while a load balancer drains (default `0`) |
 | | `shutdown_timeout_secs` | then, seconds in-flight requests get to finish (default `5`) |
@@ -1505,10 +1523,14 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `host`, `methods` | optional extra match rules |
 | | `path_exact` | match the path exactly instead of as a prefix (default `false`) |
 | | `strip_prefix` | remove `path_prefix` before forwarding |
-| | `auth` | `"none"` (default), `"api_key"`, `"jwt"`, `"mtls"`, `"basic"`, `"ext"` or `"oauth"` |
+| | `auth` | `"none"` (default), `"api_key"`, `"jwt"`, `"mtls"`, `"basic"`, `"ext"`, `"oauth"` or `"hmac"` |
 | | `allow_groups`, `deny_groups` | consumer groups let in or kept out with `403`, after sign-in: a consumer in any `deny_groups` group is refused first, and a non-empty `allow_groups` admits only consumers in one of its groups. Not with `auth = "none"` or `"ext"` (an ext_auth service names no groups), nor with `"oauth"` unless the endpoint has a `groups_claim`. See [Consumer groups](#consumer-groups) |
-| | `realm` | with `auth = "basic"`: the realm of the `WWW-Authenticate: Basic` challenge (default: the route's name) |
-| | `forward_credentials` | with `auth = "basic"`: pass the client's `Authorization` header on to the upstream and plugins (default `false`: removed, so the upstream never sees the password) |
+| | `realm` | with `auth = "basic"` or `"hmac"`: the realm of the `WWW-Authenticate` challenge (default: the route's name) |
+| | `forward_credentials` | with `auth = "basic"` or `"hmac"`: pass the client's `Authorization` header on to the upstream and plugins (default `false`: removed, so the upstream never sees the password or signature) |
+| | `hmac_validate_body` | with `auth = "hmac"`: the signature must cover `digest: SHA-256=<base64>` and the body (read whole, up to `max_body_bytes`, default 1 MiB; 64 KiB on Pingora) must match it (default `false`). Not on LLM or MCP routes |
+| | `clock_skew_secs` | with `auth = "hmac"`: seconds a signed `date` may be off, either way, 1 to 3600 (default `[hmac_auth]`'s, or `300`) |
+| | `terminate` | `{ status = 503, body = "...", content_type = "text/plain", retry_after_secs = 60, allow_ips = ["10.0.0.0/8"], allow_header = { name = "x-maintenance-bypass", value_file = "secret:BYPASS" } }` (all optional): answer every request without calling the upstream, except clients in `allow_ips` and requests whose `allow_header` holds the secret from `value_file` (32 bytes or more; never inline). See [Maintenance mode](#maintenance-mode) |
+| | `bots` | `{ deny = ["(?i)badbot"], allow = ["^PartnerBot/"], block_known = false, deny_empty = false }`: refuse user agents with `403` before sign-in; `allow` is checked first. See [Bot blocking](#bot-blocking) |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
 | | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory, and with `[cluster]` also in the site's store, so every gateway of the site sees them and the per-caller quota counts across all of them. Not on LLM or MCP routes |
 | | `cache` | `{ ttl_secs = 60, statuses = [200, 203, 204, 300, 301, 308, 404, 410], key_headers = [], ignore_query = false, shared = false, respect_cache_control = true, max_body_bytes = 1048576, stale_if_error_secs = 0 }` (these are the defaults): `GET` answers with a listed status are kept in the gateway's memory and sent again with `x-cache: HIT` and `age`; the upstream's answer goes out with `x-cache: MISS`. The key is route, host, path and query (path alone with `ignore_query`), the `key_headers` values, and the signed-in consumer (unless `shared`). An answer is kept for its `s-maxage` or `max-age` less `Age`, or `ttl_secs` when it gives neither; one with `no-store`, `private`, `no-cache`, `Set-Cookie` or `Vary: *` is not kept (`respect_cache_control = false` keeps any listed status for `ttl_secs`, still never one with `Set-Cookie`). `Vary` keeps one answer per set of values; an answer the upstream compressed always varies by `accept-encoding`. A request with a cookie or an `Authorization` header the gateway didn't check goes upstream, unless that header is in `key_headers`. On an `auth = "ext"` route whose service named no consumer, every request goes upstream (unless `shared`); `auth = "oauth"` routes always have a consumer. A client's own `Cache-Control: no-cache` is not obeyed, so no client can send every request through; empty the cache with `POST /api/cache/purge`. With `stale_if_error_secs`, an expired answer is kept that much longer and sent with `x-cache: STALE` when the upstream can't be reached, has no healthy target or answers 5xx. Answers larger than `max_body_bytes` are passed on, not kept. On a route that compresses, kept answers are compressed for each client. Each gateway keeps its cache in its own memory, `[cache] max_bytes` in all (default 256 MiB), least recently used dropped first. With `[cluster]` the gateways of a site share it: an answer one gateway keeps (body up to 1 MiB) is copied, in the background and signed with the fleet's secret, through the site's store to the others, so it is a hit on every gateway within about a second, and a purge on one empties all. A request never waits for the store; when it is down each gateway caches on its own. `[cache] fleet = false` turns sharing off. Not on LLM or redirect routes |
@@ -1546,6 +1568,11 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `routes`, `rate_limit`, `groups` | as for `[[api_key]]` |
 | `[[basic_auth_user]]` | `name`, `password_hash` | a user for `auth = "basic"` routes, also the consumer name, and a salted PBKDF2-SHA256 hash of the password: `$pbkdf2-sha256$i=<iterations>$<salt>$<hash>` (base64), from `dwarpal hash-password`. Python passlib's `pbkdf2_sha256` hashes are read too. 10,000 to 10,000,000 iterations |
 | | `routes`, `rate_limit`, `groups` | as for `[[api_key]]` (empty `routes` = all `basic` routes) |
+| `[[hmac_credential]]` | `name`, `key_id`, `secret_file` | a key for `auth = "hmac"` routes: the consumer name (several credentials may share one), the `keyId` clients send (unique), and the file or `secret:NAME` holding the shared secret (32 bytes or more; never inline). Config file only |
+| | `routes`, `rate_limit`, `groups` | as for `[[api_key]]` (empty `routes` = all `hmac` routes) |
+| `[hmac_auth]` | `clock_skew_secs`, `replay_cache_entries` | for every `hmac` route: seconds a signed date may be off (default `300`), and most signatures remembered against replay (default `1000000`, 1000 to 50000000) |
+| `[maintenance]` | `enabled`, `routes` | maintenance mode for the whole gateway: on or off (default `false`; `POST /api/maintenance` sets it), and the routes it covers (empty = all) |
+| | `status`, `body`, `content_type`, `retry_after_secs`, `allow_ips`, `allow_header` | as for a route's `terminate`. A route's own `terminate` wins |
 | `[[ext_auth]]` | `name`, `url` | an external authorization service for `auth = "ext"` routes, at an `http://` or `https://` URL (no query); the request's path goes after the URL's path. See [External authorization](#external-authorization) |
 | | `timeout_ms` | longest wait for its answer, connecting included, 1 to 60000 (default `500`) |
 | | `forward_headers` | request headers sent to it (default `["authorization", "cookie"]`); the gateway always adds `x-forwarded-method`, `-proto`, `-host`, `-uri` (path and query), `-for` and `x-request-id` |
@@ -1855,6 +1882,212 @@ with no token asks no one and is not counted),
 `dwarpal_oauth_introspection_duration_seconds`. The dashboard's route
 editor offers `oauth` and the configured endpoints. The developer portal
 leaves `oauth` routes out, since portal users sign in with API keys.
+
+## HMAC request signing
+
+A route with `auth = "hmac"` takes requests signed with a secret the
+client shares with the gateway, in the draft-cavage HTTP Signatures form
+that Kong's hmac-auth plugin accepts:
+
+```toml
+[[route]]
+name = "deploys"
+path_prefix = "/deploys"
+upstream = "ci"
+auth = "hmac"
+hmac_validate_body = true         # sign a digest of the body too
+# clock_skew_secs = 300           # default: [hmac_auth]'s, or 300
+# realm = "Deploys"               # default: the route's name
+# forward_credentials = true      # pass the Authorization header on
+
+[[hmac_credential]]
+name = "ci-bot"                   # the consumer name
+key_id = "ci-2027"                # what the client sends as keyId
+secret_file = "secret:CI_HMAC"    # or a path; never inline
+routes = ["deploys"]              # optional; empty = every hmac route
+groups = ["deploy"]               # optional
+
+# [hmac_auth]
+# clock_skew_secs = 300
+# replay_cache_entries = 1000000
+```
+
+The client sends:
+
+```text
+Date: Sat, 02 Jan 2027 10:00:00 GMT
+Digest: SHA-256=<base64 of the body's SHA-256>
+Authorization: Signature keyId="ci-2027",algorithm="hmac-sha256",
+  headers="(request-target) host date digest",signature="<base64>"
+```
+
+`signature` is the HMAC, in base64, of one `name: value` line per header
+in `headers`, in that order, joined by `\n`. `(request-target)` is the
+method in lower case, a space, and the path with its query as sent:
+`(request-target): post /deploys?env=prod`. `host` is the host the
+request was routed by (HTTP/2's `:authority`). For example, in a shell:
+
+```sh
+date=$(date -u '+%a, %d %b %Y %H:%M:%S GMT')
+digest="SHA-256=$(printf '%s' "$body" | openssl dgst -sha256 -binary | base64)"
+text=$(printf '(request-target): post /deploys\nhost: api.example.com\ndate: %s\ndigest: %s' "$date" "$digest")
+sig=$(printf '%s' "$text" | openssl dgst -sha256 -hmac "$secret" -binary | base64)
+```
+
+What is checked, in order:
+
+- The header parses: quoted values without escapes, `keyId`, `algorithm`,
+  `headers` and `signature`; other parameters are ignored.
+- `keyId` is a `[[hmac_credential]]`'s `key_id`.
+- `algorithm` is `hmac-sha256` or `hmac-sha512`. `hmac-sha1` is refused.
+- `(request-target)` and `date` (or `x-date`) are signed, and `digest`
+  too on a route with `hmac_validate_body`.
+- Every signed date is an HTTP date within `clock_skew_secs` of the
+  gateway's clock, either way. Keep the clocks in sync with NTP.
+- The signature matches, compared in constant time.
+- The signature was not seen before: each one that checks out is
+  remembered until its date falls out of the skew window, so a captured
+  request can't be sent again. The cache keeps a keyed hash of each
+  signature, not the signature, and outlives reloads. It holds at most
+  `replay_cache_entries` (size it for your peak rate of signed requests
+  times twice the skew); when it is full of live signatures, new signed
+  requests get `503 busy` rather than pass unchecked. Each gateway keeps
+  its own, so in a fleet a captured request could be replayed once to
+  each other gateway within the window.
+- With `hmac_validate_body`, the body is read whole (up to the route's
+  `max_body_bytes`, 1 MiB without one; 64 KiB on the Pingora engine,
+  which must be able to replay it, and `dwarpal validate` warns when a
+  Pingora route's `max_body_bytes` is larger) and its SHA-256 must be the signed
+  `digest`. An upgrade (WebSocket) with a body is refused, since its body
+  is the tunnel. The signature and digest are checked on what the client
+  sent: a route's `request_transform` rewrites the target and body only
+  after.
+
+Anything missing or wrong gets `401` with
+`WWW-Authenticate: Signature realm="deploys",headers="(request-target) date digest"`
+(`digest` only on routes that check bodies), and a message naming what
+failed. A credential whose `routes` leave the route out gets `403`.
+
+The credential's `name` is the consumer, in logs, per-consumer rate
+limits (`hmac:<name>`), metrics, `x-consumer-name` and
+`x-consumer-auth: hmac`, and its `groups` count for `allow_groups` and
+`deny_groups`. The `Authorization` header is removed before the request
+reaches the upstream or a plugin, unless the route sets
+`forward_credentials = true`. Failures count in
+`dwarpal_auth_failed_total` and toward attack detection's brute-force
+threshold, as for the other modes, and
+`dwarpal_hmac_auth_total{result}` counts `ok`, `missing`, `malformed`,
+`unknown_key`, `bad_algorithm`, `stale`, `bad_signature`, `replayed`,
+`bad_digest` and `busy`.
+
+Credentials live in the config file only, like Basic users: the
+dashboard lists them (name, key id, routes, groups, limit), never their
+secrets or where they are kept. The route editor offers `hmac`,
+`hmac_validate_body` and the clock skew. The developer portal leaves
+`hmac` routes out, since portal users sign in with API keys. To rotate a
+secret, add a second credential with the same `name` and a new `key_id`,
+move clients over, then remove the old one.
+
+## Maintenance mode
+
+A route with `[route.terminate]` answers every request itself, without
+calling its upstream, as Kong's request-termination plugin does:
+
+```toml
+[[route]]
+name = "billing"
+path_prefix = "/billing"
+upstream = "billing"
+[route.terminate]
+status = 503                      # default
+retry_after_secs = 600            # sent as retry-after
+allow_ips = ["10.20.0.0/16"]      # the ops team still gets through
+allow_header = { name = "x-maintenance-bypass", value_file = "secret:BYPASS" }
+# body = "{\"message\":\"back at 14:00 UTC\"}"   # default: the gateway's JSON error
+# content_type = "application/json; charset=utf-8"
+```
+
+- Without `body` the answer is the gateway's JSON error:
+  `{"error":"terminated","message":"this service is down for maintenance; try again later","request_id":"..."}`.
+- Clients in `allow_ips` (read past `server.trusted_proxies`) and requests
+  whose `allow_header` holds the secret from `value_file` (a file or
+  `secret:NAME`, 32 bytes or more, compared in constant time) pass as
+  usual. The bypass header never reaches the upstream, whether or not the
+  route is terminated at the time (so a tester who keeps sending it after
+  maintenance ends doesn't hand its value to an upstream's logs). Every
+  route's bypass header and `[maintenance]`'s are kept from every route's
+  upstream. Plugins, gRPC services behind `grpc_json`, transform rules
+  (`$header.<name>`), request shaping and mirrors don't get it either; an
+  `ext_auth` service's `forward_headers` and a route's `request_headers`
+  `set` or `rename` may not name it. It may
+  not be a header the gateway or the upstream relies on, such as
+  `authorization`, `cookie`, `user-agent`, `connection`,
+  `x-forwarded-for` or the API key header.
+- It runs after the route's `deny_ips`, `ip_rate_limit`, CORS preflights,
+  redirects and body limit, and before bot rules and sign-in.
+- Terminated requests are logged with outcome `terminated` and counted in
+  `dwarpal_terminated_total`.
+
+`[maintenance]` does the same for the whole gateway, or the routes it
+lists, when `enabled = true`:
+
+```toml
+[maintenance]
+enabled = false                   # POST /api/maintenance turns it on and off
+routes = []                       # empty = every route
+retry_after_secs = 300
+allow_ips = ["10.20.0.0/16"]
+allow_header = { name = "x-maintenance-bypass", value_file = "secret:BYPASS" }
+```
+
+An Owner or an Admin (on all projects) switches it on the dashboard's
+Settings page, or with `POST /api/maintenance {"enabled": true}` (see the
+[Admin API](#admin-api)); the change is saved to the config file, reaches
+every gateway of a fleet, and is written to the history. A route with its
+own `terminate` keeps it. The health path, ACME challenges, the admin API
+and dashboard, the portal and metrics are never terminated. The bypass
+header is set in the config file only.
+
+## Bot blocking
+
+A route with `[route.bots]` refuses requests by their `user-agent`, before
+any sign-in, as Kong's bot-detection plugin does:
+
+```toml
+[[route]]
+name = "catalog"
+path_prefix = "/catalog"
+upstream = "shop"
+[route.bots]
+deny = ["(?i)badbot", "^Scrapy/"]  # regexes of agents to refuse
+allow = ["^PartnerBot/"]           # checked first: always let through
+block_known = true                 # add the built-in list
+deny_empty = true                  # refuse requests with no user-agent
+```
+
+- `allow` is checked first and overrides everything else, then a missing
+  or empty agent (`deny_empty`), then `deny`, then the built-in list.
+- `block_known` adds a case-insensitive match for attack and
+  vulnerability scanners (sqlmap, Nikto, Nmap's scripting engine,
+  masscan, ZGrab, ZMap, Nuclei, WPScan, DirBuster, Gobuster, dirsearch,
+  feroxbuster, ffuf, wfuzz, Acunetix, Netsparker, Nessus, OpenVAS, Havij,
+  w3af, Arachni, Commix, XSStrike, skipfish, WhatWeb, Jorgee, ZmEu,
+  Morfeus, LeakIX) and two crawlers widely blocked for crawling far too
+  fast (MJ12bot, Bytespider). Generic clients such as curl, wget,
+  python-requests, Go, Java and okhttp are not on it: real integrations
+  use them.
+- A refused request gets `403` `bot_blocked`. It counts in
+  `dwarpal_bot_blocked_total{reason}` (`deny`, `known` or `empty`), and a
+  refused user agent is a signal for [attack detection](#attack-detection)
+  like an attack tool's name, so a policy that blocks `scanner_tool`
+  blocks a client that keeps coming back.
+- Up to 32 regexes per list, each up to 512 bytes, compiled once per
+  config into one set per list with a 1 MiB size limit (as
+  `redact_patterns`), so a check is one pass over the header. Routes
+  without `[route.bots]` pay nothing.
+- A user agent is easy to fake: this keeps honest bots and lazy scanners
+  out, not a determined attacker. Pair it with rate limits and attack
+  detection.
 
 ## Signed requests
 

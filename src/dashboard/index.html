@@ -100,14 +100,16 @@
       <label>Methods (comma separated, empty = any)<input name="methods" placeholder="GET, POST"></label>
       <label>Project<select name="project"></select></label>
       <label>Upstream<select name="upstream" required></select></label>
-      <label>Auth<select name="auth"><option value="none">none</option><option value="api_key">api_key</option><option value="jwt">jwt</option><option value="mtls">mtls</option><option value="basic">basic</option><option value="ext">ext</option><option value="oauth">oauth</option></select></label>
+      <label>Auth<select name="auth"><option value="none">none</option><option value="api_key">api_key</option><option value="jwt">jwt</option><option value="mtls">mtls</option><option value="basic">basic</option><option value="ext">ext</option><option value="oauth">oauth</option><option value="hmac">hmac</option></select></label>
       <label>JWT issuers (with jwt auth; empty = all)<input name="jwt_issuers" placeholder="workforce, partners"></label>
       <label>External auth service (with ext auth)<select name="ext_auth"></select></label>
       <label>Token introspection endpoint (with oauth auth)<select name="oauth_introspection"></select></label>
       <label>Allowed consumer groups (empty = any; not with none or ext auth)<input name="allow_groups" placeholder="staff, partners"></label>
       <label>Refused consumer groups (checked first)<input name="deny_groups" placeholder="suspended"></label>
-      <label>Basic realm (with basic auth; empty = route name)<input name="realm" placeholder="Orders API"></label>
-      <label class="check"><input name="forward_credentials" type="checkbox"> Pass the Basic password on to the upstream</label>
+      <label>Realm (with basic or hmac auth; empty = route name)<input name="realm" placeholder="Orders API"></label>
+      <label class="check"><input name="forward_credentials" type="checkbox"> Pass the Basic password or HMAC signature on to the upstream</label>
+      <label class="check"><input name="hmac_validate_body" type="checkbox"> HMAC: the signature must cover a digest the body matches</label>
+      <label>HMAC clock skew, seconds (empty = [hmac_auth] or 300)<input name="clock_skew_secs" type="number" min="1" max="3600" placeholder="300"></label>
       <label>Allowed addresses (empty = any)<input name="allow_ips" placeholder="10.0.0.0/8, 192.0.2.7"></label>
       <label>Refused addresses (checked first)<input name="deny_ips" placeholder="203.0.113.0/24"></label>
       <label>Requests per second (empty = no limit)<input name="rps" type="number" step="any" min="0"></label>
@@ -121,6 +123,24 @@
       <label class="check"><input name="idem" type="checkbox"> Idempotency keys (a retried POST is answered from the first)</label>
       <label class="check"><input name="idem_required" type="checkbox"> Refuse POST and PATCH without a key</label>
       <label class="check"><input name="strip_prefix" type="checkbox"> Strip prefix before forwarding</label>
+      <details class="shaping" id="route-guard">
+        <summary>Maintenance and bots <span class="muted small" data-guard-summary></span></summary>
+        <div class="shaping-grid">
+          <h4>Maintenance (answer every request without the upstream)</h4>
+          <label class="check"><input name="term" type="checkbox"> Terminate this route</label>
+          <label>Status<input name="term_status" type="number" min="200" max="599" placeholder="503"></label>
+          <label>Retry-After, seconds (empty = none)<input name="term_retry" type="number" min="1" max="604800"></label>
+          <label>Addresses that still pass<input name="term_allow_ips" placeholder="10.0.0.0/8, 192.0.2.7"></label>
+          <label>Body (empty = the gateway's JSON error)<textarea name="term_body" rows="2" placeholder='{"message":"back soon"}'></textarea></label>
+          <label>Body content type<input name="term_content_type" placeholder="application/json; charset=utf-8"></label>
+          <label>Bypass header (its secret value is set in the config file)<input name="term_header" placeholder="x-maintenance-bypass"></label>
+          <h4>Bots (by user-agent, before sign-in)</h4>
+          <label>Refuse user agents matching, one regex per line<textarea name="bots_deny" rows="2" placeholder="(?i)badbot"></textarea></label>
+          <label>Always let through, one regex per line (checked first)<textarea name="bots_allow" rows="2" placeholder="^PartnerBot/"></textarea></label>
+          <label class="check"><input name="bots_known" type="checkbox"> Refuse known scanners and abusive crawlers</label>
+          <label class="check"><input name="bots_empty" type="checkbox"> Refuse requests without a user agent</label>
+        </div>
+      </details>
       <div class="actions"><button type="submit">Save route</button><button type="reset" class="secondary">Clear</button></div>
     </form>
   </section>
@@ -187,6 +207,9 @@
     <h3>Basic auth users</h3>
     <p class="lede">Users for routes with <code>auth = "basic"</code>, stored as salted PBKDF2 hashes. Add them in the config file as <code>[[basic_auth_user]]</code>, with a hash from <code>dwarpal hash-password</code>.</p>
     <div class="table-wrap"><table id="t-basic-list"><thead><tr><th>Name</th><th>Routes</th><th>Groups</th><th>Rate limit</th></tr></thead><tbody></tbody></table></div>
+    <h3>HMAC credentials</h3>
+    <p class="lede">Key ids and shared secrets for routes with <code>auth = "hmac"</code> (signed requests). Add them in the config file as <code>[[hmac_credential]]</code>; the secrets are never shown.</p>
+    <div class="table-wrap"><table id="t-hmac-list"><thead><tr><th>Consumer</th><th>Key id</th><th>Routes</th><th>Groups</th><th>Rate limit</th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section id="projects" class="tab" hidden>

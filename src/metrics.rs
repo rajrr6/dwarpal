@@ -83,6 +83,47 @@ fn render_auth(out: &mut String, basic: bool) {
     );
 }
 
+/// Adds signed requests by result, when HMAC credentials are configured;
+/// requests refused by bot rules, when a route has any; and requests
+/// answered by terminated routes, when any route is or can be.
+fn render_plugins(out: &mut String, rt: &Runtime) {
+    if !rt.hmac.is_empty() {
+        header(
+            out,
+            "dwarpal_hmac_auth_total",
+            "counter",
+            "Signed requests (auth = \"hmac\") by result: ok, missing, malformed, unknown_key, bad_algorithm, stale, bad_signature, replayed, bad_digest or busy.",
+        );
+        for (result, n) in crate::hmacauth::counts() {
+            let _ = writeln!(out, "dwarpal_hmac_auth_total{{result=\"{result}\"}} {n}");
+        }
+    }
+    if rt.bots.iter().any(Option::is_some) {
+        header(
+            out,
+            "dwarpal_bot_blocked_total",
+            "counter",
+            "Requests refused by a route's bot rules, by reason: deny (the route's list), known (the built-in list) or empty (no user-agent).",
+        );
+        for (reason, n) in crate::bots::counts() {
+            let _ = writeln!(out, "dwarpal_bot_blocked_total{{reason=\"{reason}\"}} {n}");
+        }
+    }
+    if rt.cfg.maintenance.is_some() || rt.cfg.routes.iter().any(|r| r.terminate.is_some()) {
+        header(
+            out,
+            "dwarpal_terminated_total",
+            "counter",
+            "Requests answered by the gateway for a terminated route or maintenance mode, without their upstream.",
+        );
+        let _ = writeln!(
+            out,
+            "dwarpal_terminated_total {}",
+            crate::terminate::terminated_total()
+        );
+    }
+}
+
 /// Adds whether each alert rule is firing. Nothing without rules.
 fn render_alerts(out: &mut String, rules: &[(String, bool)]) {
     if rules.is_empty() {
@@ -308,6 +349,7 @@ pub fn render(rt: &Runtime, snap: &Snapshot, engine: &str, in_flight: Option<u64
         }
     }
     render_auth(&mut out, !rt.basic.is_empty());
+    render_plugins(&mut out, rt);
     if let Some((exported, failed, dropped)) = crate::otel::counts() {
         header(
             &mut out,

@@ -115,7 +115,12 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             match Config::from_file(&path) {
-                Ok(cfg) => run(cfg, path),
+                Ok(cfg) => {
+                    for w in cfg.warnings() {
+                        eprintln!("dwarpal: warning: {w}");
+                    }
+                    run(cfg, path)
+                }
                 Err(e) => {
                     eprintln!("dwarpal: {e}");
                     ExitCode::from(1)
@@ -133,6 +138,9 @@ fn main() -> ExitCode {
                 Ok(cfg)
             }) {
                 Ok(cfg) => {
+                    for w in cfg.warnings() {
+                        eprintln!("dwarpal: warning: {w}");
+                    }
                     println!(
                         "config ok: {} upstreams, {} routes, {} api keys",
                         cfg.upstreams.len(),

@@ -253,6 +253,24 @@ fn reads_gateway_secret(cfg: &Config, upstream: &str, body: &[u8]) -> bool {
     sign_changed || token_sent
 }
 
+/// Whether a route body names a terminate bypass header's `value_file`
+/// other than the one the route already has. Left out, the old one stays
+/// (the admin API never shows it), which is route work.
+fn sets_bypass_secret(cfg: &Config, route: &str, body: &[u8]) -> bool {
+    let new = &body_json(body)["terminate"]["allow_header"]["value_file"];
+    let Some(new) = new.as_str().filter(|f| !f.is_empty()) else {
+        return false;
+    };
+    let old = cfg
+        .routes
+        .iter()
+        .find(|r| r.name == route)
+        .and_then(|r| r.terminate.as_ref())
+        .and_then(|t| t.allow_header.as_ref())
+        .map(|h| h.value_file.as_str());
+    old != Some(new)
+}
+
 /// The upstreams a route body sends to: its own, its canary's and its
 /// mirror's.
 fn body_upstreams(v: &Value) -> Vec<String> {
@@ -330,6 +348,11 @@ pub fn need(cfg: &Config, method: &str, segments: &[&str], body: &[u8]) -> Need 
                     continue;
                 }
                 ps.extend(upstream_projects(cfg, &u));
+            }
+            // A bypass header's value_file names one of the gateway's
+            // secrets, as an upstream's sign_secret_file does.
+            if sets_bypass_secret(cfg, name, body) {
+                return Global(Perm::Gateway);
             }
             ps.sort();
             ps.dedup();
@@ -462,6 +485,9 @@ pub fn need(cfg: &Config, method: &str, segments: &[&str], body: &[u8]) -> Need 
             Projects(Perm::Routes, ps)
         }
 
+        // Maintenance mode for the whole gateway: Owners and Admins, the
+        // roles that hold Access on every project.
+        ("POST", ["maintenance"]) => Global(Perm::Access),
         ("PUT", ["attacks"]) | ("DELETE", ["attacks"]) => Global(Perm::Security),
         ("POST", ["attacks", "blocks"]) | ("DELETE", ["attacks", "blocks", _]) => {
             Global(Perm::Security)
@@ -637,6 +663,7 @@ pub fn filter(id: &Identity, cfg: &Config, segments: &[&str], v: &mut Value) {
             retain(v, "api_keys", |x| sees_routes(&x["routes"]));
             retain(v, "client_certs", |x| sees_routes(&x["routes"]));
             retain(v, "basic_auth_users", |x| sees_routes(&x["routes"]));
+            retain(v, "hmac_credentials", |x| sees_routes(&x["routes"]));
             if let Some(llm) = v.get_mut("llm").filter(|l| l.is_object()) {
                 retain(llm, "routes", |x| str_in(&x["route"], &routes));
             }

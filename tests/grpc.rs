@@ -150,6 +150,19 @@ async fn answer(
         .headers()
         .get("x-want-status")
         .map(|v| v.to_str().unwrap().to_string());
+    // Any maintenance bypass header that reached this service, under
+    // either spelling; the gateway must keep it.
+    let bypass: Vec<String> = req
+        .headers()
+        .iter()
+        .filter(|(n, _)| n.as_str().replace('_', "-") == "x-maintenance-bypass")
+        .map(|(_, v)| v.to_str().unwrap().to_string())
+        .collect();
+    let bypass = if bypass.is_empty() {
+        "none".to_string()
+    } else {
+        bypass.join(",")
+    };
     let mut body = req.into_body();
     let ok = |extra: &[(&str, String)]| {
         let mut r = http::Response::builder()
@@ -190,7 +203,11 @@ async fn answer(
                 all.extend_from_slice(&d);
             }
             let mut send = respond.send_response(
-                ok(&[("x-got-te", te), ("x-got-authority", authority)]),
+                ok(&[
+                    ("x-got-te", te),
+                    ("x-got-authority", authority),
+                    ("x-got-bypass", bypass),
+                ]),
                 false,
             )?;
             send.send_data(Bytes::from(all), false)?;
@@ -239,12 +256,21 @@ impl Drop for Gateway {
     }
 }
 
+/// The maintenance bypass value testers send; it must never reach a
+/// gRPC service.
+const BYPASS: &str = "a-maintenance-bypass-value-of-32-bytes-or-more";
+
 fn start_gateway(engine: &str, plain: u16, tls: u16, sick: u16) -> Gateway {
     let port = free_port();
     let admin = free_port();
     let hash = dwarpal::auth::hash_key_hex(KEY);
     let admin_hash = dwarpal::auth::hash_key_hex("grpc-admin-token");
     let descriptors = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/grpc/echo.pb");
+    let dir = std::env::temp_dir().join(format!("dwarpal-grpc-test-{port}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bypass = dir.join("bypass");
+    std::fs::write(&bypass, BYPASS).unwrap();
+    let bypass = bypass.display();
     let cfg = format!(
         r#"
 [server]
@@ -311,10 +337,12 @@ upstream = "sick"
 [[api_key]]
 name = "alice"
 key_sha256 = "{hash}"
+
+[maintenance]
+enabled = false
+allow_header = {{ name = "x-maintenance-bypass", value_file = "{bypass}" }}
 "#
     );
-    let dir = std::env::temp_dir().join(format!("dwarpal-grpc-test-{port}"));
-    std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("gateway.toml");
     std::fs::write(&path, cfg).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_dwarpal"))
@@ -683,10 +711,14 @@ fn grpc_web_and_json(engine: &str) {
     // trailers as a message of their own; no HTTP trailers.
     let (status, head, body) = http1(
         port,
-        "POST /test.Echo/Unary HTTP/1.1\ncontent-type: application/grpc-web+proto\nx-grpc-web: 1\n",
+        &format!(
+            "POST /test.Echo/Unary HTTP/1.1\ncontent-type: application/grpc-web+proto\nx-grpc-web: 1\nx-maintenance-bypass: {BYPASS}\n"
+        ),
         &frame(b"from a browser"),
     );
     assert_eq!(status, 200, "{head}");
+    // With maintenance off, the bypass header still stays here.
+    assert!(head.contains("x-got-bypass: none"), "{engine}: {head}");
     assert!(
         head.contains("content-type: application/grpc-web+proto"),
         "{head}"
@@ -786,6 +818,16 @@ fn grpc_web_and_json(engine: &str) {
     assert!(head.contains("content-type: application/json"), "{head}");
     assert!(head.contains("x-got-te: trailers"), "{head}");
     assert!(head.contains("x-request-id: "), "{head}");
+    // A JSON call's gRPC metadata never carries a bypass header either,
+    // under either spelling.
+    let (status, head, _) = json(
+        "GET",
+        "/v1/echo/bob",
+        &format!("x-maintenance-bypass: {BYPASS}\nx_maintenance_bypass: {BYPASS}\n"),
+        "",
+    );
+    assert_eq!(status, 200, "{head}");
+    assert!(head.contains("x-got-bypass: none"), "{engine}: {head}");
     assert_eq!(
         v,
         serde_json::json!({ "name": "bob", "count": "3", "tags": ["a", "b"] })
