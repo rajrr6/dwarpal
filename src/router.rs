@@ -305,6 +305,7 @@ mod tests {
             strip_prefix: false,
             auth: AuthMode::None,
             jwt_issuers: Vec::new(),
+            ext_auth: String::new(),
             rate_limit: None,
             ip_rate_limit: None,
             total_rate_limit: None,

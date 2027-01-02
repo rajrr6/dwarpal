@@ -100,9 +100,10 @@
       <label>Methods (comma separated, empty = any)<input name="methods" placeholder="GET, POST"></label>
       <label>Project<select name="project"></select></label>
       <label>Upstream<select name="upstream" required></select></label>
-      <label>Auth<select name="auth"><option value="none">none</option><option value="api_key">api_key</option><option value="jwt">jwt</option><option value="mtls">mtls</option><option value="basic">basic</option></select></label>
+      <label>Auth<select name="auth"><option value="none">none</option><option value="api_key">api_key</option><option value="jwt">jwt</option><option value="mtls">mtls</option><option value="basic">basic</option><option value="ext">ext</option></select></label>
       <label>JWT issuers (with jwt auth; empty = all)<input name="jwt_issuers" placeholder="workforce, partners"></label>
-      <label>Allowed consumer groups (empty = any)<input name="allow_groups" placeholder="staff, partners"></label>
+      <label>External auth service (with ext auth)<select name="ext_auth"></select></label>
+      <label>Allowed consumer groups (empty = any; not with none or ext auth)<input name="allow_groups" placeholder="staff, partners"></label>
       <label>Refused consumer groups (checked first)<input name="deny_groups" placeholder="suspended"></label>
       <label>Basic realm (with basic auth; empty = route name)<input name="realm" placeholder="Orders API"></label>
       <label class="check"><input name="forward_credentials" type="checkbox"> Pass the Basic password on to the upstream</label>

@@ -5583,6 +5583,380 @@ fn core_cuts_off_a_request_head_that_trickles_in() {
     assert!(took >= Duration::from_secs(18), "closed too soon: {took:?}");
 }
 
+/// A stand-in external authorization service. By the request's
+/// `authorization`: `Bearer good` and `Bearer bob` are allowed (with
+/// `x-user-id` and `x-user`), `Bearer slow` is allowed after 2 seconds,
+/// any other token gets 401, and no token a 302 to a login page. Keeps
+/// every request head it gets.
+fn start_auth_server() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let log = Arc::clone(&log);
+            thread::spawn(move || serve_auth(stream, &log));
+        }
+    });
+    (port, seen)
+}
+
+fn serve_auth(mut s: TcpStream, log: &std::sync::Mutex<Vec<String>>) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+        buf.drain(..end);
+        log.lock().unwrap().push(head.clone());
+        let auth = echoed(&head, "authorization").pop().unwrap_or_default();
+        let uri = echoed(&head, "x-forwarded-uri").pop().unwrap_or_default();
+        let session = echoed(&head, "x-session").pop();
+        let resp = match auth.as_str() {
+            _ if session.is_some() => format!(
+                "HTTP/1.1 200 OK\r\nx-user-id: user-{}\r\ncontent-length: 0\r\n\r\n",
+                session.unwrap()
+            ),
+            "Bearer good" => "HTTP/1.1 200 OK\r\nx-user-id: 42\r\nx-user: alice\r\nx-secret: no\r\ncontent-length: 2\r\n\r\nok".to_string(),
+            "Bearer bob" => "HTTP/1.1 200 OK\r\nx-user-id: 7\r\nx-user: bob\r\ncontent-length: 0\r\n\r\n".to_string(),
+            "Bearer slow" => {
+                thread::sleep(Duration::from_secs(2));
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_string()
+            }
+            "" => format!(
+                "HTTP/1.1 302 Found\r\nlocation: https://login.example.com/?rd={uri}\r\nset-cookie: state=abc; HttpOnly\r\nx-secret: no\r\ncontent-length: 0\r\n\r\n"
+            ),
+            _ => {
+                let body = "{\"error\":\"bad token\"}";
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Bearer realm=\"test\"\r\ncontent-type: application/json\r\nx-secret: no\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+        };
+        if s.write_all(resp.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn external_authorization_core() {
+    external_authorization("core");
+}
+
+#[test]
+fn external_authorization_pingora() {
+    external_authorization("pingora");
+}
+
+fn external_authorization(engine: &str) {
+    let (auth, seen) = start_auth_server();
+    let (collector, log_got) = start_log_collector(false);
+    let down = free_port();
+    let extra = format!(
+        r#"
+[[log_sink]]
+name = "ext-log"
+kind = "http"
+url = "http://127.0.0.1:{collector}/ingest"
+routes = ["ext"]
+flush_ms = 100
+[[route]]
+name = "ext"
+path_prefix = "/ext"
+upstream = "echo"
+auth = "ext"
+ext_auth = "idp"
+
+[[route]]
+name = "ext-limited"
+path_prefix = "/limited"
+upstream = "echo"
+auth = "ext"
+ext_auth = "idp"
+rate_limit = {{ requests_per_second = 0.01, burst = 2 }}
+
+[[route]]
+name = "ext-cached"
+path_prefix = "/cached"
+upstream = "echo"
+auth = "ext"
+ext_auth = "cached"
+
+[[route]]
+name = "ext-session"
+path_prefix = "/session"
+upstream = "echo"
+auth = "ext"
+ext_auth = "session"
+cache = {{ ttl_secs = 60 }}
+
+[[route]]
+name = "ext-down"
+path_prefix = "/down"
+upstream = "echo"
+auth = "ext"
+ext_auth = "down"
+
+[[route]]
+name = "ext-open"
+path_prefix = "/open"
+upstream = "echo"
+auth = "ext"
+ext_auth = "down-open"
+
+[[route]]
+name = "ext-slow"
+path_prefix = "/slow"
+upstream = "echo"
+auth = "ext"
+ext_auth = "quick"
+
+[[ext_auth]]
+name = "idp"
+url = "http://127.0.0.1:{auth}/check"
+response_headers = ["x-user-id"]
+consumer_header = "x-user"
+
+[[ext_auth]]
+name = "cached"
+url = "http://127.0.0.1:{auth}/"
+cache_secs = 60
+
+[[ext_auth]]
+name = "session"
+url = "http://127.0.0.1:{auth}/"
+forward_headers = ["x-session"]
+response_headers = ["x-user-id"]
+
+[[ext_auth]]
+name = "down"
+url = "http://127.0.0.1:{down}/"
+
+[[ext_auth]]
+name = "down-open"
+url = "http://127.0.0.1:{down}/"
+failure_mode = "allow"
+response_headers = ["x-user-id"]
+
+[[ext_auth]]
+name = "quick"
+url = "http://127.0.0.1:{auth}/"
+timeout_ms = 300
+"#
+    );
+    let backend = start_echo_backend();
+    let gw = start_gateway_with(engine, backend, free_port(), &extra);
+    let p = gw.port;
+
+    // Allowed: the answer's x-user-id replaces the client's, and its
+    // x-user becomes the consumer. The service saw the method, path,
+    // query and token, and nothing it wasn't meant to.
+    let r = request(
+        p,
+        "GET",
+        "/ext/orders?page=2",
+        &[
+            ("authorization", "Bearer good"),
+            ("x-user-id", "999"),
+            ("x-api-key", "not-for-the-auth-service"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(echoed(&r.body, "x-user-id"), ["42"], "{}", r.body);
+    assert_eq!(echoed(&r.body, "x-consumer-name"), ["alice"], "{}", r.body);
+    assert_eq!(
+        echoed(&r.body, "x-consumer-auth"),
+        ["ext:idp"],
+        "{}",
+        r.body
+    );
+    assert!(echoed(&r.body, "x-secret").is_empty(), "{}", r.body);
+    // Only `basic` routes keep the Authorization header back: on an `ext`
+    // route the client's own goes on to the upstream, as before.
+    assert_eq!(
+        echoed(&r.body, "authorization"),
+        ["Bearer good"],
+        "{}",
+        r.body
+    );
+    let head = seen.lock().unwrap().last().unwrap().clone();
+    assert!(
+        head.starts_with("GET /check/ext/orders HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert_eq!(
+        echoed(&head, "x-forwarded-uri"),
+        ["/ext/orders?page=2"],
+        "{head}"
+    );
+    assert_eq!(echoed(&head, "x-forwarded-method"), ["GET"], "{head}");
+    assert_eq!(echoed(&head, "x-forwarded-host"), ["localhost"], "{head}");
+    assert_eq!(echoed(&head, "x-forwarded-for"), ["127.0.0.1"], "{head}");
+    assert_eq!(echoed(&head, "x-request-id").len(), 1, "{head}");
+    assert!(echoed(&head, "x-api-key").is_empty(), "{head}");
+    assert!(echoed(&head, "x-user-id").is_empty(), "{head}");
+
+    // A POST's body never goes to the service.
+    let r = request_with_body(
+        p,
+        "POST",
+        "/ext/orders",
+        &[("authorization", "Bearer good")],
+        "secret-body",
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let head = seen.lock().unwrap().last().unwrap().clone();
+    assert!(
+        head.starts_with("POST /check/ext/orders HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert_eq!(echoed(&head, "content-length"), ["0"], "{head}");
+
+    // Refused: the service's status, body and www-authenticate come back.
+    let r = request(p, "GET", "/ext/orders", &[("authorization", "Bearer bad")]).unwrap();
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.header("www-authenticate"), Some("Bearer realm=\"test\""));
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    assert_eq!(r.body, "{\"error\":\"bad token\"}");
+    assert!(r.header("x-request-id").is_some());
+    assert!(r.header("x-secret").is_none());
+
+    // A refusal to HEAD has no body, though the service sent one.
+    let r = request(p, "HEAD", "/ext/orders", &[("authorization", "Bearer bad")]).unwrap();
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.header("www-authenticate"), Some("Bearer realm=\"test\""));
+    assert_eq!(r.body, "");
+
+    // A login redirect passes through with its cookie.
+    let r = request(p, "GET", "/ext/account?tab=1", &[]).unwrap();
+    assert_eq!(r.status, 302, "{}", r.body);
+    assert_eq!(
+        r.header("location"),
+        Some("https://login.example.com/?rd=/ext/account?tab=1")
+    );
+    assert_eq!(r.header("set-cookie"), Some("state=abc; HttpOnly"));
+
+    // The route's rate limit counts each consumer on its own.
+    for i in 0..2 {
+        let r = request(p, "GET", "/limited", &[("authorization", "Bearer good")]).unwrap();
+        assert_eq!(r.status, 200, "request {i}: {}", r.body);
+    }
+    let r = request(p, "GET", "/limited", &[("authorization", "Bearer good")]).unwrap();
+    assert_eq!(r.status, 429, "{}", r.body);
+    let r = request(p, "GET", "/limited", &[("authorization", "Bearer bob")]).unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(echoed(&r.body, "x-consumer-name"), ["bob"], "{}", r.body);
+
+    // A cached answer: the second identical request doesn't reach the
+    // service; another token does.
+    let asked = |seen: &std::sync::Mutex<Vec<String>>| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|h| h.contains("x-forwarded-uri: /cached"))
+            .count()
+    };
+    for _ in 0..2 {
+        let r = request(p, "GET", "/cached/a", &[("authorization", "Bearer good")]).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    assert_eq!(asked(&seen), 1);
+    for _ in 0..2 {
+        let r = request(p, "GET", "/cached/a", &[("authorization", "Bearer bad")]).unwrap();
+        assert_eq!(r.status, 401, "{}", r.body);
+    }
+    assert_eq!(asked(&seen), 2);
+
+    // Signed in by a session header, with no consumer: the route's
+    // response cache must not give one user's answer to another.
+    for user in ["s-a", "s-b", "s-a"] {
+        let r = request(p, "GET", "/session/me", &[("x-session", user)]).unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(
+            echoed(&r.body, "x-user-id"),
+            [format!("user-{user}")],
+            "{}",
+            r.body
+        );
+        assert_ne!(r.header("x-cache"), Some("HIT"), "{}", r.body);
+    }
+
+    // The service is down: 503, or through without a consumer (and never
+    // with the client's own x-user-id) with failure_mode = "allow".
+    let r = request(p, "GET", "/down", &[("authorization", "Bearer good")]).unwrap();
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(r.body.contains("auth_unavailable"), "{}", r.body);
+    let r = request(
+        p,
+        "GET",
+        "/open",
+        &[("authorization", "Bearer good"), ("x-user-id", "999")],
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(echoed(&r.body, "x-user-id").is_empty(), "{}", r.body);
+    assert!(echoed(&r.body, "x-consumer-name").is_empty(), "{}", r.body);
+
+    // Too slow: 503 after timeout_ms, not after the service's 2 seconds.
+    let t = Instant::now();
+    let r = request(p, "GET", "/slow", &[("authorization", "Bearer slow")]).unwrap();
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(
+        t.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        t.elapsed()
+    );
+
+    // Ext routes' access log entries reach the log sinks, with the
+    // consumer the service named and the refusals' outcomes.
+    let logged = wait_for_paths(&log_got, &["/ext/orders", "/ext/account"]);
+    let allowed = logged
+        .iter()
+        .find(|e| e["path"] == "/ext/orders" && e["status"] == 200)
+        .unwrap();
+    assert_eq!(allowed["route"], "ext");
+    assert_eq!(allowed["consumer"], "alice");
+    assert_eq!(allowed["outcome"], "proxied");
+    let wait = Instant::now() + Duration::from_secs(10);
+    let refused = loop {
+        let all = shipped(&log_got);
+        if all.iter().any(|e| e["status"] == 401) {
+            break all;
+        }
+        assert!(Instant::now() < wait, "no 401 in {all:#?}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    let r401 = refused.iter().find(|e| e["status"] == 401).unwrap();
+    assert_eq!(r401["outcome"], "unauthorized");
+    let r302 = refused.iter().find(|e| e["status"] == 302).unwrap();
+    assert_eq!(r302["outcome"], "ext_auth_denied");
+    assert!(refused.iter().all(|e| e["route"] == "ext"));
+
+    let m = request(gw.metrics, "GET", "/metrics", &[]).unwrap().body;
+    for line in [
+        "dwarpal_ext_auth_allowed_total{service=\"idp\"} 6",
+        "dwarpal_ext_auth_denied_total{service=\"idp\"} 3",
+        "dwarpal_ext_auth_errors_total{service=\"down\"} 1",
+        "dwarpal_ext_auth_errors_total{service=\"down-open\"} 1",
+        "dwarpal_ext_auth_errors_total{service=\"quick\"} 1",
+        "dwarpal_ext_auth_cache_hits_total{service=\"cached\"} 2",
+        "dwarpal_ext_auth_duration_seconds_count{service=\"idp\"} 9",
+    ] {
+        assert!(m.contains(line), "missing {line}\n{m}");
+    }
+}
+
 /// A stand-in log collector: keeps each request whole (head and body) and
 /// answers 200, or, with `hang`, reads each request and never answers.
 fn start_log_collector(hang: bool) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {

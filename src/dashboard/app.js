@@ -278,7 +278,7 @@ async function loadConfig() {
     cell(tr, r.path_prefix + (r.path_exact ? " (exact)" : "") + (r.strip_prefix ? " (stripped)" : ""));
     cell(tr, r.methods.length ? r.methods.join(", ") : "any");
     cell(tr, r.upstream + (r.canary ? " · " + r.canary.percent + "% to " + r.canary.upstream : "") + (r.mirror ? " · copies to " + r.mirror.upstream : "") + (r.idempotency ? " · idempotency keys" + (r.idempotency.required ? " (required)" : "") : "") + (r.grpc_web ? " · gRPC-Web" : "") + (r.grpc_json ? " · JSON to gRPC" : ""));
-    cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : "")
+    cell(tr, r.auth + (r.jwt_issuers && r.jwt_issuers.length ? " (" + r.jwt_issuers.join(", ") + ")" : "") + (r.ext_auth ? " (" + r.ext_auth + ")" : "")
       + (r.auth === "basic" && r.forward_credentials ? " · passes password on" : "")
       + (r.allow_groups && r.allow_groups.length ? " · groups " + r.allow_groups.join(", ") : "")
       + (r.deny_groups && r.deny_groups.length ? " · not " + r.deny_groups.join(", ") : ""));
@@ -312,6 +312,18 @@ async function loadConfig() {
     o.value = u.name;
     o.textContent = u.name;
     sel.appendChild(o);
+  }
+  {
+    const s = el($("#route-form"), "ext_auth");
+    const keep = s.value;
+    s.replaceChildren();
+    for (const name of ["", ...(c.ext_auth || []).map((e) => e.name)]) {
+      const o = document.createElement("option");
+      o.value = name;
+      o.textContent = name || "none";
+      s.appendChild(o);
+    }
+    s.value = keep;
   }
   for (const k of ["canary_upstream", "mirror_upstream"]) {
     const s = el($("#route-form"), k);
@@ -388,6 +400,7 @@ function editRoute(r) {
   el(f, "strip_prefix").checked = r.strip_prefix;
   el(f, "project").value = r.project || "";
   el(f, "jwt_issuers").value = (r.jwt_issuers || []).join(", ");
+  el(f, "ext_auth").value = r.ext_auth || "";
   el(f, "allow_ips").value = (r.allow_ips || []).join(", ");
   el(f, "deny_ips").value = (r.deny_ips || []).join(", ");
   el(f, "allow_groups").value = (r.allow_groups || []).join(", ");
@@ -416,7 +429,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const name = el(f, "name").value.trim();
   const orig = f._orig && f._orig.name === name ? { ...f._orig } : {};
-  for (const k of ["host", "rate_limit", "jwt_issuers", "allow_ips", "deny_ips", "allow_groups", "deny_groups", "realm", "forward_credentials", "project", "canary", "mirror", "idempotency"]) delete orig[k];
+  for (const k of ["host", "rate_limit", "jwt_issuers", "ext_auth", "allow_ips", "deny_ips", "allow_groups", "deny_groups", "realm", "forward_credentials", "project", "canary", "mirror", "idempotency"]) delete orig[k];
   const origIdem = f._orig && f._orig.name === name ? f._orig.idempotency : null;
   const route = {
     ...orig,
@@ -429,6 +442,7 @@ $("#route-form").addEventListener("submit", async (e) => {
   };
   if (el(f, "host").value.trim()) route.host = el(f, "host").value.trim();
   if (el(f, "project").value) route.project = el(f, "project").value;
+  if (route.auth === "ext" && el(f, "ext_auth").value) route.ext_auth = el(f, "ext_auth").value;
   for (const k of ["jwt_issuers", "allow_ips", "deny_ips", "allow_groups", "deny_groups"]) {
     const v = list(el(f, k).value);
     if (v.length) route[k] = v;

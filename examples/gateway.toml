@@ -148,6 +148,31 @@ groups = ["merchants"]                                     # for routes' allow_g
 # routes = ["reports"]            # empty = all basic routes
 # groups = ["finance"]
 
+# External authorization: your own auth service (or OPA, or an LDAP or
+# OAuth bridge) decides each request on routes with auth = "ext" and
+# ext_auth = "sso". It gets the method, the path (after the URL's path),
+# x-forwarded-uri with the query, x-forwarded-method/-host/-proto/-for and
+# x-request-id, and the forward_headers; never the body. A 2xx answer lets
+# the request through; any other goes back to the client as it is
+# (status, body, www-authenticate, location, set-cookie, content-type).
+# [[ext_auth]]
+# name = "sso"
+# url = "http://127.0.0.1:9000/auth"      # http:// or https://
+# timeout_ms = 500                         # then failure_mode applies
+# forward_headers = ["authorization", "cookie"]
+# response_headers = ["x-user-id", "x-user-groups"]   # copied onto the upstream request
+# consumer_header = "x-user"               # names the consumer for logs, limits, metrics
+# failure_mode = "deny"                    # 503 when it fails; "allow" lets requests through
+# cache_secs = 0                           # keep answers for the same request this long
+# header_files = { x-gateway-token = "secret:SSO_TOKEN" }   # or a file path
+#
+# [[route]]
+# name = "account"
+# path_prefix = "/account"
+# upstream = "users"
+# auth = "ext"
+# ext_auth = "sso"
+
 # Mutual TLS: clients with a certificate from this CA, each pinned by its
 # SHA-256, for routes with auth = "mtls". Needs [server.tls].
 # [server.tls.client_auth]

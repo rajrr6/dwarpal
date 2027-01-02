@@ -110,6 +110,12 @@ Documentation: <https://rajrr6.github.io/dwarpal/>, with a
   issuers (or a claim in the token) put consumers in groups, and a route
   lets in or keeps out whole groups with `403`. See
   [Consumer groups](#consumer-groups).
+- **External authorization** (`auth = "ext"`): your own auth service, OPA,
+  or an LDAP or OAuth bridge decides each request, as with Traefik's
+  ForwardAuth or Envoy's `ext_authz`. A 2xx answer lets it through with
+  headers of your choice and a consumer; any other answer, a login
+  redirect included, goes back to the client. Answers can be cached. Both
+  engines. See [External authorization](#external-authorization).
 - **Signed upstream requests** (`sign_secret_file`): every request to that
   upstream carries `x-dwarpal-signature`, an HMAC over the request line,
   host, request id and consumer, so the service can refuse anything that
@@ -1291,7 +1297,7 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `threads` | proxy worker threads (optional) |
 | | `health_path` | path the gateway answers itself (default `/__dwarpal/health`) |
 | | `api_key_header` | header that carries the key (default `x-api-key`) |
-| | `consumer_header` | header set for the upstream (default `x-consumer-name`). Beside it the gateway sets `x-consumer-auth` to `api_key`, `jwt:<issuer>`, `mtls` or `basic`, because an API key, a token's subject, a client certificate and a Basic user can share a name: an upstream that authorizes by consumer should check both |
+| | `consumer_header` | header set for the upstream (default `x-consumer-name`). Beside it the gateway sets `x-consumer-auth` to `api_key`, `jwt:<issuer>`, `mtls`, `basic` or `ext:<service>`, because an API key, a token's subject, a client certificate, a Basic user and an ext_auth consumer can share a name: an upstream that authorizes by consumer should check both |
 | | `trusted_proxies` | load balancers or proxies in front of the gateway, as addresses or CIDR blocks. For a connection from one of them, the client's address (for rate limits, `ip_rate_limit` and `allow_ips`/`deny_ips`) is the rightmost `X-Forwarded-For` entry that is not itself listed. Empty (default): the connection's peer |
 | | `grace_period_secs` | after SIGTERM, seconds to keep accepting connections while a load balancer drains (default `0`) |
 | | `shutdown_timeout_secs` | then, seconds in-flight requests get to finish (default `5`) |
@@ -1386,15 +1392,16 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `host`, `methods` | optional extra match rules |
 | | `path_exact` | match the path exactly instead of as a prefix (default `false`) |
 | | `strip_prefix` | remove `path_prefix` before forwarding |
-| | `auth` | `"none"` (default), `"api_key"`, `"jwt"`, `"mtls"` or `"basic"` |
-| | `allow_groups`, `deny_groups` | consumer groups let in or kept out with `403`, after sign-in: a consumer in any `deny_groups` group is refused first, and a non-empty `allow_groups` admits only consumers in one of its groups. Not with `auth = "none"`. See [Consumer groups](#consumer-groups) |
+| | `auth` | `"none"` (default), `"api_key"`, `"jwt"`, `"mtls"`, `"basic"` or `"ext"` |
+| | `allow_groups`, `deny_groups` | consumer groups let in or kept out with `403`, after sign-in: a consumer in any `deny_groups` group is refused first, and a non-empty `allow_groups` admits only consumers in one of its groups. Not with `auth = "none"` or `"ext"` (an ext_auth service names no groups). See [Consumer groups](#consumer-groups) |
 | | `realm` | with `auth = "basic"`: the realm of the `WWW-Authenticate: Basic` challenge (default: the route's name) |
 | | `forward_credentials` | with `auth = "basic"`: pass the client's `Authorization` header on to the upstream and plugins (default `false`: removed, so the upstream never sees the password) |
 | | `canary` | `{ upstream = "api-v2", percent = 10, header = "x-canary", sticky_on = "cookie:sid" }`: `percent` of requests (0 to 100, exactly that many of each hundred) go to `upstream` instead of the route's. `header` (optional) lets a request choose: `1`, `true`, `yes`, `always` for the canary, `0`, `false`, `no`, `never` for the main upstream. `sticky_on` (optional, the same keys as `hash_on`) keeps each client on one side. A canary with no healthy target gets nothing. Not on LLM routes |
 | | `idempotency` | `{ header = "idempotency-key", methods = ["POST", "PATCH"], ttl_secs = 86400, required = false, max_body_bytes = 1048576 }` (these are the defaults): a request of these methods with the header is kept by its key, per route and consumer (or client address without sign-in), for `ttl_secs`. A retry of the same request (method, path, query and body) gets the first answer with `idempotent-replayed: true` and never reaches the upstream; the same key for another request gets 422; while the first is still running, 409. A first request that reached the upstream and then failed leaves its outcome unknown: retries get 409, since sending it again could carry it out twice; one that never reached a target frees the key. `required = true` refuses requests without a key (400). Bodies past `max_body_bytes` get 413; answers past it are passed on but not kept. `max_keys_per_caller` (default 10,000) caps the keys one consumer (or client address) holds on the route at once: past it a new key gets 429, so one caller can't fill the store. A key is never dropped before `ttl_secs`: when the gateway holds its most (1,000,000 keys, 256 MiB of answers) new keys get 503 until old ones expire, and an answer with no room left is not kept (its key's outcome is unknown). An upstream 429 or 503 frees the key, as the request was not carried out. Keys live in each gateway's memory, and with `[cluster]` also in the site's store, so every gateway of the site sees them and the per-caller quota counts across all of them. Not on LLM or MCP routes |
-| | `cache` | `{ ttl_secs = 60, statuses = [200, 203, 204, 300, 301, 308, 404, 410], key_headers = [], ignore_query = false, shared = false, respect_cache_control = true, max_body_bytes = 1048576, stale_if_error_secs = 0 }` (these are the defaults): `GET` answers with a listed status are kept in the gateway's memory and sent again with `x-cache: HIT` and `age`; the upstream's answer goes out with `x-cache: MISS`. The key is route, host, path and query (path alone with `ignore_query`), the `key_headers` values, and the signed-in consumer (unless `shared`). An answer is kept for its `s-maxage` or `max-age` less `Age`, or `ttl_secs` when it gives neither; one with `no-store`, `private`, `no-cache`, `Set-Cookie` or `Vary: *` is not kept (`respect_cache_control = false` keeps any listed status for `ttl_secs`, still never one with `Set-Cookie`). `Vary` keeps one answer per set of values; an answer the upstream compressed always varies by `accept-encoding`. A request with a cookie or an `Authorization` header the gateway didn't check goes upstream, unless that header is in `key_headers`. A client's own `Cache-Control: no-cache` is not obeyed, so no client can send every request through; empty the cache with `POST /api/cache/purge`. With `stale_if_error_secs`, an expired answer is kept that much longer and sent with `x-cache: STALE` when the upstream can't be reached, has no healthy target or answers 5xx. Answers larger than `max_body_bytes` are passed on, not kept. On a route that compresses, kept answers are compressed for each client. Each gateway keeps its cache in its own memory, `[cache] max_bytes` in all (default 256 MiB), least recently used dropped first. With `[cluster]` the gateways of a site share it: an answer one gateway keeps (body up to 1 MiB) is copied, in the background and signed with the fleet's secret, through the site's store to the others, so it is a hit on every gateway within about a second, and a purge on one empties all. A request never waits for the store; when it is down each gateway caches on its own. `[cache] fleet = false` turns sharing off. Not on LLM or redirect routes |
+| | `cache` | `{ ttl_secs = 60, statuses = [200, 203, 204, 300, 301, 308, 404, 410], key_headers = [], ignore_query = false, shared = false, respect_cache_control = true, max_body_bytes = 1048576, stale_if_error_secs = 0 }` (these are the defaults): `GET` answers with a listed status are kept in the gateway's memory and sent again with `x-cache: HIT` and `age`; the upstream's answer goes out with `x-cache: MISS`. The key is route, host, path and query (path alone with `ignore_query`), the `key_headers` values, and the signed-in consumer (unless `shared`). An answer is kept for its `s-maxage` or `max-age` less `Age`, or `ttl_secs` when it gives neither; one with `no-store`, `private`, `no-cache`, `Set-Cookie` or `Vary: *` is not kept (`respect_cache_control = false` keeps any listed status for `ttl_secs`, still never one with `Set-Cookie`). `Vary` keeps one answer per set of values; an answer the upstream compressed always varies by `accept-encoding`. A request with a cookie or an `Authorization` header the gateway didn't check goes upstream, unless that header is in `key_headers`. On an `auth = "ext"` route whose service named no consumer, every request goes upstream (unless `shared`). A client's own `Cache-Control: no-cache` is not obeyed, so no client can send every request through; empty the cache with `POST /api/cache/purge`. With `stale_if_error_secs`, an expired answer is kept that much longer and sent with `x-cache: STALE` when the upstream can't be reached, has no healthy target or answers 5xx. Answers larger than `max_body_bytes` are passed on, not kept. On a route that compresses, kept answers are compressed for each client. Each gateway keeps its cache in its own memory, `[cache] max_bytes` in all (default 256 MiB), least recently used dropped first. With `[cluster]` the gateways of a site share it: an answer one gateway keeps (body up to 1 MiB) is copied, in the background and signed with the fleet's secret, through the site's store to the others, so it is a hit on every gateway within about a second, and a purge on one empties all. A request never waits for the store; when it is down each gateway caches on its own. `[cache] fleet = false` turns sharing off. Not on LLM or redirect routes |
 | | `mirror` | `{ upstream = "shadow", percent = 100 }`: a copy of `percent` of requests (1 to 100) goes to `upstream` on its own connection, with `x-dwarpal-mirror: 1`, and its answer is dropped. Copies never delay the real request; past 256 copies in flight, requests are not copied. Only GET, HEAD and OPTIONS without a body are copied, so a write is never carried out twice; the copy has no `x-dwarpal-signature`, and a TLS mirror gets its own name as `host`. Not on LLM routes |
 | | `jwt_issuers` | with `auth = "jwt"`, the issuers accepted (empty = all) |
+| | `ext_auth` | with `auth = "ext"`, the `[[ext_auth]]` service that decides (required) |
 | | `rate_limit` | `{ requests_per_second, burst }`, for each consumer, or each client address on a route without auth (IPv6 counted by /64) |
 | | `ip_rate_limit` | a limit for each client address, checked before the API key, token, certificate or password, so failed sign-ins count too |
 | | `total_rate_limit` | one limit for the whole route, shared by every caller, on top of each caller's own; a caller it refuses keeps its own token |
@@ -1423,6 +1430,14 @@ Config is TOML. A full example is in [`examples/gateway.toml`](examples/gateway.
 | | `routes`, `rate_limit`, `groups` | as for `[[api_key]]` |
 | `[[basic_auth_user]]` | `name`, `password_hash` | a user for `auth = "basic"` routes, also the consumer name, and a salted PBKDF2-SHA256 hash of the password: `$pbkdf2-sha256$i=<iterations>$<salt>$<hash>` (base64), from `dwarpal hash-password`. Python passlib's `pbkdf2_sha256` hashes are read too. 10,000 to 10,000,000 iterations |
 | | `routes`, `rate_limit`, `groups` | as for `[[api_key]]` (empty `routes` = all `basic` routes) |
+| `[[ext_auth]]` | `name`, `url` | an external authorization service for `auth = "ext"` routes, at an `http://` or `https://` URL (no query); the request's path goes after the URL's path. See [External authorization](#external-authorization) |
+| | `timeout_ms` | longest wait for its answer, connecting included, 1 to 60000 (default `500`) |
+| | `forward_headers` | request headers sent to it (default `["authorization", "cookie"]`); the gateway always adds `x-forwarded-method`, `-proto`, `-host`, `-uri` (path and query), `-for` and `x-request-id` |
+| | `response_headers` | headers of a 2xx answer copied onto the upstream request; a client's own headers of these names are always removed |
+| | `consumer_header` | a header of a 2xx answer naming the consumer, for logs, rate limits and metrics (optional) |
+| | `failure_mode` | when it can't be reached, times out or answers something unreadable: `"deny"` (default, 503) or `"allow"` (through, with no consumer) |
+| | `cache_secs` | keep allowed and refused answers this long for the same request (default `0`, off; at most `3600`) |
+| | `header_files` | `{ header = "path" }`: headers sent to it with the value read from a file or `secret:NAME`, such as a token it checks |
 
 ## HTTP Basic auth
 
@@ -1519,8 +1534,98 @@ consumer is in a group this route denies"), and with `allow_groups` set,
 one in none of them gets `403` ("this consumer is in no group this route
 allows"). A route with neither list works as before. Group lists need a
 signed-in consumer, so they are refused on a route with `auth = "none"`.
-`dwarpal_group_denied_total` counts the refusals. The developer portal
-lists an `api_key` route only for keys its groups let in.
+They are refused on `auth = "ext"` routes too: an ext_auth service names a
+consumer but no groups, so let the service itself decide who may call the
+route. `dwarpal_group_denied_total` counts the refusals. The developer
+portal lists an `api_key` route only for keys its groups let in.
+
+## External authorization
+
+A route with `auth = "ext"` asks a service of your own before each request
+goes upstream: an auth service, [OPA](https://www.openpolicyagent.org/), or
+a bridge to LDAP or an OAuth provider. It works as Traefik's ForwardAuth,
+Envoy's `ext_authz` (HTTP mode) and APISIX's `forward-auth` do, on both
+engines.
+
+```toml
+[[ext_auth]]
+name = "sso"
+url = "http://127.0.0.1:9000/auth"
+response_headers = ["x-user-id"]
+consumer_header = "x-user"
+
+[[route]]
+name = "account"
+path_prefix = "/account"
+upstream = "users"
+auth = "ext"
+ext_auth = "sso"
+```
+
+For `GET /account/orders?page=2` the service gets `GET
+/auth/account/orders` with the `forward_headers` (by default
+`authorization` and `cookie`), and the gateway's own `x-forwarded-method`,
+`x-forwarded-proto`, `x-forwarded-host`, `x-forwarded-uri`
+(`/account/orders?page=2`), `x-forwarded-for` and `x-request-id`. A client
+can't send those itself, and the body never goes.
+
+- **A 2xx answer** lets the request through. Its `response_headers` are
+  copied onto the upstream request, and a client's own headers of those
+  names are removed whether or not the answer has them, so none can be
+  forged. The `consumer_header` value becomes the request's consumer, as
+  an API key's name is: it is in the access log, counts for the route's
+  `rate_limit` (each consumer gets its own bucket), and reaches the
+  upstream in `x-consumer-name`, with `x-consumer-auth: ext:<service>`.
+  Without one the request has no consumer and is limited by client
+  address.
+- **Any other answer** goes back to the client: its status, body (up to
+  64 KiB) and its `www-authenticate`, `location`, `set-cookie` and
+  `content-type` headers, so a `401` challenge or a `302` to a login page
+  works. 401 and 403 count as failed sign-ins in the stats.
+- **No answer** (connection refused, `timeout_ms` passed, a body over
+  64 KiB, a consumer name that can't go in a header): `503` with
+  `auth_unavailable`, or with `failure_mode = "allow"` the request goes
+  through with no consumer and none of the `response_headers`. Failures are
+  logged at most every 10 seconds per service.
+
+The client's address lists (`allow_ips`, `deny_ips`), blocks after an
+attack and `ip_rate_limit` are checked first, so the service is never asked
+about a request the gateway would refuse anyway. Plugins and
+`request_headers` run after it; a plugin that sets one of the copied
+headers wins.
+
+With `cache_secs`, allowed and refused (401, 403) answers are kept for that
+long, at most 10,000 per service, by a hash of what the service is sent
+(method, host, path and query, the forwarded headers) and the client's
+address as the gateway trusts it (the peer, or read past
+`server.trusted_proxies`), not the `x-forwarded-for` chain a client can
+write. So a cached answer is only ever used for the same request with the
+same credentials from the same client. Redirects, other statuses and
+answers that set a cookie are never kept. When it is full of fresh answers
+a tenth of them are dropped, so a client sending many different requests
+pushes some answers out but can't empty it.
+
+On a route with a response `cache`, a request the service allowed without
+naming a consumer is never answered from the cache or kept in it (unless
+the cache is `shared`): the upstream's answer may be that user's own, and
+nothing in the cache key says who they are. With a `consumer_header`
+answers are kept per consumer, as for API keys.
+
+`header_files` sends headers the service can check to know the call came
+from the gateway, with values from files or `secret:NAME` (see
+[docs/SECRETS.md](docs/SECRETS.md)); they are read when the config loads.
+Connections to the service are kept alive and reused. A host name is looked
+up again every 30 seconds. Use `https://` unless the service is on the same
+host or a private network: the client's credentials travel on this
+connection.
+
+Metrics, per service: `dwarpal_ext_auth_allowed_total`,
+`dwarpal_ext_auth_denied_total`, `dwarpal_ext_auth_errors_total`,
+`dwarpal_ext_auth_cache_hits_total` and the histogram
+`dwarpal_ext_auth_duration_seconds`. The dashboard's route editor offers
+`ext` and the configured services. The developer portal leaves `ext`
+routes out, as it does `jwt` ones, since portal users sign in with API
+keys.
 
 ## Signed requests
 

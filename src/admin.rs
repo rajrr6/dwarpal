@@ -251,6 +251,18 @@ fn public_config(cfg: &Config) -> Value {
             "groups": j.groups,
             "groups_claim": j.groups_claim,
         })).collect::<Vec<_>>(),
+        // Header files are named, not shown: they point at secrets.
+        "ext_auth": cfg.ext_auth.iter().map(|e| json!({
+            "name": e.name,
+            "url": e.url,
+            "timeout_ms": e.timeout_ms,
+            "forward_headers": e.forward_headers,
+            "response_headers": e.response_headers,
+            "consumer_header": e.consumer_header,
+            "failure_mode": e.failure_mode,
+            "cache_secs": e.cache_secs,
+            "header_files": e.header_files.keys().collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
         "client_certs": cfg.client_certs.iter().map(|c| json!({
             "name": c.name,
             "routes": c.routes,

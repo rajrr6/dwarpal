@@ -977,3 +977,53 @@ fn bad_user_entries_are_refused() {
         assert!(Config::from_toml(&base(bad)).is_err(), "{bad}");
     }
 }
+
+#[tokio::test]
+async fn ext_auth_routes_are_route_work_and_the_config_hides_header_files() {
+    let dir = std::env::temp_dir().join(format!("dwarpal-roles-ext-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token = dir.join("token");
+    std::fs::write(&token, "gateway-token").unwrap();
+    let a = app_with(&format!(
+        "[[ext_auth]]\nname = \"idp\"\nurl = \"http://127.0.0.1:9/check\"\nconsumer_header = \"x-user\"\nheader_files = {{ x-gateway-token = \"{}\" }}\n",
+        token.display()
+    ));
+    let mut body = route("charge", "pay-up", "pay");
+    body["auth"] = json!("ext");
+    body["ext_auth"] = json!("idp");
+    // A project Editor sets its own route to ask the service, as for the
+    // other sign-in kinds; a Viewer may not.
+    assert_eq!(
+        call(&a, &tok("vic"), "PUT", "/api/routes/charge", body.clone())
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        call(&a, &tok("ed"), "PUT", "/api/routes/charge", body.clone())
+            .await
+            .status,
+        200
+    );
+    body["ext_auth"] = json!("nope");
+    let r = call(&a, &tok("ed"), "PUT", "/api/routes/charge", body).await;
+    assert_eq!(r.status, 400);
+    let cfg = json_of(&call(&a, &tok("ed"), "GET", "/api/config", Value::Null).await);
+    let charge = cfg["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "charge")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (charge["auth"].as_str(), charge["ext_auth"].as_str()),
+        (Some("ext"), Some("idp"))
+    );
+    let svc = &cfg["ext_auth"][0];
+    assert_eq!(svc["name"], "idp");
+    assert_eq!(svc["consumer_header"], "x-user");
+    assert_eq!(svc["header_files"], json!(["x-gateway-token"]));
+    assert!(!cfg.to_string().contains(&token.display().to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -42,6 +42,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 
+pub(crate) mod authcall;
 mod h2up;
 
 /// Largest request or response head accepted.
@@ -1831,6 +1832,82 @@ async fn prepare<'r>(
             }
         }
     }
+    // What the ext_auth answer adds to the upstream request; plugins and
+    // request shaping build on it.
+    let mut plugin: Option<crate::plugins::RequestAction> = None;
+    if route.auth == AuthMode::Ext {
+        let Some(svc) = rt.route_ext_auth[route_idx].as_deref() else {
+            return Plan::Answer(Answer::Error {
+                status: 500,
+                error: "internal_error",
+                message: "the route's ext_auth service is missing",
+                extra: Vec::new(),
+                reuse: can_reuse,
+            });
+        };
+        // The last x-forwarded-for, as the upstream head below extends.
+        let forwarded_for = crate::extauth::forwarded_for(
+            head.hdrs
+                .iter()
+                .rfind(|h| eq_ic(slice(b, h.name), "x-forwarded-for"))
+                .map(|h| slice(b, h.value)),
+            &c.client_ip,
+        );
+        let client = client_addr().map_or_else(|| c.client_ip.clone(), |a| a.to_string());
+        let req = crate::extauth::Request {
+            method: method_str,
+            target: target_str,
+            host: host_str,
+            https: c.https,
+            forwarded_for: &forwarded_for,
+            client: &client,
+            request_id: &log.request_id,
+            headers: head
+                .hdrs
+                .iter()
+                .map(|h| (slice(b, h.name), slice(b, h.value)))
+                .filter(|(n, _)| svc.forwards(n))
+                .collect(),
+        };
+        let (verdict, error) = svc.check(&req).await;
+        if error.is_some() {
+            log.error = error;
+        }
+        match verdict {
+            crate::extauth::Verdict::Allow(a) => {
+                if let Some(name) = &a.consumer {
+                    rate_who = Some(format!("ext:{}:{name}", svc.name()));
+                    log.consumer = Some(name.clone());
+                    log.consumer_auth = Some(format!("ext:{}", svc.name()));
+                }
+                plugin = Some(svc.action(&a));
+            }
+            crate::extauth::Verdict::Deny(d) => {
+                return Plan::Answer(Answer::Plugin {
+                    outcome: d.outcome(),
+                    status: d.status,
+                    headers: d.headers.clone(),
+                    // A HEAD answer has no body (the service's HEAD answer
+                    // had none either; this holds for any verdict).
+                    body: if method == b"HEAD" {
+                        Vec::new()
+                    } else {
+                        d.body.clone()
+                    },
+                    reuse: can_reuse,
+                });
+            }
+            crate::extauth::Verdict::Unavailable => {
+                return Plan::Answer(Answer::Error {
+                    status: 503,
+                    error: "auth_unavailable",
+                    message: "the authorization service could not be reached",
+                    extra: Vec::new(),
+                    reuse: can_reuse,
+                });
+            }
+        }
+    }
     // The route's consumer groups, once someone signed in: deny first.
     if !jwt_groups.is_empty() {
         consumer_groups = &jwt_groups;
@@ -1919,7 +1996,6 @@ async fn prepare<'r>(
     // Plugins, after auth and rate limits: they may change the request
     // head or answer it themselves. They never see the gateway's API key.
     let plugins = rt.plugins.applies_to(&route.name);
-    let mut plugin = None;
     if plugins {
         let key_header = rt.cfg.server.api_key_header.as_str();
         let strip_auth = route.strips_authorization();
@@ -1955,7 +2031,12 @@ async fn prepare<'r>(
                 reuse: can_reuse,
             });
         }
-        plugin = Some(action);
+        // The plugin ran after ext_auth: where both set a header, its
+        // value goes.
+        plugin = Some(match plugin {
+            Some(ext) => crate::shaping::merge_request(ext, Some(action)),
+            None => action,
+        });
     }
     if let Some(s) = shape.filter(|s| s.has_request_rules()) {
         let headers = head
@@ -2072,6 +2153,7 @@ async fn prepare<'r>(
         let caller = crate::cache::Caller {
             consumer: log.consumer.as_deref(),
             auth: log.consumer_auth.as_deref(),
+            unnamed: route.auth == AuthMode::Ext && log.consumer.is_none(),
         };
         match crate::cache::fill(rule, &route.name, host_str, target, &caller, headers) {
             None => shared.cache.bypassed(&route.name),

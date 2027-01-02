@@ -42,6 +42,7 @@ PAGES = [
     ("secrets.md", "Secrets from Vault and KMS", ("file", "docs/SECRETS.md")),
     ("basic-auth.md", "HTTP Basic auth", ("readme", "HTTP Basic auth")),
     ("consumer-groups.md", "Consumer groups", ("readme", "Consumer groups")),
+    ("ext-auth.md", "External authorization", ("readme", "External authorization")),
     ("signed-requests.md", "Signed requests", ("readme", "Signed requests")),
     ("responses.md", "Gateway responses", ("readme", "Gateway responses")),
     None,
