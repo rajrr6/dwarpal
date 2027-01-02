@@ -694,6 +694,22 @@ those of the `ext` cache (10,000 entries, a tenth dropped when all are
 fresh). The cache (with its key) and the counters carry over reloads that
 leave the endpoint's settings unchanged.
 
+Misses for one token are merged: the first request registers a
+`tokio::sync::watch` receiver under the token's HMAC in a second map and
+keeps the sender in a guard; later requests clone the receiver and wait.
+The guard removes the entry when the asking request finishes or is
+dropped (a client gone mid-call), and the sender's drop wakes every
+waiter, so none can hang. A woken waiter uses the cached answer, or, if
+none was kept (the call failed, or the token had already expired), asks
+itself in what is left of its `timeout_ms`, so no request waits longer
+than that in all. The map only holds tokens being asked about right now.
+
+Both engines remove a client's headers named by a `RequestAction`'s
+`remove_headers` or `set_headers` under any spelling (`_` for `-`, any
+case; `fastcore::eq_hdr`), since many frameworks read `x_user_id` as
+`x-user-id`. This covers `forward_claims` and `ext_auth`'s
+`response_headers` and `consumer_header`.
+
 Refusals follow RFC 6750: `401` with `Bearer` when there is no token,
 `Bearer error="invalid_token"` for an inactive, expired, not-yet-valid or
 wrong-audience one, and `403` with `error="insufficient_scope"` and the

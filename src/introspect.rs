@@ -40,6 +40,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
 /// Largest answer body read from an endpoint.
 pub const MAX_BODY: usize = 64 * 1024;
@@ -234,6 +235,34 @@ struct Cache {
     max_ttl: u64,
     key: hmac::Key,
     map: Mutex<HashMap<[u8; 32], (Instant, Answer)>>,
+    /// Tokens being asked about now, so requests arriving meanwhile with
+    /// the same token wait for that answer instead of asking again. An
+    /// entry's sender is held by the request asking; it goes (and the
+    /// waiters wake) when that request is done or dropped.
+    flights: Mutex<HashMap<[u8; 32], watch::Receiver<()>>>,
+}
+
+/// The request asking the endpoint about a token; removes its entry from
+/// `flights` when dropped, and dropping the sender then wakes the waiters.
+struct Lead<'a> {
+    flights: &'a Mutex<HashMap<[u8; 32], watch::Receiver<()>>>,
+    key: [u8; 32],
+    _tx: watch::Sender<()>,
+}
+
+impl Drop for Lead<'_> {
+    fn drop(&mut self) {
+        self.flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// Whether this request asks the endpoint or waits for one that does.
+enum Join<'a> {
+    Lead(Lead<'a>),
+    Wait(watch::Receiver<()>),
 }
 
 impl Cache {
@@ -245,6 +274,22 @@ impl Cache {
             max_ttl,
             key,
             map: Mutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Joins the call about `key` under way, or starts one.
+    fn join(&self, key: &[u8; 32]) -> Join<'_> {
+        let mut m = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = m.get(key) {
+            return Join::Wait(rx.clone());
+        }
+        let (tx, rx) = watch::channel(());
+        m.insert(*key, rx);
+        Join::Lead(Lead {
+            flights: &self.flights,
+            key: *key,
+            _tx: tx,
         })
     }
 
@@ -592,15 +637,36 @@ impl Service {
             self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
             return self.counted(self.judge(&a, unix_now()));
         }
+        // A miss: ask, or wait for the request already asking about this
+        // token. A waiter that finds no answer kept afterwards (the call
+        // failed, was dropped, or its answer can't be kept) asks itself,
+        // in what is left of its own timeout_ms.
+        let mut budget = self.timeout;
+        let mut _lead = None;
+        if let (Some(c), Some(k)) = (&self.cache, &key) {
+            match c.join(k) {
+                Join::Lead(l) => _lead = Some(l),
+                Join::Wait(mut rx) => {
+                    let _ = tokio::time::timeout(self.timeout, rx.changed()).await;
+                    if let Some(a) = c.get(k, Instant::now()) {
+                        self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return self.counted(self.judge(&a, unix_now()));
+                    }
+                    budget = self.timeout.saturating_sub(start.elapsed());
+                }
+            }
+        }
+        if budget.is_zero() {
+            self.counters.errors.fetch_add(1, Ordering::Relaxed);
+            return Outcome::Unavailable(format!(
+                "oauth_introspection '{}': no answer within {} ms",
+                self.cfg.name,
+                self.timeout.as_millis()
+            ));
+        }
         let called = tokio::time::timeout(
-            self.timeout,
-            authcall::call(
-                &self.target,
-                &self.request(token),
-                false,
-                MAX_BODY,
-                self.timeout,
-            ),
+            budget,
+            authcall::call(&self.target, &self.request(token), false, MAX_BODY, budget),
         )
         .await;
         self.counters.observe(start.elapsed());
@@ -1290,6 +1356,47 @@ mod tests {
         let r = refusal(s.check("").await);
         assert_eq!((r.status, r.challenge.as_str()), (401, "Bearer"));
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn requests_at_once_with_one_token_ask_once() {
+        let (url, seen) = endpoint(r#"{"active":true,"sub":"alice"}"#).await;
+        let f = secret("s");
+        let mut c = cfg(&f, "");
+        c.url = url;
+        let s = Arc::new(Service::build(&c, None).unwrap());
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let s = Arc::clone(&s);
+            set.spawn(async move { s.check("same-token").await });
+        }
+        while let Some(o) = set.join_next().await {
+            assert!(matches!(o.unwrap(), Outcome::Allow(_)));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(s.counters.cache_hits.load(Ordering::Relaxed), 19);
+        assert!(s.cache.as_ref().unwrap().flights.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiters_wake_when_the_asking_request_is_dropped() {
+        let c = Cache::new(60).unwrap();
+        let k = c.key_of("t");
+        let Join::Lead(lead) = c.join(&k) else {
+            panic!()
+        };
+        let Join::Wait(mut rx) = c.join(&k) else {
+            panic!()
+        };
+        drop(lead);
+        // Woken at once (the sender is gone), and the next request leads.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), rx.changed())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(matches!(c.join(&k), Join::Lead(_)));
     }
 
     #[tokio::test]

@@ -75,7 +75,7 @@ to serve their own APIs, not to be honest about framing.
 | A consumer reaching a route its group is kept from | `deny_groups` then `allow_groups`, checked on both engines after sign-in; lists on a route without sign-in are refused in config |
 | Guessing invite tokens | the same 256-bit tokens; failed portal sign-ins and invite uses throttled per IP |
 | Reusing an invite | used invites are removed in the same config change that adds the key, under the config lock |
-| Forging the claims an `auth = "oauth"` route passes upstream (`forward_claims`, such as `x-user-id`) | the client's own headers of those names are always removed, allowed or not; only the introspection answer's values are set; headers the gateway writes itself can't be targets (config check) |
+| Forging the claims an `auth = "oauth"` route passes upstream (`forward_claims`, such as `x-user-id`) | the client's own headers of those names are always removed, allowed or not, under any spelling (`x_user_id`, any case), on both engines, and the same holds for `ext_auth` `response_headers`; only the introspection answer's values are set; headers the gateway writes itself can't be targets (config check) |
 | Getting a request through an `oauth` route while the introspection endpoint is down or slow | there is no fail-open setting: any failure, timeout, non-200 status or unreadable answer is a 503; an active answer naming no consumer is a failure too |
 | Reusing a cached introspection answer past the token's life, or for another token | entries live at most `cache_secs` and never past `exp`; `exp`/`nbf` are checked again on every use; entries are keyed by the token's HMAC, so one token's answer is never found for another |
 

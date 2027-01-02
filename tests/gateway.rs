@@ -5767,12 +5767,16 @@ timeout_ms = 300
         &[
             ("authorization", "Bearer good"),
             ("x-user-id", "999"),
+            ("x_user_id", "spoof-underscore"),
+            ("X_User-Id", "spoof-mixed"),
             ("x-api-key", "not-for-the-auth-service"),
         ],
     )
     .unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(echoed(&r.body, "x-user-id"), ["42"], "{}", r.body);
+    // Nor under another spelling an upstream reads as x-user-id.
+    assert!(!r.body.contains("spoof-"), "{}", r.body);
     assert_eq!(echoed(&r.body, "x-consumer-name"), ["alice"], "{}", r.body);
     assert_eq!(
         echoed(&r.body, "x-consumer-auth"),
@@ -6392,6 +6396,7 @@ fn oauth_introspection_pingora() {
 
 fn oauth_introspection(engine: &str) {
     let (idp, seen) = start_introspection_server();
+    let (collector, log_got) = start_log_collector(false);
     let down = free_port();
     let dir = std::env::temp_dir().join(format!("dwarpal-oauth-{engine}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -6401,6 +6406,13 @@ fn oauth_introspection(engine: &str) {
     let secret = secret.display();
     let extra = format!(
         r#"
+[[log_sink]]
+name = "oauth-log"
+kind = "http"
+url = "http://127.0.0.1:{collector}/ingest"
+routes = ["oauth-down"]
+flush_ms = 100
+
 [[route]]
 name = "oauth"
 path_prefix = "/oauth"
@@ -6515,11 +6527,16 @@ timeout_ms = 300
             ("authorization", "Bearer alice"),
             ("x-user-id", "999"),
             ("x-scopes", "admin"),
+            ("x_user_id", "spoof-underscore"),
+            ("X_User-Id", "spoof-mixed"),
+            ("X_SCOPES", "spoof-scopes"),
         ],
     )
     .unwrap();
     assert_eq!(r.status, 200, "{engine}: {}", r.body);
     assert_eq!(echoed(&r.body, "x-user-id"), ["alice"], "{}", r.body);
+    // Nor under another spelling an upstream reads as those headers.
+    assert!(!r.body.contains("spoof-"), "{}", r.body);
     // Unlike auth = "basic", the bearer token goes upstream as it came.
     assert_eq!(
         echoed(&r.body, "authorization"),
@@ -6673,6 +6690,13 @@ timeout_ms = 300
     let r = request(p, "GET", "/down", &[("authorization", "Bearer alice")]).unwrap();
     assert_eq!(r.status, 503, "{}", r.body);
     assert!(r.body.contains("auth_unavailable"), "{}", r.body);
+    // The access log says why, on both engines, and never the token.
+    let logged = wait_for_paths(&log_got, &["/down"]);
+    let e = logged.iter().find(|e| e["path"] == "/down").unwrap();
+    assert_eq!(e["status"], 503, "{e}");
+    let why = e["error"].as_str().unwrap_or_default();
+    assert!(why.starts_with("oauth_introspection 'down': "), "{e}");
+    assert!(!why.contains("alice"), "{e}");
 
     // Too slow: 503 after timeout_ms, not after the endpoint's 2 seconds.
     let t = Instant::now();

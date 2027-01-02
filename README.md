@@ -1694,8 +1694,9 @@ Basic header, form-encoded first as RFC 6749 section 2.3.1 asks; with
   `rate_limit` (each consumer in its own bucket) and reaches the upstream
   in `x-consumer-name`, with `x-consumer-auth: oauth:<name>`. Each
   `forward_claims` claim is set as its header (lists joined with `, `); a
-  client's own headers of those names are always removed, so none can be
-  forged. With `groups_claim`, that claim gives the consumer's groups, read
+  client's own headers of those names are always removed, under any
+  spelling (`x_user_id` too, which many frameworks read as `x-user-id`),
+  on both engines, so none can be forged. With `groups_claim`, that claim gives the consumer's groups, read
   as a JWT's are, and the route's `allow_groups` and `deny_groups` are
   checked right after (403 on refusal; see
   [Consumer groups](#consumer-groups)). The `Authorization` header goes
@@ -1724,6 +1725,9 @@ the token under a random key made when the gateway starts, so the cache
 never holds a token or anything to test guesses against. It holds at most
 10,000 answers per endpoint; when full of fresh ones a tenth are dropped.
 A reload that leaves an endpoint's settings unchanged keeps its cache.
+Requests that arrive together with the same uncached token make one call:
+the others wait for its answer (within their own `timeout_ms`), and ask
+themselves only if it could not be kept.
 
 Every allowed request has a consumer, so a route's response `cache` keeps
 answers per consumer, as for API keys and JWTs. Two tokens of the same
