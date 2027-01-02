@@ -440,9 +440,9 @@ fn hash_slots() -> &'static tokio::sync::Semaphore {
 
 /// Slow hashes under way (or waiting for a slot) per client address. When
 /// every slot is busy, a client that already has [`per_client_slots`]
-/// checks under way gets 503 at once instead of joining the queue, so one
-/// client flooding wrong passwords can't keep the others waiting: they
-/// queue (first come, first served) for the next free slot.
+/// checks under way does not join the queue: it takes a slot only when one
+/// is free with nobody queued (see [`low_priority_slot`]), so one client
+/// flooding wrong passwords can't keep the others waiting.
 fn client_checks() -> &'static dashmap::DashMap<String, usize> {
     static CHECKS: std::sync::OnceLock<dashmap::DashMap<String, usize>> =
         std::sync::OnceLock::new();
@@ -458,6 +458,25 @@ fn per_client_slots() -> usize {
 fn hash_slots_total() -> usize {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     (n / 2).clamp(1, 16)
+}
+
+/// How often a client over its share looks for a free slot.
+const LOW_PRIORITY_POLL: Duration = Duration::from_millis(5);
+
+/// A slot for a client over its share: one found free while nobody is
+/// queued (the semaphore hands a freed slot to the queue first, so
+/// `try_acquire` only succeeds then), within [`BASIC_WAIT`].
+async fn low_priority_slot() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    let until = Instant::now() + BASIC_WAIT;
+    loop {
+        if let Ok(slot) = hash_slots().try_acquire() {
+            return Some(slot);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        tokio::time::sleep(LOW_PRIORITY_POLL).await;
+    }
 }
 
 /// One client's place in [`client_checks`], given back when dropped.
@@ -564,13 +583,14 @@ impl BasicStore {
 
     /// Reads and checks a request's `Authorization` header. A password
     /// that checked out in the last minute is trusted at once; otherwise
-    /// the slow hash runs on a blocking thread, a few at a time and at
-    /// most half of them for one `client` (its address, as rate limits
-    /// key it).
+    /// the slow hash runs on a blocking thread, a few at a time. `client`
+    /// gives the client's address as rate limits key it, worked out only
+    /// on a cache miss: when every slot is busy, a client that already has
+    /// its share of checks under way waits behind the other clients.
     pub async fn authenticate(
         &self,
         header: Option<&[u8]>,
-        client: &str,
+        client: &(dyn Fn() -> String + Sync),
     ) -> Result<&Consumer, BasicRefusal> {
         let cred = match parse_basic(header) {
             Ok(c) => c,
@@ -593,7 +613,7 @@ impl BasicStore {
     async fn check(
         &self,
         cred: BasicCredential,
-        client: &str,
+        client: &(dyn Fn() -> String + Sync),
     ) -> Result<(&Consumer, bool), BasicRefusal> {
         let tag = ring::hmac::sign(&self.cache_key, &cred.decoded);
         let key: [u8; 32] = tag.as_ref().try_into().expect("SHA-256 tag");
@@ -611,12 +631,18 @@ impl BasicStore {
         let Some(hash) = user.map(|u| &u.hash).or(self.dummy.as_ref()).cloned() else {
             return Err(BasicRefusal::Wrong);
         };
-        let (mine, before) = ClientCheck::enter(client);
+        let (mine, before) = ClientCheck::enter(&client());
         let slot = match hash_slots().try_acquire() {
             Ok(slot) => slot,
-            // Every slot is busy: wait for one, unless this client already
-            // has its share under way.
-            Err(_) if before >= per_client_slots() => return Err(BasicRefusal::Busy),
+            // Every slot is busy: queue for one (first come, first served),
+            // unless this client already has its share under way. Then it
+            // takes a slot only when it finds one free with nobody queued,
+            // so one client flooding guesses can't keep others waiting,
+            // and a busy client (or many behind one proxy) still gets every
+            // slot the others leave.
+            Err(_) if before >= per_client_slots() => {
+                low_priority_slot().await.ok_or(BasicRefusal::Busy)?
+            }
             Err(_) => match tokio::time::timeout(BASIC_WAIT, hash_slots().acquire()).await {
                 Ok(Ok(slot)) => slot,
                 _ => return Err(BasicRefusal::Busy),
@@ -899,7 +925,9 @@ mod tests {
         ]);
         let h = |v: &[u8]| basic(v);
         let ok = store
-            .authenticate(Some(h(b"alice:a:pw").as_bytes()), "192.0.2.1")
+            .authenticate(Some(h(b"alice:a:pw").as_bytes()), &|| {
+                "192.0.2.1".to_string()
+            })
             .await
             .unwrap();
         assert_eq!(
@@ -911,14 +939,15 @@ mod tests {
         let (c, cached) = store
             .check(
                 parse_basic(Some(h(b"alice:a:pw").as_bytes())).unwrap(),
-                "192.0.2.2",
+                &|| "192.0.2.2".to_string(),
             )
             .await
             .unwrap();
         assert!(cached && c.name == "alice");
         assert!(
             store
-                .authenticate(Some(h(b"alice:a:pw").as_bytes()), "192.0.2.3")
+                .authenticate(Some(h(b"alice:a:pw").as_bytes()), &|| "192.0.2.3"
+                    .to_string())
                 .await
                 .is_ok()
         );
@@ -926,7 +955,7 @@ mod tests {
         for bad in [&b"alice:a:pW"[..], b"alice:", b"mallory:a:pw", b"bob:a:pw"] {
             assert_eq!(
                 store
-                    .authenticate(Some(h(bad).as_bytes()), "192.0.2.4")
+                    .authenticate(Some(h(bad).as_bytes()), &|| "192.0.2.4".to_string())
                     .await
                     .unwrap_err(),
                 BasicRefusal::Wrong,
@@ -937,13 +966,18 @@ mod tests {
         // Failures are never cached.
         assert_eq!(store.cached(), 1);
         let bob = store
-            .authenticate(Some(h(b"bob:bob-pw").as_bytes()), "192.0.2.5")
+            .authenticate(Some(h(b"bob:bob-pw").as_bytes()), &|| {
+                "192.0.2.5".to_string()
+            })
             .await
             .unwrap();
         assert!(bob.may_call("orders") && !bob.may_call("users"));
         assert_eq!(store.cached(), 2);
         assert_eq!(
-            store.authenticate(None, "192.0.2.6").await.unwrap_err(),
+            store
+                .authenticate(None, &|| "192.0.2.6".to_string())
+                .await
+                .unwrap_err(),
             BasicRefusal::Missing
         );
         let counts: HashMap<_, _> = basic_auth_counts().into_iter().collect();
@@ -954,14 +988,38 @@ mod tests {
     async fn basic_cache_expires_and_is_bounded() {
         let store = BasicStore::new(&[user("alice", "pw", &[])]);
         let cred = || parse_basic(Some(basic(b"alice:pw").as_bytes())).unwrap();
-        assert!(!store.check(cred(), "192.0.2.7").await.unwrap().1);
-        assert!(store.check(cred(), "192.0.2.8").await.unwrap().1);
+        assert!(
+            !store
+                .check(cred(), &|| "192.0.2.7".to_string())
+                .await
+                .unwrap()
+                .1
+        );
+        assert!(
+            store
+                .check(cred(), &|| "192.0.2.8".to_string())
+                .await
+                .unwrap()
+                .1
+        );
         // An expired entry is checked with the hash again, and replaced.
         for mut e in store.cache.iter_mut() {
             *e = Instant::now() - Duration::from_secs(1);
         }
-        assert!(!store.check(cred(), "192.0.2.9").await.unwrap().1);
-        assert!(store.check(cred(), "192.0.2.10").await.unwrap().1);
+        assert!(
+            !store
+                .check(cred(), &|| "192.0.2.9".to_string())
+                .await
+                .unwrap()
+                .1
+        );
+        assert!(
+            store
+                .check(cred(), &|| "192.0.2.10".to_string())
+                .await
+                .unwrap()
+                .1
+        );
         // Full of live entries, a new one is not kept; expired ones make
         // room.
         let later = Instant::now() + BASIC_CACHE_TTL;
@@ -1000,47 +1058,75 @@ mod tests {
         assert_eq!(dummy(&[at("a", 10_000), at("b", 20_000)]), Some(20_000));
     }
 
-    #[tokio::test]
-    async fn one_client_cannot_hold_every_hash_slot() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_client_cannot_keep_others_waiting() {
         let store = BasicStore::new(&[user("erin", "erin-pw", &[])]);
-        let client = "198.51.100.77";
         let right = basic(b"erin:erin-pw");
-        // With slots free, a client with its share under way is still
-        // checked (a lone client, or many behind one proxy, isn't slowed).
-        let held: Vec<(ClientCheck, usize)> = (0..per_client_slots())
-            .map(|_| ClientCheck::enter(client))
-            .collect();
-        assert!(
-            store
-                .check(parse_basic(Some(right.as_bytes())).unwrap(), client)
-                .await
-                .is_ok()
-        );
-        // Every slot busy: that client gets 503 at once, another queues
-        // for the next free slot and is checked.
-        let slots = hash_slots()
-            .acquire_many(hash_slots_total() as u32)
-            .await
-            .unwrap();
-        let store = BasicStore::new(&[user("erin", "erin-pw", &[])]);
-        assert_eq!(
-            store
-                .authenticate(Some(right.as_bytes()), client)
-                .await
-                .unwrap_err(),
-            BasicRefusal::Busy
-        );
-        let other = store.authenticate(Some(right.as_bytes()), "198.51.100.78");
-        let freed = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            drop(slots);
+        // Each sign-in its own fresh store, so none is answered from the
+        // cache and each runs the slow hash.
+        let sign_in = |client: &'static str| {
+            let right = right.clone();
+            async move {
+                let store = BasicStore::new(&[user("erin", "erin-pw", &[])]);
+                store
+                    .check(parse_basic(Some(right.as_bytes())).unwrap(), &|| {
+                        client.to_string()
+                    })
+                    .await
+                    .map(|(c, cached)| (c.name.clone(), cached))
+            }
         };
-        let (r, ()) = tokio::join!(other, freed);
-        assert!(r.is_ok());
-        // Its places come back, and the entry goes, when its checks end.
+        // Several sign-ins at once from one address (one app, or many
+        // users behind one proxy) all succeed, busy slots or not.
+        let (a, b, c, d) = tokio::join!(
+            sign_in("198.51.100.70"),
+            sign_in("198.51.100.70"),
+            sign_in("198.51.100.70"),
+            sign_in("198.51.100.70")
+        );
+        for r in [a, b, c, d] {
+            assert_eq!(r, Ok(("erin".to_string(), false)));
+        }
+        drop(store);
+
+        // Every slot busy, and the flooding client already has its share
+        // under way: another client queued after it still goes first.
+        let flooder = "198.51.100.77";
+        let held: Vec<(ClientCheck, usize)> = (0..per_client_slots())
+            .map(|_| ClientCheck::enter(flooder))
+            .collect();
+        let mut slots: Vec<_> = Vec::new();
+        for _ in 0..hash_slots_total() {
+            slots.push(hash_slots().acquire().await.unwrap());
+        }
+        let order = std::sync::Mutex::new(Vec::new());
+        let first = async {
+            let r = sign_in(flooder).await;
+            order.lock().unwrap().push("flooder");
+            r
+        };
+        let second = async {
+            // Queued after the flooder's request.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let r = sign_in("198.51.100.78").await;
+            order.lock().unwrap().push("other");
+            r
+        };
+        let free = async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            // One slot frees: it goes to the queued client.
+            drop(slots.pop());
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            slots.clear();
+        };
+        let (f, o, ()) = tokio::join!(first, second, free);
+        assert!(f.is_ok() && o.is_ok());
+        assert_eq!(*order.lock().unwrap(), ["other", "flooder"]);
         drop(held);
-        assert!(!client_checks().contains_key(client));
-        assert!(!client_checks().contains_key("198.51.100.78"));
+        // Its places come back, and the entries go, when checks end.
+        for c in ["198.51.100.70", flooder, "198.51.100.78"] {
+            assert!(!client_checks().contains_key(c), "{c}");
+        }
     }
 
     #[test]
@@ -1051,7 +1137,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let r = rt.block_on(store.authenticate(Some(basic(b"a:b").as_bytes()), "192.0.2.11"));
+        let r = rt.block_on(
+            store.authenticate(Some(basic(b"a:b").as_bytes()), &|| "192.0.2.11".to_string()),
+        );
         assert_eq!(r.unwrap_err(), BasicRefusal::Wrong);
     }
 }

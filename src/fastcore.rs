@@ -1837,7 +1837,7 @@ async fn prepare<'r>(
             .iter()
             .find(|h| eq_ic(slice(b, h.name), "authorization"))
             .map(|h| slice(b, h.value));
-        match rt.basic.authenticate(header, &limit_ip()).await {
+        match rt.basic.authenticate(header, &limit_ip).await {
             Err(crate::auth::BasicRefusal::Busy) => {
                 return Plan::Answer(Answer::Error {
                     status: 503,

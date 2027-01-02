@@ -17,7 +17,9 @@
 //! sends an answer the gateway can't read, `failure_mode` decides: 503
 //! (`deny`, the default) or through without a consumer (`allow`). When
 //! [`authcall::MAX_IN_FLIGHT`] calls to the service are already under way
-//! the request gets 503 either way, so a flood can't open the gate.
+//! the request gets 503 either way. That bounds the load on the service;
+//! with `allow`, calls within the cap that fail under load still let their
+//! requests through, so prefer `deny` and an `ip_rate_limit`.
 //!
 //! The wire side is [`crate::fastcore::authcall`], shared by both engines.
 

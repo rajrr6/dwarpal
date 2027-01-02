@@ -1692,7 +1692,7 @@ impl ProxyHttp for Gateway {
                 .headers
                 .get("authorization")
                 .map(|v| v.as_bytes());
-            match rt.basic.authenticate(header, &limit_ip).await {
+            match rt.basic.authenticate(header, &|| limit_ip.clone()).await {
                 Err(crate::auth::BasicRefusal::Busy) => {
                     return self
                         .respond_json(

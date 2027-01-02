@@ -8553,6 +8553,9 @@ fn two_authorization_headers_are_refused(engine: &str) {
     let secret = dir.join("client-secret");
     std::fs::write(&secret, format!("{OAUTH_SECRET}\n")).unwrap();
     let hash = dwarpal::auth::hash_password_with("pw", b"saltsalt", dwarpal::auth::MIN_ITERATIONS);
+    let hmac = dir.join("hmac-secret");
+    std::fs::write(&hmac, format!("{HMAC_SECRET}\n")).unwrap();
+    let hmac = hmac.display();
     let extra = format!(
         r#"
 [[route]]
@@ -8571,6 +8574,29 @@ auth = "basic"
 [[basic_auth_user]]
 name = "ann"
 password_hash = "{hash}"
+
+[[route]]
+name = "jwt"
+path_prefix = "/jwt"
+upstream = "echo"
+auth = "jwt"
+
+[[jwt_issuer]]
+name = "idp"
+issuer = "https://idp.example"
+hmac_secret_file = "{hmac}"
+
+[[route]]
+name = "hmac"
+path_prefix = "/hmac"
+upstream = "echo"
+auth = "hmac"
+forward_credentials = true
+
+[[hmac_credential]]
+name = "ci-bot"
+key_id = "ci"
+secret_file = "{hmac}"
 
 [[oauth_introspection]]
 name = "kc"
@@ -8618,6 +8644,41 @@ cache_secs = 0
     )
     .unwrap();
     assert_eq!(two.status, 400, "{engine}: {}", two.body);
+    // jwt and hmac routes too, refused before any check of either.
+    for path in ["/jwt/x", "/hmac/x"] {
+        let two = request(
+            p,
+            "GET",
+            path,
+            &[
+                ("authorization", "Bearer a.b.c"),
+                ("authorization", "Signature x"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(two.status, 400, "{engine} {path}: {}", two.body);
+        assert!(
+            two.body.contains("one Authorization header"),
+            "{}",
+            two.body
+        );
+    }
+    // A signed request with one Authorization header still passes.
+    let now = now_secs();
+    let mut req = hmac_headers(
+        "GET",
+        "/hmac/x",
+        None,
+        now,
+        None,
+        HMAC_SECRET,
+        "hmac-sha256",
+    );
+    let signed: Vec<(&str, &str)> = req
+        .iter_mut()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(request(p, "GET", "/hmac/x", &signed).unwrap().status, 200);
 }
 
 #[test]

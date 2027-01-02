@@ -650,10 +650,12 @@ CPU second, and wrong passwords a cheap way to burn the gateway's CPU. So:
   a permit gets `503 busy` with `retry-after: 1`; a flood of guesses takes
   at most those cores. When every permit is taken, a client address (as
   rate limits key it, IPv6 by /64) that already has half the permits'
-  worth of checks under way gets `503 busy` at once instead of joining the
-  queue, so one address flooding guesses can't keep the others waiting:
-  they queue first come, first served for the next permit. With permits
-  free nobody is held back, so many users behind one proxy aren't slowed.
+  worth of checks under way doesn't join the queue: it polls every 5 ms
+  for a permit that is free with nobody queued (tokio's semaphore hands a
+  freed permit to the queue first), for up to the same 2 seconds. So one
+  address flooding guesses can't keep the others waiting, while an app
+  sending parallel sign-ins, or many users behind one proxy, still gets
+  every permit the others leave.
 - The route's `ip_rate_limit` is checked before any of this, and the 401s
   count for attack detection's brute-force threshold (which can block the
   address) and `dwarpal_auth_failed_total`, as for the other modes.

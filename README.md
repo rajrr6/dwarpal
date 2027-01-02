@@ -1748,8 +1748,10 @@ can't send those itself, and the body never goes.
   `auth_unavailable`, or with `failure_mode = "allow"` the request goes
   through with no consumer and none of the `response_headers`. With 1,024
   calls to the service already under way the request gets `503` at once,
-  whatever `failure_mode` says, so a flood of made-up credentials can't
-  open the gate. Failures are
+  whatever `failure_mode` says. That bounds the load a flood of made-up
+  credentials puts on the service, but with `"allow"` the calls within
+  the cap that time out under that load still let their requests through:
+  prefer `"deny"`, with an `ip_rate_limit` on the route. Failures are
   logged at most every 10 seconds per service.
 
 The client's address lists (`allow_ips`, `deny_ips`), blocks after an
