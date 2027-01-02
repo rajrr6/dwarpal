@@ -1132,7 +1132,7 @@ upstream = "u"
         assert!(
             first
                 .basic
-                .authenticate(Some(header.as_bytes()))
+                .authenticate(Some(header.as_bytes()), "192.0.2.51")
                 .await
                 .is_ok()
         );
@@ -1159,7 +1159,7 @@ upstream = "u"
         assert!(
             third
                 .basic
-                .authenticate(Some(header.as_bytes()))
+                .authenticate(Some(header.as_bytes()), "192.0.2.52")
                 .await
                 .is_err()
         );

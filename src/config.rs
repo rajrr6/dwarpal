@@ -2118,6 +2118,23 @@ pub enum AuthMode {
     Hmac,
 }
 
+impl AuthMode {
+    /// Whether the gateway reads the `Authorization` header itself. Such a
+    /// route takes one `Authorization` header: with two, the gateway would
+    /// check one and the upstream (which may read the other) could act on
+    /// a credential nobody checked.
+    pub fn reads_authorization(self) -> bool {
+        matches!(
+            self,
+            AuthMode::Jwt | AuthMode::Basic | AuthMode::OAuth | AuthMode::Hmac
+        )
+    }
+}
+
+/// The answer to a request with more than one `Authorization` header on
+/// a route that reads it.
+pub const TWO_AUTHORIZATION: &str = "send one Authorization header, not several";
+
 /// An OAuth 2.0 token introspection endpoint (RFC 7662,
 /// `[[oauth_introspection]]`): routes with `auth = "oauth"` send it each
 /// request's bearer token and let the request through when it says the
@@ -4998,6 +5015,44 @@ impl Config {
                 }
             }
         }
+        // Auth services get the client's credentials (ext_auth) or the
+        // gateway's client secret and the token (introspection).
+        let clear = |url: &str| {
+            crate::http_client::Url::parse(url).is_ok_and(|u| {
+                !u.tls
+                    && !u.host.eq_ignore_ascii_case("localhost")
+                    && !u
+                        .host
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+        };
+        for e in &self.ext_auth {
+            if clear(&e.url) {
+                out.push(format!(
+                    "ext_auth '{}' uses plain http to another host: the credentials it is sent \
+                     cross the network unencrypted",
+                    e.name
+                ));
+            }
+        }
+        for o in &self.oauth_introspection {
+            if clear(&o.url) {
+                out.push(format!(
+                    "oauth_introspection '{}' uses plain http to another host: the client secret \
+                     and every token cross the network unencrypted",
+                    o.name
+                ));
+            }
+            if o.audience.is_empty() {
+                out.push(format!(
+                    "oauth_introspection '{}' sets no audience: any active token the server \
+                     issued passes, including ones meant for other APIs",
+                    o.name
+                ));
+            }
+        }
         out
     }
 
@@ -6139,6 +6194,27 @@ upstream = "u"
         assert_eq!(o.consumer_claim, "sub");
         assert_eq!(o.auth_method, IntrospectionAuthMethod::ClientSecretBasic);
         assert_eq!(o.audience, ["orders"]);
+        // https with an audience: nothing to warn about.
+        assert!(c.warnings().is_empty(), "{:?}", c.warnings());
+        let warned = |url: &str, extra: &str| {
+            Config::from_toml(&format!("{base}{up}{}{}", route(on), svc("kc", url, extra)))
+                .unwrap()
+                .warnings()
+        };
+        let w = warned(
+            "http://auth.example.com/introspect",
+            "audience = \"orders\"",
+        );
+        assert!(w.len() == 1 && w[0].contains("unencrypted"), "{w:?}");
+        for local in [
+            "http://127.0.0.1:8081/i",
+            "http://localhost/i",
+            "http://[::1]:9/i",
+        ] {
+            assert!(warned(local, "audience = \"orders\"").is_empty(), "{local}");
+        }
+        let w = warned("https://auth.example.com/introspect", "");
+        assert!(w.len() == 1 && w[0].contains("sets no audience"), "{w:?}");
         // It survives a round trip, as the admin API saves it.
         let text = c.to_toml().unwrap();
         assert!(text.contains("auth = \"oauth\""), "{text}");

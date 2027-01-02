@@ -1530,6 +1530,26 @@ impl ProxyHttp for Gateway {
         // The signed-in consumer's groups, for the route's group lists.
         let mut consumer_groups: &[String] = &[];
         let mut jwt_groups = Vec::new();
+        if route.auth.reads_authorization()
+            && session
+                .req_header()
+                .headers
+                .get_all("authorization")
+                .iter()
+                .nth(1)
+                .is_some()
+        {
+            return self
+                .respond_json(
+                    session,
+                    ctx,
+                    400,
+                    "bad_request",
+                    crate::config::TWO_AUTHORIZATION,
+                    &[],
+                )
+                .await;
+        }
         if route.auth == AuthMode::ApiKey {
             let presented = session
                 .req_header()
@@ -1672,7 +1692,7 @@ impl ProxyHttp for Gateway {
                 .headers
                 .get("authorization")
                 .map(|v| v.as_bytes());
-            match rt.basic.authenticate(header).await {
+            match rt.basic.authenticate(header, &limit_ip).await {
                 Err(crate::auth::BasicRefusal::Busy) => {
                     return self
                         .respond_json(
@@ -1731,7 +1751,9 @@ impl ProxyHttp for Gateway {
                     }
                     let mut out: Option<String> = None;
                     for v in req.headers.get_all(n) {
-                        let v = String::from_utf8_lossy(v.as_bytes());
+                        // Not UTF-8: not signed text (a lossy decode would
+                        // let two different values sign the same).
+                        let v = std::str::from_utf8(v.as_bytes()).ok()?;
                         match &mut out {
                             Some(o) => {
                                 o.push_str(", ");

@@ -15,7 +15,9 @@
 //! `www-authenticate`, `location`, `set-cookie` and `content-type`), so a
 //! login redirect works. When the service can't be reached, times out or
 //! sends an answer the gateway can't read, `failure_mode` decides: 503
-//! (`deny`, the default) or through without a consumer (`allow`).
+//! (`deny`, the default) or through without a consumer (`allow`). When
+//! [`authcall::MAX_IN_FLIGHT`] calls to the service are already under way
+//! the request gets 503 either way, so a flood can't open the gate.
 //!
 //! The wire side is [`crate::fastcore::authcall`], shared by both engines.
 
@@ -536,13 +538,22 @@ impl Service {
             ),
         )
         .await;
-        self.counters.observe(start.elapsed());
+        // Too many calls under way is refused even with `failure_mode =
+        // "allow"`: otherwise a flood of made-up credentials would let
+        // every request through unchecked.
+        let mut busy = false;
+        if !matches!(&called, Ok(Err(e)) if authcall::is_busy(e)) {
+            self.counters.observe(start.elapsed());
+        }
         let decided = match called {
             Ok(Ok(reply)) => {
                 let keep = cacheable(&reply);
                 self.decide(reply).map(|v| (v, keep))
             }
-            Ok(Err(e)) => Err(e.to_string()),
+            Ok(Err(e)) => {
+                busy = authcall::is_busy(&e);
+                Err(e.to_string())
+            }
             Err(_) => Err(format!("no answer within {} ms", self.timeout.as_millis())),
         };
         match decided {
@@ -557,8 +568,8 @@ impl Service {
                 self.counters.errors.fetch_add(1, Ordering::Relaxed);
                 self.warn(&why);
                 let v = match &self.open {
-                    Some(a) => Verdict::Allow(Arc::clone(a)),
-                    None => Verdict::Unavailable,
+                    Some(a) if !busy => Verdict::Allow(Arc::clone(a)),
+                    _ => Verdict::Unavailable,
                 };
                 (v, Some(format!("ext_auth '{}': {why}", self.cfg.name)))
             }
@@ -883,6 +894,20 @@ mod tests {
         r.method = "DELETE";
         assert_ne!(a, key(&r));
         assert_ne!(a, key(&request(vec![(b"authorization", b"Bearer u")])));
+    }
+
+    #[tokio::test]
+    async fn too_many_calls_never_fail_open() {
+        // Nothing listens on port 9: a failed call lets the request
+        // through with failure_mode = "allow", but a full service doesn't.
+        let s = service("failure_mode = \"allow\"\ntimeout_ms = 500");
+        let (v, why) = s.check(&request(Vec::new())).await;
+        assert!(matches!(v, Verdict::Allow(_)), "{v:?}");
+        assert!(why.is_some());
+        let _all = s.target.hold_all();
+        let (v, why) = s.check(&request(Vec::new())).await;
+        assert_eq!(v, Verdict::Unavailable);
+        assert!(why.unwrap().contains("under way"));
     }
 
     #[test]

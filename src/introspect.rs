@@ -157,6 +157,10 @@ pub struct Token {
     pub audience_ok: bool,
     /// `scope` holds every one of `required_scopes`.
     pub scopes_ok: bool,
+    /// The answer describes a plain bearer access token: not a refresh or
+    /// ID token, and not one bound to a key or certificate (`cnf`) whose
+    /// proof the gateway does not check.
+    pub bearer_ok: bool,
     /// `forward_claims` found in the answer: header name and value.
     pub set_headers: Vec<(String, String)>,
     /// The groups in `groups_claim`, read as for a JWT.
@@ -510,6 +514,7 @@ impl Service {
                 .all(|want| s.split_ascii_whitespace().any(|has| has == want)),
             None => self.cfg.required_scopes.is_empty(),
         };
+        let bearer_ok = plain_bearer(obj);
         let mut consumer = None;
         for c in &self.consumer_claims {
             let Some(text) = obj.get(c).and_then(claim_text) else {
@@ -552,6 +557,7 @@ impl Service {
             nbf,
             audience_ok,
             scopes_ok,
+            bearer_ok,
             set_headers,
             groups,
         })))
@@ -584,6 +590,12 @@ impl Service {
             .is_some_and(|nbf| nbf > now.saturating_add(CLOCK_LEEWAY))
         {
             return invalid("the token is not valid yet", who);
+        }
+        if !t.bearer_ok {
+            return invalid(
+                "the token is not a bearer access token (a refresh, ID or key-bound token)",
+                who,
+            );
         }
         if !t.audience_ok {
             return invalid("the token is not meant for this API", who);
@@ -669,7 +681,9 @@ impl Service {
             authcall::call(&self.target, &self.request(token), false, MAX_BODY, budget),
         )
         .await;
-        self.counters.observe(start.elapsed());
+        if !matches!(&called, Ok(Err(e)) if authcall::is_busy(e)) {
+            self.counters.observe(start.elapsed());
+        }
         let parsed = match called {
             Ok(Ok(reply)) => self.parse(&reply),
             Ok(Err(e)) => Err(e.to_string()),
@@ -745,6 +759,34 @@ fn request_parts(
         }
     };
     (head.into_bytes(), tail)
+}
+
+/// Whether an active answer describes a token that may be used as a plain
+/// bearer access token. Many servers answer `active: true` for refresh
+/// tokens too (Keycloak's `typ: Refresh`, Ory Hydra's `token_use:
+/// refresh_token`), whatever `token_type_hint` said, and a token bound to
+/// a DPoP key or a client certificate (`cnf`, RFC 9449 and RFC 8705) is
+/// only good with a proof the gateway does not check: none of those may
+/// pass as a bearer token.
+fn plain_bearer(obj: &serde_json::Map<String, Value>) -> bool {
+    let text = |name: &str| obj.get(name).and_then(Value::as_str).map(str::trim);
+    if let Some(t) = text("token_type")
+        && !t.eq_ignore_ascii_case("bearer")
+        && !t.eq_ignore_ascii_case("access_token")
+    {
+        return false;
+    }
+    if text("token_use").is_some_and(|u| !u.eq_ignore_ascii_case("access_token")) {
+        return false;
+    }
+    if text("typ").is_some_and(|t| {
+        ["refresh", "offline", "id", "refresh_token", "id_token"]
+            .iter()
+            .any(|k| t.eq_ignore_ascii_case(k))
+    }) {
+        return false;
+    }
+    !obj.get("cnf").is_some_and(|c| !c.is_null())
 }
 
 /// A claim's value as header text: strings as they are, numbers and
@@ -1120,6 +1162,40 @@ mod tests {
     }
 
     #[test]
+    fn refresh_id_and_key_bound_tokens_are_not_bearer_tokens() {
+        let now = 1_700_000_000;
+        let s = service("");
+        for ok in [
+            r#"{"active":true,"sub":"a","token_type":"Bearer"}"#,
+            r#"{"active":true,"sub":"a","token_type":"bearer","typ":"Bearer"}"#,
+            r#"{"active":true,"sub":"a","token_use":"access_token"}"#,
+            r#"{"active":true,"sub":"a","cnf":null}"#,
+        ] {
+            assert!(
+                matches!(outcome_of(&s, ok, now), Outcome::Allow(_)),
+                "{ok} was refused"
+            );
+        }
+        for wrong in [
+            // Keycloak's refresh, offline and ID tokens.
+            r#"{"active":true,"sub":"a","typ":"Refresh"}"#,
+            r#"{"active":true,"sub":"a","typ":"Offline"}"#,
+            r#"{"active":true,"sub":"a","typ":"ID"}"#,
+            // Ory Hydra's refresh tokens.
+            r#"{"active":true,"sub":"a","token_type":"Bearer","token_use":"refresh_token"}"#,
+            r#"{"active":true,"sub":"a","token_type":"refresh_token"}"#,
+            // Bound to a DPoP key or a client certificate.
+            r#"{"active":true,"sub":"a","token_type":"DPoP","cnf":{"jkt":"abc"}}"#,
+            r#"{"active":true,"sub":"a","cnf":{"x5t#S256":"abc"}}"#,
+        ] {
+            let r = refusal(outcome_of(&s, wrong, now));
+            assert_eq!((r.status, r.error), (401, "unauthorized"), "{wrong}");
+            assert!(r.message.contains("not a bearer access token"), "{wrong}");
+            assert_eq!(r.consumer.as_deref(), Some("a"));
+        }
+    }
+
+    #[test]
     fn cache_ttl_is_capped_by_exp_and_inactive_answers_are_short() {
         let c = Cache::new(60).unwrap();
         let now = 1_700_000_000;
@@ -1129,6 +1205,7 @@ mod tests {
                 exp,
                 nbf: None,
                 audience_ok: true,
+                bearer_ok: true,
                 scopes_ok: true,
                 set_headers: Vec::new(),
                 groups: Vec::new(),
